@@ -1,0 +1,28 @@
+/* The S.U.P.E.R. Point explainer: a one-line definition under the leaderboard heading and
+   a "?" that opens the placement-points table. */
+.point-note { margin: -.4rem 0 1rem; color: var(--muted); font-size: .85rem; }
+.point-help {
+  display: inline-grid; place-items: center; vertical-align: middle;
+  inline-size: 1.5rem; block-size: 1.5rem; margin-inline-start: .35rem; padding: 0;
+  border: 1px solid var(--border); border-radius: 50%;
+  background: var(--surface-2); color: var(--text);
+  font: 600 .8rem/1 var(--font); cursor: pointer;
+}
+.point-help:hover, .point-help:focus-visible { background: color-mix(in srgb, var(--surface-2), var(--text) 12%); }
+.point-explainer {
+  inline-size: min(calc(100vw - 32px), 25rem); max-block-size: calc(100svh - 32px);
+  overflow: auto; padding: 1rem 1.15rem 1.1rem;
+  border: 1px solid var(--border); border-radius: 12px;
+  background: var(--surface); color: var(--text);
+  box-shadow: 0 12px 40px rgb(0 0 0 / .3);
+  font-size: .875rem; line-height: 1.5;
+}
+.point-explainer::backdrop { background: rgb(0 0 0 / .3); }
+.point-explainer p { margin: .8rem 0 0; }
+.point-explainer .point-formula { margin: 0; font-size: 1rem; font-weight: 700; }
+.point-explainer table { margin-top: .6rem; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.point-explainer th { padding: .15rem .7rem .2rem 0; color: var(--muted); font-weight: 600; text-align: left; }
+.point-explainer td { padding: .1rem .7rem .1rem 0; }
+.point-explainer .pts { padding-right: 1.4rem; font-weight: 700; text-align: right; }
+.point-explainer .point-source { color: var(--muted); font-size: .8rem; }
+.point-explainer th:nth-child(2n) { padding-right: 1.4rem; text-align: right; }

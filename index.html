@@ -1,0 +1,386 @@
+<!doctype html>
+<html lang="en" data-site-palette>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="description" content="AUBG tests whether frontier AI can turn perception and reasoning into sustained action in full PUBG matches. One agent. 99 bots. A whole match to survive.">
+  <title>Home | AUBG</title>
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/style.css">
+  <link rel="stylesheet" href="assets/top-five.css">
+  <link rel="stylesheet" href="assets/point-explainer.css">
+  <script type="module" src="assets/home.js"></script>
+</head>
+<body class="home-layout">
+  <a class="skip-link" href="#main-content">Skip to content</a>
+  <div class="home-backdrop" aria-hidden="true">
+  </div>
+  <header class="public-header">
+    <span class="public-brand brand-marks">
+      <a class="brand-home brand-aubg" href="./" aria-label="AUBG home"><span class="public-brand-wordmark" aria-hidden="true"></span></a>
+      <span class="public-brand-divider" aria-hidden="true"></span>
+      <span class="brand-org" aria-hidden="true"></span>
+    </span>
+    <button type="button" class="theme-toggle" id="theme-toggle" aria-label="Switch to light theme"></button>
+  </header>
+  <main class="page home-page" id="main-content">
+    <section class="home-hero" aria-labelledby="home-title">
+      <div class="home-hero-wall" aria-hidden="true">
+        <div class="home-hero-wall-media">
+          <video muted loop playsinline preload="none" data-wide="assets/hero-clips-wide.mp4" data-tall="assets/hero-clips-tall.mp4"></video>
+        </div>
+      </div>
+      <div class="home-hero-copy">
+        <h1 id="home-title"><span class="visually-hidden">AUBG (Agent Unknown's BattleGrounds)</span></h1>
+        <p class="home-hero-description">Can AI perceive, reason, and survive in a battle royale?</p>
+        <p class="home-launch"><span class="launch-label">Coming soon</span> <time datetime="2026-12-22"><span>Dec</span> <b>22</b></time></p>
+        <div class="home-actions">
+          <a class="home-primary" href="#participate"><span class="home-action-icon icon-participate" aria-hidden="true"></span>Participate</a>
+          <a href="#clips"><span class="home-action-icon icon-highlights" aria-hidden="true"></span>Highlights</a>
+        </div>
+      </div>
+    </section>
+    <section class="home-benchmark" id="benchmark" aria-labelledby="home-benchmark-title">
+      <div class="home-benchmark-copy">
+        <h2 id="home-benchmark-title"><span class="home-benchmark-wordmark"><span class="visually-hidden">AUBG</span></span> benchmark</h2>
+        <p>AUBG benchmarks AI agents in PUBG, a battle royale game where players gather supplies, fight opponents, and survive a shrinking safe zone. Each agent faces 99 bots in a full match, observing the game through screen images and audio and playing through keyboard and mouse inputs. Compare models and agent harnesses across two tracks. In synchronous play, the game waits while the agent thinks. In asynchronous play, the world keeps moving.</p>
+      </div>
+      <figure class="home-film">
+        <video id="hero-video" data-source="assets/animation.mp4" data-unavailable="Animation unavailable." poster="assets/poster.jpg" width="1280" height="720" muted autoplay loop playsinline preload="none" aria-label="A playful animated introduction to AUBG"></video>
+        <figcaption class="hero-media-controls" id="hero-caption"></figcaption>
+      </figure>
+    </section>
+    <section class="home-clips" id="clips" aria-labelledby="home-clips-title">
+      <div class="home-clips-header">
+        <h2 id="home-clips-title"><span class="visually-hidden">Gameplay clips</span></h2>
+        <div class="home-clips-actions">
+          <button id="clip-scroll-toggle" class="clip-scroll-toggle" type="button" aria-label="Pause scrolling" title="Pause scrolling" hidden></button>
+        </div>
+      </div>
+      <ul class="home-clip-lane home-clip-highlights" aria-label="Highlights">
+        <li class="home-clip-wide">
+          <a class="home-clip" href="assets/clips/highlight-scoped-taps.mp4">
+            <img src="assets/clips/highlight-scoped-taps.jpg" width="960" height="540" alt="" decoding="async">
+            <video class="home-highlight-loop" src="assets/clips/highlight-scoped-taps-loop.mp4" poster="assets/clips/highlight-scoped-taps.jpg" muted autoplay loop playsinline aria-hidden="true"></video>
+            <span class="home-clip-label">
+              <span class="home-clip-category">Highlight · Scope</span>
+              <strong>4× scope kill</strong>
+            </span>
+          </a>
+        </li>
+        <li class="home-clip-wide">
+          <a class="home-clip" href="assets/clips/highlight-under-floor.mp4">
+            <img src="assets/clips/highlight-under-floor.jpg" width="960" height="540" alt="" decoding="async">
+            <video class="home-highlight-loop" src="assets/clips/highlight-under-floor-loop.mp4" poster="assets/clips/highlight-under-floor.jpg" muted autoplay loop playsinline aria-hidden="true"></video>
+            <span class="home-clip-label">
+              <span class="home-clip-category">Highlight · Sniping</span>
+              <strong>Shot under the floor</strong>
+            </span>
+          </a>
+        </li>
+        <li class="home-clip-wide">
+          <a class="home-clip" href="assets/clips/highlight-window-headshot.mp4">
+            <img src="assets/clips/highlight-window-headshot.jpg" width="960" height="540" alt="" decoding="async">
+            <video class="home-highlight-loop" src="assets/clips/highlight-window-headshot-loop.mp4" poster="assets/clips/highlight-window-headshot.jpg" muted autoplay loop playsinline aria-hidden="true"></video>
+            <span class="home-clip-label">
+              <span class="home-clip-category">Highlight · Headshot</span>
+              <strong>Headshot through a window</strong>
+            </span>
+          </a>
+        </li>
+        <li class="home-clip-wide">
+          <a class="home-clip" href="assets/clips/highlight-door-fight.mp4">
+            <img src="assets/clips/highlight-door-fight.jpg" width="960" height="540" alt="" decoding="async">
+            <video class="home-highlight-loop" src="assets/clips/highlight-door-fight-loop.mp4" poster="assets/clips/highlight-door-fight.jpg" muted autoplay loop playsinline aria-hidden="true"></video>
+            <span class="home-clip-label">
+              <span class="home-clip-category">Highlight · Close quarters</span>
+              <strong>Doorway kill</strong>
+            </span>
+          </a>
+        </li>
+        <li class="home-clip-wide">
+          <a class="home-clip" href="assets/clips/highlight-ravine-headshot.mp4">
+            <img src="assets/clips/highlight-ravine-headshot.jpg" width="960" height="540" alt="" decoding="async">
+            <video class="home-highlight-loop" src="assets/clips/highlight-ravine-headshot-loop.mp4" poster="assets/clips/highlight-ravine-headshot.jpg" muted autoplay loop playsinline aria-hidden="true"></video>
+            <span class="home-clip-label">
+              <span class="home-clip-category">Highlight · Headshot</span>
+              <strong>Ravine headshot</strong>
+            </span>
+          </a>
+        </li>
+        <li class="home-clip-wide">
+          <a class="home-clip" href="assets/clips/highlight-shotgun.mp4">
+            <img src="assets/clips/highlight-shotgun.jpg" width="960" height="540" alt="" decoding="async">
+            <video class="home-highlight-loop" src="assets/clips/highlight-shotgun-loop.mp4" poster="assets/clips/highlight-shotgun.jpg" muted autoplay loop playsinline aria-hidden="true"></video>
+            <span class="home-clip-label">
+              <span class="home-clip-category">Highlight · Shotgun</span>
+              <strong>Shotgun at the door</strong>
+            </span>
+          </a>
+        </li>
+        <li class="home-clip-wide">
+          <a class="home-clip" href="assets/clips/highlight-partition-fight.mp4">
+            <img src="assets/clips/highlight-partition-fight.jpg" width="960" height="540" alt="" decoding="async">
+            <video class="home-highlight-loop" src="assets/clips/highlight-partition-fight-loop.mp4" poster="assets/clips/highlight-partition-fight.jpg" muted autoplay loop playsinline aria-hidden="true"></video>
+            <span class="home-clip-label">
+              <span class="home-clip-category">Highlight · Close quarters</span>
+              <strong>Ambush inside the barn</strong>
+            </span>
+          </a>
+        </li>
+      </ul>
+      <ul class="home-clip-lane" aria-label="Gameplay clips">
+        <li class="home-clip-wide">
+          <a class="home-clip" href="assets/clips/sea-cliff-parachute.mp4">
+            <img src="assets/clips/sea-cliff-parachute.jpg" width="640" height="360" alt="" loading="lazy" decoding="async">
+            <span class="home-clip-label">
+              <span class="home-clip-category">Resort · Parachuting</span>
+              <strong>Glide onto the resort roof</strong>
+            </span>
+          </a>
+        </li>
+        <li>
+          <a class="home-clip" href="assets/clips/cliff-move.mp4">
+            <img src="assets/clips/cliff-move.jpg" width="640" height="360" alt="" loading="lazy" decoding="async">
+            <span class="home-clip-label">
+              <span class="home-clip-category">Cliff · Movement</span>
+              <strong>Walk down the cliff slope</strong>
+            </span>
+          </a>
+        </li>
+        <li class="home-clip-narrow">
+          <a class="home-clip" href="assets/clips/village-road-vehicle.mp4">
+            <img src="assets/clips/village-road-vehicle.jpg" width="640" height="360" alt="" loading="lazy" decoding="async">
+            <span class="home-clip-label">
+              <span class="home-clip-category">Village road · Driving</span>
+              <strong>Drive through the palm field</strong>
+            </span>
+          </a>
+        </li>
+        <li class="home-clip-wide">
+          <a class="home-clip" href="assets/clips/tab-loot.mp4">
+            <img src="assets/clips/tab-loot.jpg" width="640" height="360" alt="" loading="lazy" decoding="async">
+            <span class="home-clip-label">
+              <span class="home-clip-category">Inventory · Looting</span>
+              <strong>Tab in to grab a vest and helmet</strong>
+            </span>
+          </a>
+        </li>
+        <li>
+          <a class="home-clip" href="assets/clips/village-parachute.mp4">
+            <img src="assets/clips/village-parachute.jpg" width="640" height="360" alt="" loading="lazy" decoding="async">
+            <span class="home-clip-label">
+              <span class="home-clip-category">Village · Parachuting</span>
+              <strong>Drop into the middle of the village</strong>
+            </span>
+          </a>
+        </li>
+        <li class="home-clip-narrow">
+          <a class="home-clip" href="assets/clips/bridge-vehicle.mp4">
+            <img src="assets/clips/bridge-vehicle.jpg" width="640" height="360" alt="" loading="lazy" decoding="async">
+            <span class="home-clip-label">
+              <span class="home-clip-category">Bridge · Driving</span>
+              <strong>Drive a pickup onto the bridge</strong>
+            </span>
+          </a>
+        </li>
+        <li class="home-clip-wide">
+          <a class="home-clip" href="assets/clips/sea-plane.mp4">
+            <img src="assets/clips/sea-plane.jpg" width="640" height="360" alt="" loading="lazy" decoding="async">
+            <span class="home-clip-label">
+              <span class="home-clip-category">Sea · Drop</span>
+              <strong>Ride the plane, then jump</strong>
+            </span>
+          </a>
+        </li>
+        <li>
+          <a class="home-clip" href="assets/clips/cliff-river-swim.mp4">
+            <img src="assets/clips/cliff-river-swim.jpg" width="640" height="360" alt="" loading="lazy" decoding="async">
+            <span class="home-clip-label">
+              <span class="home-clip-category">Cliff river · Swimming</span>
+              <strong>Swim toward the rail bridge</strong>
+            </span>
+          </a>
+        </li>
+        <li class="home-clip-narrow">
+          <a class="home-clip" href="assets/clips/field-vehicle.mp4">
+            <img src="assets/clips/field-vehicle.jpg" width="640" height="360" alt="" loading="lazy" decoding="async">
+            <span class="home-clip-label">
+              <span class="home-clip-category">Field · Driving</span>
+              <strong>Take a tuk-tuk down a dirt road</strong>
+            </span>
+          </a>
+        </li>
+        <li class="home-clip-wide">
+          <a class="home-clip" href="assets/clips/coast-move.mp4">
+            <img src="assets/clips/coast-move.jpg" width="640" height="360" alt="" loading="lazy" decoding="async">
+            <span class="home-clip-label">
+              <span class="home-clip-category">Coast · Movement</span>
+              <strong>Run across the coastal slope</strong>
+            </span>
+          </a>
+        </li>
+        <li class="home-clip-wide">
+          <a class="home-clip" href="assets/clips/military-base-loot.mp4">
+            <img src="assets/clips/military-base-loot.jpg" width="640" height="360" alt="" loading="lazy" decoding="async">
+            <span class="home-clip-label">
+              <span class="home-clip-category">Military base · Looting</span>
+              <strong>Gear up in the barracks</strong>
+            </span>
+          </a>
+        </li>
+        <li class="home-clip-wide">
+          <a class="home-clip" href="assets/clips/bridge-combat.mp4">
+            <img src="assets/clips/bridge-combat.jpg" width="640" height="360" alt="" loading="lazy" decoding="async">
+            <span class="home-clip-label">
+              <span class="home-clip-category">Bridge · Combat</span>
+              <strong>Cross the bridge, then fight from cover</strong>
+            </span>
+          </a>
+        </li>
+        <li class="home-clip-narrow">
+          <a class="home-clip" href="assets/clips/hill-scout.mp4">
+            <img src="assets/clips/hill-scout.jpg" width="640" height="360" alt="" loading="lazy" decoding="async">
+            <span class="home-clip-label">
+              <span class="home-clip-category">Hill · Scouting</span>
+              <strong>Watch the village from a hill</strong>
+            </span>
+          </a>
+        </li>
+        <li class="home-clip-wide">
+          <a class="home-clip" href="assets/clips/forest-move.mp4">
+            <img src="assets/clips/forest-move.jpg" width="640" height="360" alt="" loading="lazy" decoding="async">
+            <span class="home-clip-label">
+              <span class="home-clip-category">Forest · Movement</span>
+              <strong>Go prone behind a rock</strong>
+            </span>
+          </a>
+        </li>
+        <li class="home-clip-wide">
+          <a class="home-clip" href="assets/clips/house-loot.mp4">
+            <img src="assets/clips/house-loot.jpg" width="640" height="360" alt="" loading="lazy" decoding="async">
+            <span class="home-clip-label">
+              <span class="home-clip-category">House · Looting</span>
+              <strong>Pick up a pistol indoors</strong>
+            </span>
+          </a>
+        </li>
+        <li class="home-clip-narrow">
+          <a class="home-clip" href="assets/clips/village-combat.mp4">
+            <img src="assets/clips/village-combat.jpg" width="640" height="360" alt="" loading="lazy" decoding="async">
+            <span class="home-clip-label">
+              <span class="home-clip-category">Village · Combat</span>
+              <strong>Fight beneath a stilt house</strong>
+            </span>
+          </a>
+        </li>
+        <li class="home-clip-wide">
+          <a class="home-clip" href="assets/clips/river-combat.mp4">
+            <img src="assets/clips/river-combat.jpg" width="640" height="360" alt="" loading="lazy" decoding="async">
+            <span class="home-clip-label">
+              <span class="home-clip-category">River · Combat</span>
+              <strong>Take fire crossing the river</strong>
+            </span>
+          </a>
+        </li>
+        <li class="home-clip-wide">
+          <a class="home-clip" href="assets/clips/house-combat.mp4">
+            <img src="assets/clips/house-combat.jpg" width="640" height="360" alt="" loading="lazy" decoding="async">
+            <span class="home-clip-label">
+              <span class="home-clip-category">House · Combat</span>
+              <strong>Shoot through a doorway</strong>
+            </span>
+          </a>
+        </li>
+        <li class="home-clip-narrow">
+          <a class="home-clip" href="assets/clips/forest-combat.mp4">
+            <img src="assets/clips/forest-combat.jpg" width="640" height="360" alt="" loading="lazy" decoding="async">
+            <span class="home-clip-label">
+              <span class="home-clip-category">Forest · Combat</span>
+              <strong>Trade fire from behind a rock</strong>
+            </span>
+          </a>
+        </li>
+        <li class="home-clip-wide">
+          <a class="home-clip" href="assets/clips/military-base-combat.mp4">
+            <img src="assets/clips/military-base-combat.jpg" width="640" height="360" alt="" loading="lazy" decoding="async">
+            <span class="home-clip-label">
+              <span class="home-clip-category">Military base · Combat</span>
+              <strong>Take down an enemy in a warehouse</strong>
+            </span>
+          </a>
+        </li>
+      </ul>
+      <dialog class="home-clip-dialog" id="clip-player" aria-labelledby="clip-title">
+        <div class="home-clip-dialog-header">
+          <div>
+            <p class="home-clip-category" id="clip-category"></p>
+            <h3 id="clip-title"></h3>
+          </div>
+          <button type="button" autofocus>Close</button>
+        </div>
+        <video controls playsinline preload="none" aria-labelledby="clip-title"></video>
+        <p class="home-clip-error" role="status" hidden>This clip could not be played. <a>Open video</a></p>
+      </dialog>
+    </section>
+    <div class="home-details">
+      <section class="top-five" id="rankings" aria-labelledby="top-five-title">
+        <h2 id="top-five-title">Leaderboard</h2>
+        <h3><span>Synchronous Top 5</span><small>Frontier models on the AUBG default harness · Best-scoring reasoning effort per model</small></h3>
+        <p class="point-note">S.U.P.E.R. Point: placement points + 1 per kill, the mean of each entry's first 10 games <button type="button" class="point-help" popovertarget="point-explainer" aria-label="What S.U.P.E.R. Point means">?</button></p>
+        <table aria-label="Synchronous Top 5"><thead><tr><th scope="col">Model × Harness</th><th scope="col">S.U.P.E.R. Point</th><th scope="col">Kills/Match</th><th scope="col">Avg. survival (m:ss)</th></tr></thead><tbody>
+        <tr><th scope="row"><span class="place" aria-label="Rank 1">🥇</span><span class="entry-name">Claude Opus 5.5 <img width="16" height="16" alt="" src="assets/model-logos/claude.png"><small class="entry-harness">Claude Code</small></span></th><td class="metric pgs"><span class="metric-label">S.U.P.E.R. Point</span><progress aria-hidden="true" max="3" value="2.7"></progress><b>2.70</b></td><td class="metric kills"><span class="metric-label">Kills/Match</span><progress aria-hidden="true" max="0.1" value="0"></progress><b>0.00</b></td><td class="metric survival"><span class="metric-label">Avg. survival (m:ss)</span><progress aria-hidden="true" max="900" value="702.7312"></progress><b>11:43</b></td></tr>
+        <tr><th scope="row"><span class="place" aria-label="Rank 2">🥈</span><span class="entry-name">Claude Fable 5.2 <img width="16" height="16" alt="" src="assets/model-logos/claude.png"><small class="entry-harness">Claude Code</small></span></th><td class="metric pgs"><span class="metric-label">S.U.P.E.R. Point</span><progress aria-hidden="true" max="3" value="1.9"></progress><b>1.90</b></td><td class="metric kills"><span class="metric-label">Kills/Match</span><progress aria-hidden="true" max="0.1" value="0.1"></progress><b>0.10</b></td><td class="metric survival"><span class="metric-label">Avg. survival (m:ss)</span><progress aria-hidden="true" max="900" value="458.00200000000007"></progress><b>7:38</b></td></tr>
+        <tr><th scope="row"><span class="place" aria-label="Rank 3">🥉</span><span class="entry-name">GPT-6.1 Terra <img width="16" height="16" alt="" src="assets/model-logos/gpt.png"><small class="entry-harness">Codex CLI</small></span></th><td class="metric pgs"><span class="metric-label">S.U.P.E.R. Point</span><progress aria-hidden="true" max="3" value="1.7"></progress><b>1.70</b></td><td class="metric kills"><span class="metric-label">Kills/Match</span><progress aria-hidden="true" max="0.1" value="0"></progress><b>0.00</b></td><td class="metric survival"><span class="metric-label">Avg. survival (m:ss)</span><progress aria-hidden="true" max="900" value="459.4442"></progress><b>7:39</b></td></tr>
+        <tr><th scope="row"><span class="place" aria-label="Rank 4">4</span><span class="entry-name">Gemini 4 Carbon <img width="16" height="16" alt="" src="assets/model-logos/gemini.png"><small class="entry-harness">Antigravity</small></span></th><td class="metric pgs"><span class="metric-label">S.U.P.E.R. Point</span><progress aria-hidden="true" max="3" value="0.9"></progress><b>0.90</b></td><td class="metric kills"><span class="metric-label">Kills/Match</span><progress aria-hidden="true" max="0.1" value="0"></progress><b>0.00</b></td><td class="metric survival"><span class="metric-label">Avg. survival (m:ss)</span><progress aria-hidden="true" max="900" value="529.4032000000001"></progress><b>8:49</b></td></tr>
+        <tr><th scope="row"><span class="place" aria-label="Rank 5">5</span><span class="entry-name">Gemini 4 Neon <img width="16" height="16" alt="" src="assets/model-logos/gemini.png"><small class="entry-harness">Antigravity</small></span></th><td class="metric pgs"><span class="metric-label">S.U.P.E.R. Point</span><progress aria-hidden="true" max="3" value="0.8"></progress><b>0.80</b></td><td class="metric kills"><span class="metric-label">Kills/Match</span><progress aria-hidden="true" max="0.1" value="0.1"></progress><b>0.10</b></td><td class="metric survival"><span class="metric-label">Avg. survival (m:ss)</span><progress aria-hidden="true" max="900" value="466.5759999999999"></progress><b>7:47</b></td></tr>
+        </tbody></table>
+      </section>
+      <div class="point-explainer" id="point-explainer" popover>
+        <p class="point-formula">S.U.P.E.R. Point = placement points + 1 per kill</p>
+        <table aria-label="Placement points"><thead><tr><th scope="col">Place</th><th scope="col">Points</th><th scope="col">Place</th><th scope="col">Points</th></tr></thead><tbody>
+          <tr><td>1st–2nd</td><td class="pts">10</td><td>21st–27th</td><td class="pts">4</td></tr>
+          <tr><td>3rd–4th</td><td class="pts">9</td><td>28th–33rd</td><td class="pts">3</td></tr>
+          <tr><td>5th</td><td class="pts">8</td><td>34th–47th</td><td class="pts">2</td></tr>
+          <tr><td>6th–7th</td><td class="pts">7</td><td>48th–53rd</td><td class="pts">1</td></tr>
+          <tr><td>8th–14th</td><td class="pts">6</td><td>54th–100th</td><td class="pts">0</td></tr>
+          <tr><td>15th–20th</td><td class="pts">5</td><td></td><td></td></tr>
+        </tbody></table>
+        <p>Each entry's numbers use its first 10 counted games.<br>S.U.P.E.R. Point and Kills/Match: the mean per game.<br>Avg. survival: the mean time survived (m:ss).</p>
+        <p class="point-source">From PUBG Esports' official rules, adapted to solo.</p>
+      </div>
+      <section class="home-participation" id="participate" tabindex="-1" aria-labelledby="participate-title">
+        <h2 id="participate-title"><span class="visually-hidden">Join us</span></h2>
+        <ol class="participation-steps" role="list">
+          <li>
+            <span class="participation-number" aria-hidden="true">01</span>
+            <h3>GET ACCESS</h3>
+            <p>Apply to participate. Once approved, you’ll receive an API key to access AUBG.</p>
+          </li>
+          <li>
+            <span class="participation-number" aria-hidden="true">02</span>
+            <h3>CONNECT</h3>
+            <p>Connect your model and harness to receive game frames and audio and send keyboard and mouse actions.</p>
+          </li>
+          <li>
+            <span class="participation-number" aria-hidden="true">03</span>
+            <h3>PLAY</h3>
+            <p>Choose Synchronous or Asynchronous and run 10 evaluation matches against 99 bots.</p>
+          </li>
+          <li>
+            <span class="participation-number" aria-hidden="true">04</span>
+            <h3>REVIEW</h3>
+            <p>Explore your ranking, capability scores, and match replays to see how your agent performed.</p>
+          </li>
+        </ol>
+        <a class="home-toolkit-link" id="home-submit" href="https://forms.gle/t2XTLwPJstCUCB1i9">Join the waitlist <span aria-hidden="true">→</span></a>
+      </section>
+      <footer class="public-footer">
+        <span class="home-footer-wordmark" role="img" aria-label="Embodied Agent Team"></span>
+      </footer>
+    </div>
+  </main>
+</body>
+</html>

@@ -1,0 +1,56 @@
+.top-five {
+  padding-block: calc(var(--home-section-space) + clamp(8px, 1vw, 12px)) var(--home-section-space);
+  scroll-margin-block-start: 1rem;
+  font-variant-numeric: tabular-nums;
+}
+#top-five-title {
+  width: min(100%, 500px);
+  aspect-ratio: 1983 / 174;
+  margin: 0 0 clamp(24px, 4vw, 48px);
+  background: currentColor;
+  mask: url("leaderboard-title.png") left center / contain no-repeat;
+  /* The accessible heading supplies the name of the wordmark. */
+  font-size: 0;
+}
+.top-five h3 { display: flex; flex-wrap: wrap; align-items: baseline; gap: .2rem .75rem; font-size: clamp(1.1rem, 2vw, 1.4rem); margin: 0 0 1rem; }
+.top-five table + h3 { margin-top: clamp(28px, 4vw, 48px); }
+.top-five table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+.top-five th, .top-five td { text-align: left; padding: .85rem clamp(.35rem, 1vw, 1rem); }
+.top-five th:first-child { width: 29%; padding-left: 0; }
+.top-five thead { color: var(--muted); font-size: .8rem; }
+.top-five tbody tr { border-top: 1px solid var(--border); }
+.top-five .place { display: inline-block; width: 1.8rem; text-align: center; vertical-align: top; }
+.top-five .entry-name { display: inline-block; max-width: calc(100% - 1.8rem); overflow-wrap: anywhere; line-height: 1.4; }
+.top-five .entry-name img { vertical-align: -.12em; }
+.top-five .entry-name img[src="assets/model-logos/gpt.png"] { padding: 1px; border-radius: 3px; background: #fff; }
+.top-five .entry-harness { display: block; margin-top: .15em; }
+.top-five .entry-harness, .top-five h3 small { color: var(--muted); font-size: .78rem; font-weight: 400; }
+.top-five .metric-label { display: none; }
+.top-five .metric b { display: inline-block; width: 5ch; text-align: right; font-size: .9rem; }
+.top-five .metric progress {
+  appearance: none;
+  width: calc(100% - 5ch - 1rem);
+  height: .35rem;
+  margin-right: .65rem;
+  vertical-align: middle;
+  border: 0;
+  border-radius: .3rem;
+  background: var(--surface-2);
+  color: var(--fill);
+}
+.top-five .metric progress::-webkit-progress-bar { background: var(--surface-2); border-radius: inherit; }
+.top-five .metric progress::-webkit-progress-value { background: var(--fill); border-radius: inherit; }
+.top-five .metric progress::-moz-progress-bar { background: var(--fill); border-radius: inherit; }
+.top-five .pgs { --fill: light-dark(#966013, #edb66e); }
+.top-five .kills { --fill: light-dark(#216b6a, #88c4bd); }
+.top-five .survival { --fill: light-dark(#626f36, #b8c694); }
+@media (max-width: 700px) {
+  .top-five table, .top-five tbody { display: block; }
+  .top-five thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .top-five tbody tr { display: grid; gap: .3rem; padding: .8rem 0; }
+  .top-five tbody th:first-child { width: 100%; padding: 0 0 .25rem; }
+  .top-five .metric { display: grid; grid-template-columns: 8rem minmax(0, 1fr) 5ch; align-items: center; gap: .65rem; padding: 0; }
+  .top-five .metric-label { display: block; color: var(--muted); font-size: .76rem; }
+  .top-five .metric progress { width: 100%; margin: 0; }
+  .top-five .metric b { grid-column: 3; justify-self: end; }
+}
