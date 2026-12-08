@@ -785,3 +785,24 @@ body { font-size: .875rem; line-height: 1.55; }
 .home-layout .home-hero :focus-visible,
 .home-layout .home-clips :focus-visible { outline-color: var(--focus); }
 
+.home-film-frame { position: relative; }
+.film-sound-toggle {
+  position: absolute; top: 10px; right: 10px;
+  display: inline-flex; align-items: center; gap: 6px;
+  min-height: 36px; padding: 6px 12px 6px 9px;
+  border: 1px solid rgb(255 255 255 / .28); border-radius: 18px;
+  background: rgb(17 17 17 / .62); color: #fff;
+  font: 600 .8125rem/1 var(--font); cursor: pointer;
+  backdrop-filter: blur(4px);
+}
+.film-sound-toggle:hover { background: rgb(17 17 17 / .82); }
+.film-sound-toggle:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+.film-sound-toggle svg { width: 20px; height: 20px; flex: none; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.film-sound-toggle .speaker { fill: currentColor; }
+.film-sound-toggle .waves { display: none; }
+.film-sound-toggle[aria-pressed="true"] .waves { display: inline; }
+.film-sound-toggle[aria-pressed="true"] .cross { display: none; }
+@media (max-width: 560px) {
+  .film-sound-toggle { top: 6px; right: 6px; padding: 6px; border-radius: 50%; min-width: 36px; justify-content: center; }
+  .film-sound-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+}

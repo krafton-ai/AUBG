@@ -90,7 +90,26 @@ function setupAnimation() {
       });
     }
   }
-  video.addEventListener("error", () => { caption.textContent = video.dataset.unavailable; });
+  const sound = document.getElementById("hero-sound");
+  function showSound() {
+    const on = !video.muted;
+    const label = on ? "Turn sound off" : "Turn sound on";
+    sound.setAttribute("aria-pressed", String(on));
+    sound.title = label;
+    sound.querySelector(".film-sound-label").textContent = on ? "Sound off" : "Sound on";
+  }
+  sound?.addEventListener("click", () => {
+    video.muted = !video.muted;
+    if (!video.muted && video.paused && visible) {
+      if (!video.hasAttribute("src")) video.src = video.dataset.source;
+      video.play().catch(() => { /* The native controls stay available. */ });
+    }
+  });
+  video.addEventListener("volumechange", () => { if (sound) showSound(); });
+  video.addEventListener("error", () => {
+    caption.textContent = video.dataset.unavailable;
+    if (sound) sound.hidden = true;
+  });
   motion.addEventListener("change", update);
   navigator.connection?.addEventListener("change", update);
   document.addEventListener("visibilitychange", update);

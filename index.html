@@ -48,7 +48,13 @@
         <p>AUBG benchmarks AI agents in PUBG, a battle royale game where players gather supplies, fight opponents, and survive a shrinking safe zone. Each agent faces 99 bots in a full match, observing the game through screen images and audio and playing through keyboard and mouse inputs. Compare models and agent harnesses across two tracks. In synchronous play, the game waits while the agent thinks. In asynchronous play, the world keeps moving.</p>
       </div>
       <figure class="home-film">
-        <video id="hero-video" data-source="assets/animation.mp4" data-unavailable="Animation unavailable." poster="assets/poster.jpg" width="1280" height="720" muted autoplay loop playsinline preload="none" aria-label="A playful animated introduction to AUBG"></video>
+        <div class="home-film-frame">
+          <video id="hero-video" data-source="assets/animation.mp4" data-unavailable="Animation unavailable." poster="assets/poster.jpg" width="1280" height="720" muted autoplay loop playsinline preload="none" aria-label="A playful animated introduction to AUBG"></video>
+          <button type="button" class="film-sound-toggle" id="hero-sound" aria-pressed="false" aria-label="Sound" title="Turn sound on">
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path class="speaker" d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path class="waves" d="M15.5 9a4.2 4.2 0 0 1 0 6M18 6.5a7.8 7.8 0 0 1 0 11"/><path class="cross" d="M15.5 9.5l5 5M20.5 9.5l-5 5"/></svg>
+            <span class="film-sound-label">Sound on</span>
+          </button>
+        </div>
         <figcaption class="hero-media-controls" id="hero-caption"></figcaption>
       </figure>
     </section>
