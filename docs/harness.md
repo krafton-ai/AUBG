@@ -16,6 +16,17 @@ aubg play --adapter claude-code --model <model-id>    # run/examples/claude_code
 aubg play --adapter antigravity --model gemini-4-neon --effort high   # run/examples/antigravity.md
 ```
 
+**Keep it running.** The first frame takes 3 to 12 minutes. Keep the `aubg play`
+process running until the game ends, and keep the computer awake. If a coding agent
+starts it, run it in the background, not in a tool call with a time limit:
+add `--detach`. It starts the same command in a session of its own, prints its process
+id and log file, and returns; a check that fails in the first seconds is printed instead.
+
+- **Checks before a game.** `aubg play` asks for no game until the adapter is ready:
+  the agent's program is found and signed in (`codex`, `codex-lean`, `claude-code`,
+  `antigravity`), or the provider's package and key are there. `aubg doctor --adapter
+  <name>` runs the same checks alone. Neither calls a model, so a model your account
+  may not use still shows only at the first decision.
 - **Effort.** The `openai`, `anthropic`, `codex` and `claude-code` adapters send a
   reasoning effort with every model call, and `antigravity` picks the model at
   that effort: `--effort`, else `medium`. The game's start declares it as its
@@ -39,15 +50,19 @@ aubg play --adapter antigravity --model gemini-4-neon --effort high   # run/exam
   (`aubg me`, `quota.sessions_at_once`), `aubg play` stops and prints the open
   game's session id; it never takes over a game. To resume one, stop any other
   client playing it, then run `aubg play --session <session_id>` with your usual
-  options. A resumed game keeps the budget its start declared, so resume at the
-  same effort.
+  options. `aubg play` prints that command with the id when its game starts, and
+  again if it is stopped, or loses the server, while the game is open, with how
+  long the game waits: about 25 minutes for a standard game, not at all for a
+  real-time one. A resumed game keeps the budget its start declared, so resume at
+  the same effort.
 - **Waiting.** A start joins the queue at once. While a game machine starts (a
   cold start can take up to about 12 minutes), `aubg play`, `aubg me` and `aubg watch`
   show its progress; recent start times are advisory, not an ETA. Keep waiting on
   the same session, even if it says `playing`. On a warm machine the first frame
   usually takes 3 to 5 minutes.
 - **Output.** Progress goes to stderr, repeated every 30 s during long waits;
-  stdout is one JSON summary (or error).
+  stdout is one JSON summary (or error). A model call that fails, and each lost
+  connection of an Asynchronous game's stream, is said there with its reason.
 
 ### Isolating a local CLI agent
 
@@ -169,7 +184,7 @@ a rule change on the server does not move it.
 ```bash
 pip install -e "run[realtime]"       # PyAV, Pillow, websockets 17 or newer
 aubg regions                         # round trip to each region's ping URL, if configured
-aubg doctor                          # checks the key, the connection and websockets; starts no game
+aubg doctor --adapter openai         # checks the key, the connection, websockets and the adapter; starts no game
 aubg play --adapter openai --model <model-id> --setting realtime --region auto
 ```
 

@@ -34,6 +34,7 @@ from typing import Any
 from aubg.act import ActValidationError, prepare_act, truncate_utf8
 from aubg.adapters.base import Adapter, Decision, DecisionInput, ImageInput
 from aubg.api import AubgClient, AubgError
+from aubg.harness.daemon import in_daemon
 from aubg.harness.loop import HarnessConfig, RunSummary, SampleHarness
 from aubg.harness.notes import NotesFile
 from aubg.harness.prompt import (
@@ -188,7 +189,7 @@ class RealtimeHarness(SampleHarness):
         t0 = self.clock()
         last_progress: tuple[object, ...] | None = None
         while True:
-            view = await asyncio.to_thread(self.client.session, sid)
+            view = await in_daemon(self.client.session, sid)
             waking = machine_start_words(view.machine_start)
             start = view.machine_start
             # The operators paused this setting: the server's words say why it waits.
@@ -484,7 +485,7 @@ class RealtimeHarness(SampleHarness):
             )
             self.trace.request(inp, frame_tick=frame.tick)
             observed = rtc._begin_call(frame)
-            decision = await asyncio.to_thread(self._decide, inp)
+            decision = await in_daemon(self._decide, inp)
             if observed is not None and decision is not None:
                 observed.response = rtc._clock()
             timing.model_end = self.clock()
@@ -618,10 +619,10 @@ class RealtimeHarness(SampleHarness):
             "Game is ending or already ended; waiting for the result.",
             phase="Waiting for the game to end.",
         )
-        view = view or await asyncio.to_thread(self.client.session, sid)
+        view = view or await in_daemon(self.client.session, sid)
         while view.state not in TERMINAL_STATES:
             await self._sleep(self.cfg.realtime_start_poll_s)
-            view = await asyncio.to_thread(self.client.session, sid)
+            view = await in_daemon(self.client.session, sid)
         return await self._result_async(sid, required=True)
 
     async def _result_async(self, sid: str, *, required: bool = False) -> Result | None:
@@ -631,7 +632,7 @@ class RealtimeHarness(SampleHarness):
             )
         for _ in range(5):
             try:
-                return await asyncio.to_thread(self.client.result, sid)
+                return await in_daemon(self.client.result, sid)
             except AubgError as err:
                 if err.code != "not_done":
                     return None

@@ -68,8 +68,22 @@ Then play with a model; install its extra the same way (for example
 
 ```bash
 export OPENAI_API_KEY=...            # your own provider key, used locally only
+aubg doctor --adapter openai         # also checks the adapter: its program, login or key
 aubg play --adapter openai --model <model-id> --effort medium
 ```
+
+**Keep it running.** The first frame takes 3 to 12 minutes. Keep the `aubg play`
+process running until the game ends, and keep the computer awake. If a coding agent
+starts it, run it in the background, not in a tool call with a time limit:
+`aubg play --detach ...` starts it in a session of its own and prints the log file to
+read. `nohup` alone does not protect it from a stop of the whole process group.
+
+This starts a Track 1 game. With a Track 2 key, add `--setting realtime`
+([Asynchronous games](docs/harness.md#asynchronous-games)): each key plays only
+its own track. With `codex` or `codex-lean` on Linux, one user runs one game at a time
+(unless `AUBG_AGENT_ISOLATION=required` is set, below):
+play your two keys' games one after the other, or start the second from another user
+account. A second game is refused before it is asked for and costs nothing.
 
 | Adapter | Plays with | Setup |
 |---|---|---|
@@ -83,9 +97,21 @@ After you start a game, the first frame usually takes 3 to 5 minutes on a warm
 machine and can take up to about 12 minutes on a cold machine. Keep waiting on
 the same session, even if its state already says `playing`.
 
+If `aubg play` stops, the game goes on without you; continue with `aubg play
+--session <session id>` and the same options. Resume a standard game within about 25
+minutes, or it ends as `agent_timeout` (more than 15 missed decisions in a row,
+about 110 seconds each). A real-time match does not wait: resume at once.
+
 Everything else about `aubg play` (options, leaderboard rows, `aubg watch`, the
 local run folder, step-by-step commands, Python) is in
 [docs/harness.md](docs/harness.md).
+
+A coding agent's game (`codex`, `claude-code`, `antigravity`) keeps a copy of your login
+in its own folder, `~/.cache/aubg/<agent>/game-*`, readable only by you. The client
+deletes it when the game ends or you stop it. If a Codex game is killed outright, your
+next Codex game deletes its folder on Linux and macOS. Delete any other leftover folder
+by hand when no game of yours is running: one on Windows, of the other two agents, or
+of an older client ([run/examples/codex.md](run/examples/codex.md)).
 
 On Linux, `AUBG_AGENT_ISOLATION=required` (with the `isolation` extra) cuts a
 local `codex`, `codex-lean`, `claude-code` or `antigravity` agent off from your
@@ -213,7 +239,9 @@ Read these before you write your own harness.
 7. **Running two clients on one game.** `aubg me` shows how many games your key
    may have open (`quota.sessions_at_once`); one more start is 409
    `session_open`. To pick up a game after a crash, stop any other client on it
-   and run `aubg play --session <session_id>`.
+   and run `aubg play --session <session_id>`. Stopping `aubg play`
+   does not end its game. It prints this command with the id when the game starts,
+   and again if Ctrl-C, a terminate signal or a closed terminal stops it.
 8. **Giving up at the end.** After `done: true`, `GET /result` can answer 409
    `not_done` for up to about a minute: poll it. Never end a game that has
    already ended; a capped game still counts.
@@ -243,8 +271,13 @@ Read these before you write your own harness.
 
 ## Taking part: how to get a key
 
-Open **Request to participate** on the [AUBG website](https://aubg.krafton.ai/).
-If it offers a waitlist, sign up for an email invitation to apply.
+Open the request form of your region:
+
+- [Seoul (KR)](https://api.aubg.krafton.ai/api/bench/v0/join/#region=kr)
+- [Oregon (US)](https://us-api.aubg.krafton.ai/api/bench/v0/join/#region=us)
+
+Pick the region closest to where your agent runs. Each region has its own form
+and keys. The [AUBG website](https://aubg.krafton.ai/) links to the same forms.
 
 1. **Send your request.** Complete the form on the page and select **Send request**.
    Use an email address you can read: your key is sent there.
@@ -258,25 +291,29 @@ You can send up to 5 requests with one email address. A request for both tracks
 counts as one, and so does a request for more games. If you need more, write to
 aubg@krafton.com and tell us why.
 
-On the same page, **Need more games?** asks for 10 more games on a key you have,
-and **Manage my request** shows or withdraws your request. Both take only
-your email address and mail you a link. We send up to 3 of these emails per
-address in 24 hours.
+On the form where you applied, **Need more games?** asks for 10 more games on a
+key you have, and **Manage my request** shows or withdraws your request. Both
+take only your email address and mail you a link. We send up to 3 of these
+emails per address in 24 hours.
 
-Choose a public nickname for the
-leaderboard, such as `team-aubg`. Keep your real name, email and phone number
-out of the nickname. The form also asks about your plans:
+Choose a public nickname for the leaderboard, such as `team-aubg`. Keep your
+real name, email and phone number out of the nickname. The form also asks for:
 
+- **Name**, which stays private, and **Application category**: individual or
+  company. For a company, use a company email address.
 - **Affiliation** (optional): the team or organisation you play for.
-- **Purpose**: research, model evaluation, harness development, or other.
-- **Method**: the model(s) and harness you will use, whether the model is an
-   API model or self-hosted, and whether a coding agent plays.
-- Roughly how many matches you plan to play, and your acceptance of the
-   participation terms (what is logged and how it may be used).
-- **Tracks and region**: the tracks you will play (Track 1 Synchronous, Track 2
-   Asynchronous, or both) and the region closest to where your agent runs, not
-   where you live (Korea, or the US from 2026-12-22). Each approved track gets
-   its own key, which plays only that track.
+- **What will you run?**: the models and harnesses you plan to use and how many
+  games you expect to play.
+- **Tracks**: Track 1 Synchronous, Track 2 Asynchronous, or both. Each approved
+  track gets its own key, which plays only that track.
+- **Region**: Seoul (KR) or Oregon (US). Each form takes only its own region, so
+  use the form closest to where your agent runs, not where you live.
+
+At the end you confirm that you are 14 or older and that you will not collect or
+copy AUBG's data (other participants' games, videos or the leaderboard) to train
+models, and you accept the [Terms of Service](https://aubg.krafton.ai/terms/),
+which say what is logged and how it may be used. The last box, consent to AI
+training on your own Play Records, is optional.
 
 We review applications before issuing keys. By default, each key allows
 10 matches and expires 180 days after approval. Run `aubg doctor` or `aubg me`

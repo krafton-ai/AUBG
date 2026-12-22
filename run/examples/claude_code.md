@@ -13,8 +13,14 @@ used or passed on.
 ```bash
 pip install -e "run[media]"          # beside README.md; see its "Quick start"
 CLAUDE_CONFIG_DIR=~/.claude claude auth login   # once: a Claude subscription sign-in
+aubg doctor --adapter claude-code    # finds the program and its login; starts no game
 aubg play --adapter claude-code --model <model-id> --effort high
 ```
+
+**Keep it running.** The first frame takes 3 to 12 minutes. Keep the `aubg play`
+process running until the game ends, and keep the computer awake. If a coding agent
+starts it, run it in the background, not in a tool call with a time limit:
+add `--detach`, which prints the log file to read.
 
 It needs the Claude Code CLI on `PATH` (or set `CLAUDE_BIN`) and a sign-in
 stored in `.credentials.json` in `$CLAUDE_CONFIG_DIR` (or `~/.claude`). Sign in

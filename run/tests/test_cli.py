@@ -2,13 +2,20 @@ from __future__ import annotations
 
 import io
 import json
+import signal
 import sys
+from pathlib import Path
 
 import httpx
 import pytest
 
+from aubg import cli
+from aubg.adapters.scripted import ScriptedAdapter
 from aubg.api import KEY_INVALID_HINT, AubgError
 from aubg.cli import build_parser, main
+from aubg.harness.loop import RunSummary, resume_words
+from aubg.harness.version import REFERENCE_RULES
+from aubg.wire.models import Setting
 
 
 @pytest.mark.parametrize(
@@ -206,8 +213,11 @@ def test_play_refuses_implicit_attachment_without_touching_game(
     assert code == 1
     error = json.loads(output.out)
     assert error["code"] == "session_open" and error["status"] == 409
-    assert f"Game {sid} is already open" in error["detail"]
-    assert f"--session {sid}" in error["detail"]
+    still = "running" if state == "playing" else "waiting to start"
+    assert error["detail"].startswith(
+        f"Your game is still {still}. Resume with: aubg play --session {sid} "
+    )
+    assert "did not attach" in error["detail"]
     assert "test-participant-key" not in output.out + output.err
     assert not server.act_bodies
     assert not server.ended
@@ -231,6 +241,195 @@ def test_play_explicit_session_resumes_and_can_end(run, client, server):
     assert not any(
         r.method == "POST" and r.url.path == "/v0/sessions" for r in server.requests
     )
+
+
+def _stop_at(monkeypatch, client, call, error):
+    def stop(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(client, call, stop)
+
+
+@pytest.mark.parametrize("resumed", [False, True])
+def test_play_interrupted_says_how_to_resume(run, client, server, monkeypatch, resumed):
+    extra = []
+    if resumed:
+        sid = client.start("first", client_token="tok-first-client").session_id
+        extra = ["--session", sid]
+    _stop_at(monkeypatch, client, "act", KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt) as stopped:
+        run("play", "--adapter", "scripted", *extra)
+    (sid,) = server.sessions
+    assert server.sessions[sid]["state"] == "playing" and not server.ended
+    assert stopped.value.__notes__ == [
+        f"Your game is still running. Resume with: aubg play --session {sid}"
+        " (add the --adapter and options you used). Resume within about 25 minutes,"
+        " or the game ends as agent_timeout."
+    ]
+
+
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGHUP"])
+def test_play_terminated_closes_the_adapter_and_says_how_to_resume(
+    run, client, server, monkeypatch, capsys, name
+):
+    number = getattr(signal, name, None)
+    if number is None:
+        pytest.skip(f"this system has no {name}")
+    before = signal.getsignal(number)
+    closed = []
+    monkeypatch.setattr(
+        ScriptedAdapter, "close", lambda self: closed.append(self), raising=False
+    )
+
+    def terminated(*args, **kwargs):
+        signal.raise_signal(number)
+
+    monkeypatch.setattr(client, "act", terminated)
+    with pytest.raises(SystemExit) as stopped:
+        run("play", "--adapter", "scripted")
+    assert stopped.value.code == 128 + number
+    (sid,) = server.sessions
+    assert server.sessions[sid]["state"] == "playing" and not server.ended
+    assert (
+        f"aubg: Your game is still running. Resume with: aubg play --session {sid}"
+        in (capsys.readouterr().err)
+    )
+    assert len(closed) == 1 and signal.getsignal(number) is before
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="no SIGHUP here")
+def test_play_under_nohup_goes_on_after_a_hang_up(run, client, monkeypatch):
+    before = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    act = client.act
+
+    def hung_up(*args, **kwargs):
+        signal.raise_signal(signal.SIGHUP)
+        return act(*args, **kwargs)
+
+    monkeypatch.setattr(client, "act", hung_up)
+    try:
+        code, summary = run("play", "--adapter", "scripted")
+        assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGHUP, before)
+    assert code == 0 and summary["result"]["reason"] == "died"
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="no SIGHUP here")
+def test_play_whose_terminal_is_gone_still_leaves_as_a_hang_up(
+    run, client, monkeypatch
+):
+    class Gone:
+        def write(self, text):
+            raise OSError(5, "Input/output error")
+
+        def flush(self):
+            raise OSError(5, "Input/output error")
+
+    def closed(*args, **kwargs):
+        monkeypatch.setattr("sys.stderr", Gone())
+        signal.raise_signal(signal.SIGHUP)
+
+    def second(sid):  # a closing terminal often sends two
+        signal.raise_signal(signal.SIGHUP)
+        raise httpx.ConnectError("no network")
+
+    monkeypatch.setattr(client, "act", closed)
+    monkeypatch.setattr(client, "peek", second)
+    with pytest.raises(SystemExit) as stopped:
+        run("play", "--adapter", "scripted")
+    assert stopped.value.code == 128 + signal.SIGHUP
+
+
+def test_play_names_its_game_at_the_start(client, server, tmp_path, capsys):
+    argv = ["--runs-dir", str(tmp_path), "play", "--adapter", "scripted"]
+    assert main(argv, client_factory=lambda args: client) == 0
+    (sid,) = server.sessions
+    lines = capsys.readouterr().err.splitlines()
+    (at,) = [n for n, line in enumerate(lines) if f"--session {sid}" in line]
+    assert lines[at].endswith(
+        f"Your game is {sid}. If this command stops, the game goes on without you."
+        f" Continue with: aubg play --session {sid} and the same options."
+        " Resume within about 25 minutes, or the game ends as agent_timeout."
+    )
+    assert at < next(n for n, line in enumerate(lines) if "act 1" in line)
+
+
+def test_the_time_to_resume_follows_the_game_and_its_rules():
+    assert "resume now" in resume_words("s", "playing", Setting.realtime)
+    assert resume_words("s", None, Setting.standard) == (
+        "Your game may still be running. Resume with: aubg play --session s"
+        " (add the --adapter and options you used). Resume within about 25 minutes,"
+        " or the game ends as agent_timeout."
+    )
+    for budget_s, misses, words in [
+        (60.0, 3, "3 minutes"),
+        (30.0, 1, "1 minute,"),
+        (60.0, 19, "15 minutes"),  # rounded down: never past the end
+    ]:
+        rules = REFERENCE_RULES.model_copy(
+            update={"decision_budget_s": budget_s, "max_misses_in_row": misses}
+        )
+        assert f"about {words}" in resume_words("s", "playing", Setting.standard, rules)
+
+
+def test_play_interrupted_in_the_queue_says_so(run, client, monkeypatch):
+    _stop_at(monkeypatch, client, "observe", KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt) as stopped:
+        run("play", "--adapter", "scripted")
+    assert "Your game is still waiting to start. Resume" in stopped.value.__notes__[0]
+    assert "within" not in stopped.value.__notes__[0]  # nothing is missed yet
+
+
+def test_play_interrupted_after_the_game_says_nothing(run, client, monkeypatch):
+    _stop_at(monkeypatch, client, "result", KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt) as stopped:
+        run("play", "--adapter", "scripted")
+    assert not hasattr(stopped.value, "__notes__")
+
+
+def test_play_interrupted_offline_asks_once(run, client, server, monkeypatch):
+    asked = []
+
+    def offline(method, url, **kwargs):
+        asked.append((method, kwargs["timeout"]))
+        raise httpx.ConnectError("no network")
+
+    def stop(*args, **kwargs):
+        monkeypatch.setattr(client._http, "request", offline)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(client, "act", stop)
+    with pytest.raises(KeyboardInterrupt) as stopped:
+        run("play", "--adapter", "scripted")
+    assert "Your game may still be running. Resume" in stopped.value.__notes__[0]
+    assert asked.count(("GET", 3.0)) == 1
+
+
+def test_play_that_loses_an_open_game_says_how_to_resume(
+    client, server, tmp_path, monkeypatch, capsys
+):
+    """An error the client does not end the game for, and a stream that closed
+    without a result: both name the open game on stderr, JSON stays on stdout."""
+    refused = AubgError(403, "forbidden", "refused")
+    argv = ["--runs-dir", str(tmp_path), "play", "--adapter", "scripted"]
+    with monkeypatch.context() as patch:
+        _stop_at(patch, client, "act", refused)
+        assert main(argv, client_factory=lambda args: client) == 1
+    (sid,) = server.sessions
+    output = capsys.readouterr()
+    assert json.loads(output.out)["code"] == "forbidden"
+    assert (
+        f"aubg: Your game is still running. Resume with: aubg play --session {sid}"
+        in (output.err)
+    )
+    monkeypatch.setattr(
+        "aubg.harness.run_session", lambda *a: RunSummary(session_id=sid)
+    )
+    assert main(argv, client_factory=lambda args: client) == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out)["result"] is None
+    assert f"--session {sid}" in output.err
 
 
 def test_doctor_without_env(monkeypatch, capsys):
@@ -438,3 +637,97 @@ def test_mcp_server_names_a_bad_base_url(monkeypatch, capsys):
     monkeypatch.setenv("AUBG_API_KEY", "test-key")
     assert mcp_server.main([]) == 2
     assert "base_url must be an http(s) URL" in capsys.readouterr().err
+
+
+def test_play_checks_the_adapter_before_it_asks_for_a_game(run, server, monkeypatch):
+    from aubg.adapters.base import AdapterError
+
+    class Unready:
+        name = "codex"
+        provider = "openai"
+        model = "m"
+        closed = False
+
+        def preflight(self) -> None:
+            raise AdapterError("no Codex login")
+
+        def converse(self, inp: object) -> object:
+            raise AssertionError("no game, no model call")
+
+        def close(self) -> None:
+            self.closed = True
+
+    adapter = Unready()
+    monkeypatch.setattr("aubg.adapters.get_adapter", lambda name, **kw: adapter)
+    code, out = run("play", "--adapter", "codex", "--model", "m")
+    assert code == 1 and out["code"] == "adapter_error"
+    assert out["detail"] == "no Codex login"
+    assert server.sessions == {} and adapter.closed
+
+    monkeypatch.setenv("AUBG_API_KEY", "x")
+    monkeypatch.setenv("AUBG_BASE_URL", "http://testserver/v0")
+    code, out = run("doctor", "--adapter", "codex")
+    assert code == 1 and out["me"]["ok"] is True
+    assert out["adapter"] == {"ok": False, "name": "codex", "detail": "no Codex login"}
+    monkeypatch.setattr(Unready, "preflight", lambda self: None)
+    code, out = run("doctor", "--adapter", "codex")
+    assert code == 0 and out["adapter"] == {"ok": True, "name": "codex"}
+    assert server.sessions == {}
+
+
+def test_play_says_to_keep_the_process_running(client, capsys, tmp_path):
+    args = ["--runs-dir", str(tmp_path), "play", "--adapter", "scripted"]
+    assert main(args, client_factory=lambda _: client) == 0
+    err = capsys.readouterr().err
+    assert "takes 3 to 12 minutes. Keep this process running" in err
+    assert "keep the computer awake" in err and "aubg play --detach" in err
+
+
+@pytest.mark.parametrize("exits", [None, 1])
+def test_play_detach_starts_its_own_session_with_a_log(
+    exits, monkeypatch, capsys, tmp_path
+):
+    started: dict = {}
+
+    class Proc:
+        pid = 4321
+
+        def __init__(self, argv, **kwargs):
+            started.update(kwargs, argv=argv)
+            kwargs["stdout"].write(b"aubg: no Codex login\n")
+
+        def wait(self, timeout):
+            if exits is None:
+                raise cli.subprocess.TimeoutExpired("aubg", timeout)
+            return exits
+
+    monkeypatch.setattr(cli.subprocess, "Popen", Proc)
+    monkeypatch.delenv(cli.DETACHED_ENV, raising=False)
+    args = ["--runs-dir", str(tmp_path), "play", "--adapter", "scripted", "--detach"]
+
+    def no_client(_):
+        raise AssertionError("the process that detaches asks for nothing")
+
+    code = main(args, client_factory=no_client)
+    got = capsys.readouterr()
+    assert started["argv"][1:] == ["-m", "aubg.cli", *args]
+    assert started["start_new_session"] is True
+    assert started["env"][cli.DETACHED_ENV] == "1"
+    if exits is None:
+        out = json.loads(got.out)
+        assert code == 0 and out["pid"] == 4321
+        assert Path(out["log"]).read_text() == "aubg: no Codex login\n"
+        assert Path(out["log"]).parent == tmp_path / "play-logs"
+    else:
+        assert code == exits and "no Codex login" in got.err and not got.out
+
+
+def test_the_detached_process_plays_the_game_itself(
+    client, monkeypatch, capsys, tmp_path
+):
+    monkeypatch.setenv(cli.DETACHED_ENV, "1")
+    args = ["--runs-dir", str(tmp_path), "play", "--adapter", "scripted", "--detach"]
+    assert main(args, client_factory=lambda _: client) == 0
+    got = capsys.readouterr()
+    assert json.loads(got.out)["acts"] == 3
+    assert "coding agent" not in got.err

@@ -2,6 +2,37 @@
 
 All notable changes to the `aubg` client. Versions follow PEP 440.
 
+## Unreleased: checks before a game is asked for, and no silent waiting
+
+- `aubg play` finds the agent's program and its login (`codex`, `codex-lean`,
+  `claude-code`, `antigravity`) before it asks for a game. A missing one showed only at
+  the first decision, in a game that already counted. `aubg doctor --adapter <name>`
+  runs the same checks.
+- The stream of an Asynchronous game trusts the same certificates as the client's HTTP
+  requests. On a Python whose own certificate store is empty the key worked, the
+  game started and its stream never opened.
+- Each failed connection of the stream, and repeated failures of the model, are said on
+  stderr with the reason.
+- `aubg play` says at its start to keep the process running and the computer awake.
+  `aubg play --detach` plays in the background with a log file, so a coding agent's
+  shell with a time limit does not stop it.
+- A killed Codex game's folder, which holds a copy of your login, is removed by your next
+  Codex game on macOS too, not only on Linux. The folder the games' folders are in
+  is now closed to other users of the computer (each game's own always was).
+- Windows: Codex's output is read as UTF-8 (a curly quote ended the reader, and the
+  game went on without an answer), and a program that npm installed is found.
+
+## Unreleased: a stopped `aubg play` says how to resume its game
+
+When you stop `aubg play` (Ctrl-C, SIGTERM or a closed terminal), or it loses the
+server, while its game is still open, it prints `Your game is still running. Resume
+with: aubg play --session <id>` and how long the game waits: about 25 minutes for a
+standard game, not at all for a real-time one. Stopping the command never ended the
+game; now it says so. The same command is printed once when the game starts, because
+a killed process can print nothing. A plain `aubg play` that meets your open game
+answers `session_open` with the same line. A stopped real-time game also leaves at
+once; before, Ctrl-C waited for the model call to end.
+
 ## Unreleased: up to 5 requests with one email address
 
 `POST /applications` takes up to 5 requests with one email address; a request for both

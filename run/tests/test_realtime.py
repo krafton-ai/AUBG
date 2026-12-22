@@ -6,6 +6,8 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
+import signal
 import sys
 import threading
 from typing import Any
@@ -18,6 +20,7 @@ from websockets.asyncio.server import serve  # noqa: E402
 
 from aubg.adapters.base import AdapterError  # noqa: E402
 from aubg.adapters.scripted import ScriptedAdapter  # noqa: E402
+from aubg.cli import _signals_stop  # noqa: E402
 from aubg.harness import HarnessConfig  # noqa: E402
 from aubg.harness.realtime import RealtimeHarness  # noqa: E402
 from aubg.progress import PlayProgress  # noqa: E402
@@ -838,6 +841,26 @@ def _harness_run(make_client, server_factory, fake_stream, tmp_path, script, **c
     return run(main()), server, fs, adapter
 
 
+def test_a_terminate_signal_does_not_wait_for_the_model_call(
+    make_client, server_factory, fake_stream, tmp_path
+):
+    release, answered = threading.Event(), threading.Event()
+
+    def script(inp, i):
+        os.kill(os.getpid(), signal.SIGTERM)
+        release.wait(8)  # a slow model
+        answered.set()
+        return {"reasoning": "late", "chunk": [{"keys": ["w"], "repeat": 2}]}
+
+    try:
+        with pytest.raises(SystemExit) as stopped, _signals_stop():
+            _harness_run(make_client, server_factory, fake_stream, tmp_path, script)
+        assert stopped.value.code == 128 + signal.SIGTERM
+        assert not answered.is_set()
+    finally:
+        release.set()
+
+
 def test_harness_plays_and_answers_pings_while_thinking(
     make_client, server_factory, fake_stream, tmp_path
 ):
@@ -1526,3 +1549,46 @@ def test_an_act_sent_after_a_reconnect_is_answered_on_that_connection(fake_strea
     assert rtc.reconnects == 1 and sent_on == 1
     (got,) = rtc.receipts_for(act.act_id)
     assert got.connection == sent_on
+
+
+@pytest.mark.parametrize("scheme", ["wss", "ws"])
+def test_a_wss_stream_trusts_what_the_http_requests_trust(monkeypatch, scheme):
+    """A Python with an empty certificate store reached the API and never the
+    stream: the game was asked for, counted and never seen."""
+    from aubg import realtime as rt
+
+    got: dict[str, Any] = {}
+    context = object()
+
+    async def fake_connect(url, **kwargs):
+        got.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(rt, "_require_websockets", lambda: fake_connect)
+    monkeypatch.setattr(rt.httpx, "create_ssl_context", lambda: context)
+    asyncio.run(websockets_connector(f"{scheme}://aubg.example/v0/s", {}))
+    assert got.get("ssl") is (context if scheme == "wss" else None)
+    assert ("ssl" in got) == (scheme == "wss")  # ws:// refuses the argument
+
+
+def test_each_failed_connection_is_said_with_its_reason(monkeypatch):
+    from aubg import realtime as rt
+
+    said: list[str] = []
+    monkeypatch.setattr(rt, "report", lambda text, *a, **_: said.append(text % a))
+
+    async def connect(url: str, headers: dict[str, str]):
+        raise OSError("certificate verify failed for key test-key")
+
+    async def main():
+        rtc = RealtimeClient(
+            "http://127.0.0.1:1/v0", "test-key", "s", connect=connect, max_reconnects=2
+        )
+        rtc._sleep = _no_sleep
+        with pytest.raises(StreamError):
+            await rtc.run()
+
+    asyncio.run(main())
+    assert len(said) == 3
+    assert "(try 1 of 3): certificate verify failed" in said[0]
+    assert "test-key" not in " ".join(said)

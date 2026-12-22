@@ -318,3 +318,22 @@ def test_explicit_resume_and_repeated_commands_do_not_duplicate_output(
         r.worker.joined and r not in progress.logger.handlers
         for r in terminal.instances
     )
+
+
+def test_repeated_model_failures_are_counted_not_silent(monkeypatch, tmp_path):
+    from aubg.adapters.base import AdapterError
+    from aubg.harness import loop
+
+    said: list[str] = []
+    monkeypatch.setattr(loop, "report", lambda text, *a, **_: said.append(text % a))
+
+    class Bare:
+        _adapter_errors: set[str] = set()
+        _model_failures = 0
+
+    for _ in range(9):
+        loop.SampleHarness._model_failed(Bare, AdapterError("refused"))  # type: ignore[arg-type]
+    assert said == [
+        "Model call failed: refused",
+        *(f"Model calls failed so far: {n}. Last: refused" for n in (2, 4, 8)),
+    ]

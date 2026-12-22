@@ -48,6 +48,7 @@ from aubg.harness.prompt import (
 )
 from aubg.harness.result import wait_for_result
 from aubg.harness.trace import HarnessTrace, SessionStore
+from aubg.harness.version import REFERENCE_RULES
 from aubg.harness.zero_shot import REALTIME_TURN_BUDGET_S
 from aubg.media import model_image
 from aubg.progress import machine_start_words, report
@@ -69,6 +70,7 @@ from aubg.wire.models import (
     RegionChoice,
     Result,
     Rules,
+    SessionState,
     Setting,
     StepInput,
     Track,
@@ -154,6 +156,8 @@ class HarnessConfig:
     realtime_turn_timeout_s: float = REALTIME_TURN_BUDGET_S
 
     trace: bool | None = None
+    #: Called once with the game's session id, as soon as it is known.
+    on_session: Callable[[str], None] | None = None
 
     def __post_init__(self) -> None:
         # Older callers pass None explicitly; keep the request and tools aligned.
@@ -184,6 +188,44 @@ class RunSummary:
     agent_restarts: int | None = None
 
 
+def resume_limit(setting: Setting, rules: Rules | None = None) -> str:
+    """How long an open game waits for its player. A standard game ends once more than
+    ``max_misses_in_row`` decisions in a row are missed, each after its budget. The
+    decision a stopped player was in has used part of its own, so it is not
+    counted, and the minutes are rounded down. No *rules*: the reference ones."""
+    if setting == Setting.realtime:
+        return "The match goes on without you, so resume now."
+    rules = rules or REFERENCE_RULES
+    minutes = int(rules.max_misses_in_row * rules.decision_budget_s / 60)
+    about = minutes - minutes % 5 if minutes >= 10 else max(1, minutes)
+    return (
+        f"Resume within about {about} minute{'s' if about > 1 else ''}, or the game"
+        " ends as agent_timeout."
+    )
+
+
+def resume_words(
+    sid: str,
+    state: str | None = "playing",
+    setting: Setting | None = None,
+    rules: Rules | None = None,
+) -> str:
+    """What to tell a player about an open game that no ``aubg play`` of theirs
+    plays: that it goes on, the command that resumes it and, when the setting is
+    known and the game has started, how long it waits. *state* None: unknown."""
+    if state is None:
+        still = "may still be running"
+    elif state in (SessionState.queued, SessionState.starting):
+        still, setting = "is still waiting to start", None
+    else:
+        still = "is still running"
+    return (
+        f"Your game {still}. Resume with: aubg play --session {sid}"
+        " (add the --adapter and options you used)"
+        + (f". {resume_limit(setting, rules)}" if setting is not None else "")
+    )
+
+
 class SampleHarness:
     def __init__(
         self,
@@ -204,6 +246,7 @@ class SampleHarness:
         #: The adapter error texts already reported, so a failing model is
         #: named once per distinct error instead of once per call.
         self._adapter_errors: set[str] = set()
+        self._model_failures = 0
         #: The game being played and its summary, once it started (the crash
         #: guard, :mod:`aubg.harness.crash`, ends that game).
         self.session_id: str | None = None
@@ -233,6 +276,8 @@ class SampleHarness:
 
     def _start(self) -> str:
         sid = self._start_or_resume()
+        if self.cfg.on_session is not None:
+            self.cfg.on_session(sid)
         if (launch := _launch.get()) is not None:
             launch.session_id = sid
         return sid
@@ -274,9 +319,8 @@ class SampleHarness:
                 raise AubgError(
                     409,
                     "session_open",
-                    f"Game {sid} is already open; this play command did not attach. "
-                    "To resume intentionally, stop the other client if it is "
-                    f"running and rerun with --session {sid}.",
+                    f"{resume_words(sid, err.body.get('state'))}. This play command "
+                    "did not attach; if another client plays that game, stop it first.",
                     err.body,
                 ) from err
             raise
@@ -350,7 +394,9 @@ class SampleHarness:
 
     def _model_failed(self, err: AdapterError) -> None:
         """Name each distinct model error text once per game (at most
-        ``MAX_DISTINCT_ERRORS`` texts, each cut to ``MAX_ERROR_TEXT_BYTES``)."""
+        ``MAX_DISTINCT_ERRORS`` texts, each cut to ``MAX_ERROR_TEXT_BYTES``), and
+        say the count at 2, 4, 8, ... failures, so repeats are not silent."""
+        self._model_failures += 1
         text = truncate_utf8(str(err) or type(err).__name__, MAX_ERROR_TEXT_BYTES)
         if (
             text not in self._adapter_errors
@@ -358,6 +404,10 @@ class SampleHarness:
         ):
             self._adapter_errors.add(text)
             report("Model call failed: %s", text)
+        elif self._model_failures.bit_count() == 1:
+            report(
+                "Model calls failed so far: %d. Last: %s", self._model_failures, text
+            )
 
     def _send_paused(
         self, sid: str, req: ActRequest, timing: dict[str, Any] | None = None

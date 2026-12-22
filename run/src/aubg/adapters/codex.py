@@ -86,7 +86,13 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from aubg.adapters import isolation
-from aubg.adapters.agent_cli import PRIVATE_READ_LIMIT, open_private, popen
+from aubg.adapters.agent_cli import (
+    PRIVATE_READ_LIMIT,
+    open_private,
+    popen,
+    private_root,
+    require_program,
+)
 from aubg.adapters.agent_trace import (
     AgentTrace,
     CodexReader,
@@ -168,7 +174,7 @@ HOMES_ROOT = Path("/home")
 #: any games folder, is not in that game's deny list, so one user runs one
 #: Codex game at a time. Run games side by side under separate user accounts.
 ACCOUNT_LOCK = "codex.lock"
-#: In each game's folder (Linux): held by the game until ``close``, and dropped
+#: In each game's folder (Linux and macOS): held by the game until ``close``, and dropped
 #: by the kernel when the game's process dies, so a folder is finished by a
 #: later game only when its own game has stopped.
 GAME_ALIVE = "alive.lock"
@@ -188,6 +194,8 @@ DENY_PROFILE = "aubg"
 #: Environment variables the app server never gets: a model or cloud key would
 #: bill something other than the login, and this tool's own settings are not its.
 ENV_DROP = ("AUBG_", "OPENAI_", "ANTHROPIC_", "GEMINI_", "AWS_")
+#: Variables Codex signs in with instead of ``LOGIN_FILE``.
+LOGIN_ENV = ("CODEX_API_KEY", "CODEX_ACCESS_TOKEN")
 #: Where each game's folders go: the Codex home, the work folder and the skill.
 GAMES_DIR = Path("~/.cache/aubg/codex").expanduser()
 RATE_LIMITS_READ = "account/rateLimits/read"
@@ -275,15 +283,15 @@ def _refreshed(
 
 
 def _recover_left_games(root: Path, login_home: Path, writeback: bool) -> None:
-    """Finish the games of this user that were killed before ``close``: run
-    only under the user's lock (no Codex game of the user runs), before the new
-    game copies the login in. Only real folders named ``game-*`` owned by this
-    user, by their exact path from the listing, are touched; links are never
-    followed. A folder is finished only when its own game has stopped (its
+    """Finish the games of this user that were killed before ``close``, before
+    the new game copies the login in. Other games may be running (on Linux the
+    user's lock allows none; on macOS it does not exist). Only real folders named
+    ``game-*`` owned by this user, by their exact path from the listing, are
+    touched; links are never followed. A folder is finished only when its own game has stopped (its
     ``GAME_ALIVE`` lock is free); one whose game still runs, or that has no
     such lock file, is left alone. The newest stopped one (by its start record)
-    may write back a refreshed login, under the same rule as ``close``; every
-    stopped one is removed. The start record exists only when that game had
+    that refreshed its login writes it back, under the same rule as ``close``;
+    every stopped one is removed. The start record exists only when that game had
     write-back on, so a game that opted out is never written back."""
     left: list[tuple[int, Path, int]] = []
     unknown = 0  # folders without the lock file (an older client's, or cut short)
@@ -318,15 +326,18 @@ def _recover_left_games(root: Path, login_home: Path, writeback: bool) -> None:
         if not left:
             return
         left.sort(key=lambda item: item[0], reverse=True)
-        newest = left[0][1]
-        start = _read_login_start(newest)
         main_login = login_home / LOGIN_FILE
-        game_login = newest / "home" / LOGIN_FILE
-        if start is None:
+        starts = [(path, _read_login_start(path)) for _key, path, _held in left]
+        if not any(start for _path, start in starts):
             why = "no start record (write-back was off or it is unreadable)"
         elif not writeback:
             why = "login write-back is off; nothing copied back"
-        elif _refreshed(start, game_login, main_login):
+        else:
+            why = "no login to copy back"
+        for path, start in starts if writeback else []:
+            game_login = path / "home" / LOGIN_FILE
+            if start is None or not _refreshed(start, game_login, main_login):
+                continue
             try:
                 _copy_private(
                     game_login,
@@ -335,10 +346,9 @@ def _recover_left_games(root: Path, login_home: Path, writeback: bool) -> None:
                     src_root=game_login.parent,
                 )
                 why = "its refreshed login was copied back"
+                break
             except OSError as e:  # e.g. a link the agent left: never followed
                 why = f"its login was not copied back ({e.strerror or e})"
-        else:
-            why = "no login to copy back"
         print(
             f"aubg: removed {len(left)} Codex game folder(s) left by a stopped "
             f"game in {root} ({why})",
@@ -447,7 +457,7 @@ class CodexAdapter(TracedAdapter):
         self._lock: Any = (
             _take_account_lock() if _on_linux() and not isolation.required() else None
         )
-        self._alive: Any = None  # the game folder's GAME_ALIVE lock (Linux)
+        self._alive: Any = None  # the game folder's GAME_ALIVE lock (not Windows)
         try:
             self.model = model
             if isolation.required():
@@ -459,14 +469,14 @@ class CodexAdapter(TracedAdapter):
                 login_home or os.environ.get("CODEX_HOME") or Path.home() / ".codex"
             ).expanduser()
             root = isolation.games_root(Path(games_dir or GAMES_DIR).expanduser())
-            root.mkdir(parents=True, exist_ok=True)
+            private_root(root, tighten=games_dir is None)
             self._games_dir = root
-            if self._lock is not None:
-                # Under the lock no other Codex game of this user runs, so any
-                # game folder here was left by a game that was killed.
+            if _has_flock():
+                # Each game holds its folder's own lock while it runs, so a
+                # folder whose lock is free was left by a game that was killed.
                 _recover_left_games(root, self._login_home, login_writeback)
             self._dir = Path(tempfile.mkdtemp(prefix="game-", dir=root))
-            if self._lock is not None:
+            if _has_flock():
                 self._alive = _hold_game(self._dir)
             self._home = self._dir / "home"
             self._skill_root = self._dir / "skills"
@@ -676,6 +686,24 @@ class CodexAdapter(TracedAdapter):
 
     # ------------------------------------------------------------ transport
 
+    def preflight(self) -> None:
+        """Before a game is asked for: Codex is installed and signed in. Without
+        this, a missing one showed only at the first turn of a counted game."""
+        if isolation.required():
+            return  # the agent box has its own programs and model route
+        require_program(self._codex, "Codex CLI", "CODEX_BIN")
+        if (
+            self._loginless
+            or (self._home / LOGIN_FILE).is_file()
+            or any(os.environ.get(name) for name in LOGIN_ENV)
+        ):
+            return
+        raise AdapterError(
+            f"no Codex login in {self._login_home}: run `codex login`. A login kept "
+            'in the system keyring is not read: set cli_auth_credentials_store = "file" '
+            "in Codex's config.toml and sign in again"
+        )
+
     def argv(self) -> list[str]:
         """The app server's command line, inside the sandbox when it is on."""
         cmd = [self._codex, "app-server"]
@@ -790,6 +818,12 @@ class CodexAdapter(TracedAdapter):
         self._send({"id": self._limits_read_id, "method": RATE_LIMITS_READ})
 
     def _read(self) -> None:
+        try:
+            self._read_messages()
+        finally:  # a turn never waits for a reader that is gone
+            self._inbox.put(None)
+
+    def _read_messages(self) -> None:
         assert self._proc is not None and self._proc.stdout is not None
         for line in self._proc.stdout:
             line = line.strip()
@@ -822,7 +856,6 @@ class CodexAdapter(TracedAdapter):
                 self._trace("<", msg)
             self._inbox.put(msg)
             self.agent_trace.observe(msg)
-        self._inbox.put(None)
 
     def _note_limits(self, snaps: dict[str, dict[str, Any]], *, start: bool) -> None:
         """Merge rate-limit snapshots, each into its own limit. Updates are
@@ -1450,12 +1483,21 @@ def _account_lock_path() -> Path:
     return home / ".cache" / "aubg" / ACCOUNT_LOCK
 
 
+def _has_flock() -> bool:
+    """Windows has no ``fcntl``: a killed game's folder is removed by hand there."""
+    return sys.platform != "win32"
+
+
 def _hold_game(game_dir: Path) -> Any:
-    """Make and hold the game folder's ``GAME_ALIVE`` lock until ``close``."""
+    """Make and hold the game folder's ``GAME_ALIVE`` lock until ``close``. The
+    file gets its name only once it is locked: another game that starts in
+    between never finds it free."""
     import fcntl  # noqa: PLC0415
 
-    f = (game_dir / GAME_ALIVE).open("x")
+    new = game_dir / (GAME_ALIVE + ".new")
+    f = new.open("x")
     fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    new.rename(game_dir / GAME_ALIVE)
     return f
 
 

@@ -855,6 +855,24 @@ class AubgClient:
         self._note_state(session_id, view.state)
         return view
 
+    def peek(self, session_id: str, *, timeout_s: float = 3.0) -> SessionView:
+        """:meth:`session` in one short try, for a caller that is on its way out."""
+        url = self.url(f"sessions/{session_id}")
+        self.check_origin(url)
+        resp = self._http.request(
+            "GET",
+            url,
+            headers=self._headers(),
+            timeout=timeout_s,
+            follow_redirects=False,
+        )
+        if resp.status_code != 200:
+            raise self._scrub(AubgError.from_response(resp))
+        view: SessionView = _parse_response(
+            self._json(resp), SessionView.model_validate, resp.status_code
+        )
+        return view
+
     def observe(
         self, session_id: str, wait_s: float = 60.0
     ) -> Observation | ObservationNone | ObservationEnded:

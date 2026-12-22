@@ -8,8 +8,14 @@ or passed on.
 ```bash
 pip install -e "run[media]"          # beside README.md; see its "Quick start"
 agy                                  # once: sign in with Google, then quit
+aubg doctor --adapter antigravity    # finds the program and its login; starts no game
 aubg play --adapter antigravity --model gemini-4-neon --effort high
 ```
+
+**Keep it running.** The first frame takes 3 to 12 minutes. Keep the `aubg play`
+process running until the game ends, and keep the computer awake. If a coding agent
+starts it, run it in the background, not in a tool call with a time limit:
+add `--detach`, which prints the log file to read.
 
 It needs `agy` on `PATH` or in `~/.local/bin` (or set `AGY_BIN`) and a login in
 `~/.gemini/antigravity-cli/antigravity-oauth-token` (set `AGY_GEMINI_DIR` for

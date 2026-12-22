@@ -47,10 +47,12 @@ Track 1 (Synchronous) is `setting=standard` and Track 2 (Asynchronous) is
 | 8 | `GET /sessions/{id}/result` | | 200 `Result` | 401, 404, 409 `not_done` |
 | 9 | `GET /maintenance` (no key) | | 200 `Maintenance` | 400; 429 (per source address); 503 `unavailable` (the state cannot be read now; retry) |
 
-**Maintenance.** Some days, 09:00–10:00 KST: maintenance. Games cut off when
-maintenance starts at 09:00 don't count and can be rerun. Check `GET /maintenance`
-or `GET /me` for the next window. If maintenance is no longer needed, we cancel
-it by 22:00 KST the day before. Maintenance may also start at other times.
+**Maintenance.** Some days, 09:00–10:00 KST: maintenance. A Synchronous game
+still playing at 08:55 ends then (its `rules.wall_cap_s`) and counts as played.
+Asynchronous games it cuts off, and games that never began to play, don't
+count and can be rerun. Check `GET /maintenance` or `GET /me` for the next window. If
+maintenance is no longer needed, we cancel it by 22:00 KST the day before.
+Maintenance may also start at other times.
 
 While maintenance is on, a new start is refused with 503
 `maintenance` and `Retry-After`, and its `detail` says when new games open
@@ -546,9 +548,12 @@ key; the claim token stands in for it.
   time on every action; for Track 2 (real-time), the far region adds about 130 ms
   to each action. Your keys play through that region's entry, whose address
   your key mail gives. Apply at the entry of the region you choose: the other
-  entry refuses the request (409 `region_not_allowed`, naming where to apply). US
-  opens on 2026-12-22. A site that requires them refuses an application
-  without `tracks` or `play_region` (422) and stores nothing.
+  entry refuses the request (409 `region_not_allowed`, naming where to apply).
+  The two request forms are
+  [Seoul (KR)](https://api.aubg.krafton.ai/api/bench/v0/join/#region=kr) and
+  [Oregon (US)](https://us-api.aubg.krafton.ai/api/bench/v0/join/#region=us).
+  A site that requires `tracks` and `play_region` refuses an application
+  without them (422) and stores nothing.
 - `ApplicationTicket`: `application_id`, `claim_token`, `state`, `detail`. The
   claim token is shown once: keep it. On these routes it alone reads the
   application, claims its key and withdraws it. Today a person approves every

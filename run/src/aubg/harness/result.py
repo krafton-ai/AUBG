@@ -6,10 +6,10 @@ existing timeout and transport retry limits still apply to each request.
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Awaitable, Callable
 
 from aubg.api import AubgError
+from aubg.harness.daemon import in_daemon
 from aubg.wire.models import Result
 
 _WAIT_S = 300.0
@@ -82,7 +82,7 @@ async def wait_for_result_async(
     while True:
         wait.check()
         try:
-            return await asyncio.to_thread(fetch, session_id)
+            return await in_daemon(fetch, session_id)
         except AubgError as err:
             delay = wait.delay(err)
         await sleep(delay)

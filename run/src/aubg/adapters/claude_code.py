@@ -79,7 +79,9 @@ from aubg.adapters.agent_cli import (
     existing,
     install_root,
     popen,
+    private_root,
     read_private,
+    require_program,
     sandbox_default,
     scrubbed_env,
     write_private,
@@ -260,7 +262,7 @@ class ClaudeCodeAdapter(TracedAdapter):
                 f"`CLAUDE_CONFIG_DIR={self._login_home} claude auth login`"
             )
         root = isolation.games_root(Path(games_dir or GAMES_DIR).expanduser())
-        root.mkdir(parents=True, exist_ok=True)
+        private_root(root, tighten=games_dir is None)
         self._games_dir = root
         self._dir = Path(tempfile.mkdtemp(prefix="game-", dir=root))
         #: The game's Claude Code folder (``CLAUDE_CONFIG_DIR``).
@@ -505,6 +507,12 @@ class ClaudeCodeAdapter(TracedAdapter):
         self._reader_thread.start()
 
     def _read(self) -> None:
+        try:
+            self._read_messages()
+        finally:  # a turn never waits for a reader that is gone
+            self._inbox.put(None)
+
+    def _read_messages(self) -> None:
         assert self._proc is not None and self._proc.stdout is not None
         for line in self._proc.stdout:
             try:
@@ -516,7 +524,6 @@ class ClaudeCodeAdapter(TracedAdapter):
             self._trace("<", msg)
             self._inbox.put(("out", msg))
             self.agent_trace.observe(msg)
-        self._inbox.put(None)
 
     def _send(self, msg: dict[str, Any]) -> None:
         assert self._proc is not None and self._proc.stdin is not None
@@ -749,6 +756,12 @@ class ClaudeCodeAdapter(TracedAdapter):
                     }
                 )
         return {"type": "user", "message": {"role": "user", "content": content}}
+
+    def preflight(self) -> None:
+        """Before a game is asked for: the program is installed (the login was
+        checked when the adapter was made)."""
+        if not isolation.required():
+            require_program(self._claude, "Claude Code", "CLAUDE_BIN")
 
     def converse(self, inp: ConverseInput) -> ModelTurn:
         t0 = time.monotonic()

@@ -16,10 +16,15 @@ import argparse
 import json
 import os
 import platform
+import signal
+import subprocess
 import sys
+import tempfile
+import threading
 import time
 import traceback
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from importlib import import_module
 from pathlib import Path
@@ -32,9 +37,9 @@ from aubg import __version__
 from aubg.act import ActValidationError, prepare_act
 from aubg.adapters.base import ADAPTER_NAMES, PUBLIC_ADAPTER_NAMES
 from aubg.api import AubgClient, AubgError, is_waking
-from aubg.progress import PlayProgress
+from aubg.progress import PlayProgress, report
 from aubg.realtime import RealtimeUnavailable
-from aubg.store import RunStore, current_session
+from aubg.store import RunStore, current_session, runs_root
 from aubg.tool_start import start_from_tool, waking_reply
 from aubg.wire.models import (
     PUBLIC_NAME_NOTICE,
@@ -45,6 +50,7 @@ from aubg.wire.models import (
     ReasoningBudget,
     ReasoningKind,
     Region,
+    SessionState,
     Setting,
     StepInput,
     Track,
@@ -312,8 +318,55 @@ def cmd_play(
         and not _confirm_scripted_game(client, args.yes)
     ):
         return 1
-    with PlayProgress():
+    with _signals_stop(), PlayProgress():
         return _play(client, args, lean_route=lean_route)
+
+
+#: Set for the process ``aubg play --detach`` starts, so it plays the game itself.
+DETACHED_ENV = "AUBG_PLAY_DETACHED"
+#: How long ``--detach`` watches its process for an early exit (a failed check).
+DETACH_WATCH_S = 5.0
+
+
+def _play_detached(args: argparse.Namespace, argv: Sequence[str]) -> int:
+    """Start the same ``aubg play`` in a session of its own, writing to a log file:
+    it outlives the shell, or the coding agent's tool call, that started it."""
+    logs = runs_root(args.runs_dir).resolve() / "play-logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(
+        prefix=time.strftime("play-%Y%m%d-%H%M%S-"), suffix=".log", dir=logs
+    )
+    kwargs: dict[str, Any] = {"start_new_session": True}
+    if sys.platform == "win32":
+        kwargs = {
+            "creationflags": subprocess.DETACHED_PROCESS
+            | subprocess.CREATE_NEW_PROCESS_GROUP
+        }
+    with os.fdopen(fd, "wb") as log:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "aubg.cli", *argv],
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            env={**os.environ, DETACHED_ENV: "1", "PYTHONIOENCODING": "utf-8"},
+            **kwargs,
+        )
+    try:
+        code = proc.wait(timeout=DETACH_WATCH_S)
+    except subprocess.TimeoutExpired:
+        _print(
+            {
+                "ok": True,
+                "detached": True,
+                "pid": proc.pid,
+                "log": name,
+                "detail": "aubg play runs in the background until the game ends. "
+                "Read the log for its session id and progress.",
+            }
+        )
+        return 0
+    print(Path(name).read_text("utf-8", errors="replace"), end="", file=sys.stderr)
+    return code
 
 
 #: The adapters that keep a per-game agent trace (``--trace`` / ``--no-trace``).
@@ -390,12 +443,64 @@ def adapter_kwargs(args: argparse.Namespace) -> dict[str, Any]:
     return kwargs
 
 
+def _resume_line(client: AubgClient, sid: str, setting: Setting) -> str | None:
+    """What a player whose ``aubg play`` stops early needs to know: the game goes
+    on without it. None when the game is over or ending."""
+    from aubg.harness.loop import resume_words
+
+    try:
+        view = client.peek(sid)
+    except Exception:  # no answer: say what is known, never hide why play stopped
+        return resume_words(sid, None, setting)
+    if view.ending or view.state in (SessionState.done, SessionState.failed):
+        return None
+    return resume_words(sid, view.state, view.setting, view.rules)
+
+
+def _say_resume(client: AubgClient, sid: str, setting: Setting) -> None:
+    if (line := _resume_line(client, sid, setting)) is None:
+        return
+    try:
+        print(f"aubg: {line}", file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass  # the terminal is gone (a hang-up): keep the exit as it is
+
+
+@contextmanager
+def _signals_stop() -> Iterator[None]:
+    """A SIGTERM or SIGHUP during ``aubg play`` leaves as an exit (status 143 or 129),
+    so the adapter is closed and the resume line printed. A second SIGTERM ends the
+    process at once; a second hang-up (a closing terminal often sends two) does not.
+    A signal the caller ignores, as ``nohup`` does, stays ignored."""
+    if threading.current_thread() is not threading.main_thread():
+        yield  # only the main thread may set a handler
+        return
+    before = {}
+
+    def stop(number: int, frame: object) -> None:
+        for sig in before:
+            signal.signal(
+                sig, signal.SIG_DFL if sig == signal.SIGTERM else signal.SIG_IGN
+            )
+        raise SystemExit(128 + number)
+
+    for name in ("SIGTERM", "SIGHUP"):  # Windows has no SIGHUP
+        sig = getattr(signal, name, None)
+        if sig is not None and signal.getsignal(sig) != signal.SIG_IGN:
+            before[sig] = signal.signal(sig, stop)
+    try:
+        yield
+    finally:
+        for sig, handler in before.items():
+            signal.signal(sig, handler or signal.SIG_DFL)
+
+
 def _play(
     client: AubgClient, args: argparse.Namespace, *, lean_route: LeanRoute | None = None
 ) -> int:
     from aubg.adapters import AdapterError, agent_trace, get_adapter
     from aubg.harness import HarnessConfig, HarnessCrashed, run_session
-    from aubg.harness.loop import refused_where
+    from aubg.harness.loop import refused_where, resume_limit
     from aubg.usage import PriceTable
 
     agent_trace.prune()
@@ -415,6 +520,18 @@ def _play(
         if where is not None:
             # Before the region probe and before any game is requested.
             raise AdapterError(f"the {adapter.name} adapter cannot play {where}")
+        preflight = getattr(adapter, "preflight", None)
+        if callable(preflight):  # also before any game is requested
+            preflight()
+        report(
+            "The first frame takes 3 to 12 minutes. Keep this process running until "
+            "the game ends, and keep the computer awake."
+        )
+        if not os.environ.get(DETACHED_ENV):
+            report(
+                "If a coding agent started this, run it in the background "
+                "(aubg play --detach), not in a tool call with a time limit."
+            )
         cfg = HarnessConfig(
             label=args.label or f"{adapter.model} + aubg sample harness",
             trace=args.trace,
@@ -435,13 +552,47 @@ def _play(
         if args.model_timeout is not None:
             cfg.realtime_model_timeout_s = args.model_timeout
             cfg.realtime_turn_timeout_s = args.model_timeout
+        opened: list[str] = []
+
+        def on_session(sid: str) -> None:
+            opened.append(sid)
+            # Said at the start too: nothing can be said when the process is killed.
+            report(
+                "Your game is %s. If this command stops, the game goes on without "
+                "you. Continue with: aubg play --session %s and the same options. %s",
+                sid,
+                sid,
+                resume_limit(cfg.setting),
+            )
+
+        cfg.on_session = on_session
         try:
             summary = run_session(client, adapter, cfg)
+        except KeyboardInterrupt as stop:
+            # A note comes after the traceback, so it is the last line shown.
+            if (
+                opened
+                and (line := _resume_line(client, opened[0], cfg.setting)) is not None
+            ):
+                stop.add_note(line)
+            raise
+        except SystemExit:  # SIGTERM or SIGHUP
+            if opened:
+                _say_resume(client, opened[0], cfg.setting)
+            raise
         except HarnessCrashed as crashed:  # the game was ended with a crash report
             summary = crashed.summary
             # The report that left this machine is masked; the full error stays here.
             if crashed.__cause__ is not None:
                 traceback.print_exception(crashed.__cause__, file=sys.stderr)
+        except Exception:
+            if opened:
+                _say_resume(client, opened[0], cfg.setting)
+            raise
+        else:
+            # A closed stream leaves the loop without a result.
+            if summary.result is None:
+                _say_resume(client, summary.session_id, cfg.setting)
     finally:
         # An adapter that runs a process of its own (codex, claude-code,
         # antigravity) stops it here.
@@ -581,8 +732,34 @@ def cmd_doctor(args: argparse.Namespace, factory: ClientFactory) -> int:
                     pass
         finally:
             client.close()
+    if args.adapter:
+        report["adapter"] = _check_adapter(args)
+        ok = ok and report["adapter"]["ok"]
     _print(report)
     return 0 if ok else 1
+
+
+def _check_adapter(args: argparse.Namespace) -> dict[str, Any]:
+    """What ``aubg play`` checks of an adapter before it asks for a game. No
+    model is called, so a model the account may not use still passes."""
+    from aubg.adapters import AdapterError, get_adapter
+
+    kwargs: dict[str, Any] = {"model": args.model or args.adapter}
+    if args.compat_base_url:
+        kwargs["base_url"] = args.compat_base_url
+    try:
+        adapter = get_adapter(args.adapter, **kwargs)
+        try:
+            preflight = getattr(adapter, "preflight", None)
+            if callable(preflight):
+                preflight()
+        finally:
+            close = getattr(adapter, "close", None)
+            if callable(close):
+                close()
+    except AdapterError as err:
+        return {"ok": False, "name": args.adapter, "detail": str(err)}
+    return {"ok": True, "name": args.adapter}
 
 
 def cmd_model_view(args: argparse.Namespace) -> int:
@@ -747,6 +924,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     pl.add_argument("--session", default=None, help="resume this session")
     pl.add_argument(
+        "--detach",
+        action="store_true",
+        help="play in the background with a log file and return at once: use it when "
+        "a coding agent's shell, which may stop a long command, starts the game",
+    )
+    pl.add_argument(
         "--max-acts",
         type=_max_acts,
         default=None,
@@ -882,7 +1065,16 @@ def build_parser() -> argparse.ArgumentParser:
             help="the board host's address (or AUBG_BOARD_URL)",
         )
     sub.add_parser("mcp", help="run the local stdio MCP server")
-    sub.add_parser("doctor", help="check the setup, key and connection")
+    doc = sub.add_parser("doctor", help="check the setup, key and connection")
+    doc.add_argument(
+        "--adapter",
+        type=_adapter_name,
+        default=None,
+        metavar="{" + ",".join(PUBLIC_ADAPTER_NAMES) + "}",
+        help="also check that this adapter is ready: its program and its login",
+    )
+    doc.add_argument("--model", default=None)
+    doc.add_argument("--compat-base-url", default=None)
     return p
 
 
@@ -942,6 +1134,10 @@ def main(
         return cmd_regions(args)
     if args.command == "model-view":
         return cmd_model_view(args)
+    if args.command == "play" and args.detach and not os.environ.get(DETACHED_ENV):
+        if lean_route is not None:
+            raise SystemExit("a private model route does not play with --detach")
+        return _play_detached(args, sys.argv[1:] if argv is None else argv)
     from aubg.adapters.base import AdapterError
 
     client = factory(args)

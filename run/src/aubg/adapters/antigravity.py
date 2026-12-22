@@ -102,7 +102,9 @@ from aubg.adapters.agent_cli import (
     existing,
     install_root,
     popen,
+    private_root,
     read_private,
+    require_program,
     sandbox_default,
     scrubbed_env,
     write_private,
@@ -371,7 +373,7 @@ class AntigravityAdapter(TracedAdapter):
                 "subscription only: sign in with Google in `agy`"
             )
         root = isolation.games_root(Path(games_dir or GAMES_DIR).expanduser())
-        root.mkdir(parents=True, exist_ok=True)
+        private_root(root, tighten=games_dir is None)
         self._games_dir = root
         self._dir = Path(tempfile.mkdtemp(prefix="game-", dir=root))
         #: The game's home (``HOME``) and Antigravity folder (``--gemini-dir``).
@@ -694,6 +696,14 @@ class AntigravityAdapter(TracedAdapter):
         self._selections.append((pick, self._accepted_effort))
 
     def _read(self, gen: int, stdout: IO[bytes] | None) -> None:
+        try:
+            self._read_messages(gen, stdout)
+        finally:  # a turn never waits for a reader that is gone
+            with self._gen_lock:
+                if gen == self._gen:
+                    self._inbox.put(None)
+
+    def _read_messages(self, gen: int, stdout: IO[bytes] | None) -> None:
         assert stdout is not None
         for line in stdout:
             try:
@@ -708,9 +718,6 @@ class AntigravityAdapter(TracedAdapter):
                 self._trace_log.write("<", msg)  # in the trace before it is used
                 self._inbox.put(("out", msg))
             self.agent_trace.observe(msg)
-        with self._gen_lock:
-            if gen == self._gen:
-                self._inbox.put(None)
 
     def _send(self, msg: dict[str, Any]) -> None:
         assert self._proc is not None and self._proc.stdin is not None
@@ -1185,6 +1192,12 @@ class AntigravityAdapter(TracedAdapter):
                     }
                 )
         return [{"type": "text", "text": "\n".join(lines)}, *images]
+
+    def preflight(self) -> None:
+        """Before a game is asked for: the program is installed (the login was
+        checked when the adapter was made)."""
+        if not isolation.required():
+            require_program(self._agy, "Antigravity", "AGY_BIN")
 
     def converse(self, inp: ConverseInput) -> ModelTurn:
         t0 = time.monotonic()

@@ -35,6 +35,7 @@ import httpx
 from aubg import __version__
 from aubg.api import _redact, _validate_api_key
 from aubg.extra import install_hint
+from aubg.progress import report
 from aubg.realtime_audio import AudioWindow, PcmBuffer
 from aubg.store import RunStore
 from aubg.video import VideoDecodeError, VideoDecoder
@@ -295,7 +296,10 @@ async def websockets_connector(url: str, headers: dict[str, str]) -> Connection:
     """Open a connection with the ``websockets`` package (imported lazily).
 
     websockets 17+ (the ``realtime`` extra's floor) drops Authorization when a
-    handshake is redirected to another origin."""
+    handshake is redirected to another origin. A ``wss`` stream trusts the same
+    certificates as the API's HTTP requests (httpx's), not the system store that
+    websockets reads by default: some Python installs have an empty one, and the
+    game was then asked for and never seen."""
     api_key = next(
         (
             value.removeprefix("Bearer ")
@@ -310,6 +314,7 @@ async def websockets_connector(url: str, headers: dict[str, str]) -> Connection:
     connect = _require_websockets()
     from websockets.exceptions import InvalidStatus
 
+    tls = {"ssl": httpx.create_ssl_context()} if urlsplit(url).scheme == "wss" else {}
     try:
         return await connect(
             url,
@@ -322,6 +327,7 @@ async def websockets_connector(url: str, headers: dict[str, str]) -> Connection:
             open_timeout=20,
             # The server's own ping/pong carries the RTT; keep the library's
             # keepalive too, it costs nothing.
+            **tls,
         )
     except InvalidStatus as exc:
         status = exc.response.status_code
@@ -586,6 +592,13 @@ class RealtimeClient:
 
     async def _backoff(self, failures: int, exc: BaseException) -> int:
         failures += 1
+        why = _redact(str(exc) or type(exc).__name__, self._secrets)
+        report(
+            "The game's stream is not connected (try %d of %d): %s",
+            failures,
+            self.max_reconnects + 1,
+            why,
+        )
         if failures > self.max_reconnects:
             raise StreamError(
                 "connection_error", f"stream lost {failures} times in a row: {exc}"

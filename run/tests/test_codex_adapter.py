@@ -8,10 +8,12 @@ without Codex, a login or a network.
 from __future__ import annotations
 
 import base64
+import contextlib
 import errno
 import gzip
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,6 +23,7 @@ import pytest
 
 import aubg.adapters.agent_cli as agent_cli
 import aubg.adapters.codex as codex_mod
+from aubg.adapters.agent_cli import popen
 from aubg.adapters.base import (
     AdapterError,
     AdapterFatal,
@@ -1436,16 +1439,73 @@ def test_recovery_leaves_links_and_other_names_alone(tmp_path, monkeypatch):
     assert (games / "notes").is_dir()
 
 
-def test_no_recovery_without_the_user_lock(tmp_path, monkeypatch):
-    # On macOS there is no lock: another game may be running, so its folder
-    # is never touched.
+def test_on_macos_a_killed_game_is_removed_and_a_running_one_is_not(
+    tmp_path, monkeypatch, capsys
+):
+    # There is no user lock on macOS, so other games may be running.
     monkeypatch.setattr(codex_mod, "_on_linux", lambda: False)
     running = _adapter(tmp_path)
+    killed = _adapter(tmp_path)
+    assert killed._dir.stat().st_mode & 0o777 == 0o700
+    assert (killed._home / codex_mod.LOGIN_FILE).stat().st_mode & 0o777 == 0o600
+    killed._alive.close()  # the process is gone: the system frees its lock
     try:
         _adapter(tmp_path).close()
-        assert running._dir.exists()
+        assert running._dir.exists() and not killed._dir.exists()
+        assert "removed 1 Codex game folder(s)" in capsys.readouterr().err
     finally:
         running.close()
+    assert list((tmp_path / "games").glob("game-*")) == []
+
+
+def test_of_two_killed_games_the_one_that_refreshed_the_login_writes_it_back(
+    tmp_path, monkeypatch
+):
+    # Two games side by side (no user lock on macOS): only the older refreshed.
+    monkeypatch.setattr(codex_mod, "_on_linux", lambda: False)
+    older = _adapter(tmp_path)
+    newer = _next_game(tmp_path)
+    os.utime(older._dir / codex_mod.LOGIN_START, ns=(1, 1))
+    refreshed = json.dumps({"older": 1})
+    _refresh(older._home / codex_mod.LOGIN_FILE, refreshed)
+    older._alive.close()
+    newer._alive.close()
+    _next_game(tmp_path).close()
+    assert (tmp_path / "login" / codex_mod.LOGIN_FILE).read_text() == refreshed
+    assert not older._dir.exists() and not newer._dir.exists()
+
+
+def test_a_game_folder_is_never_seen_with_a_free_lock(tmp_path, monkeypatch):
+    # Another game that starts while this one is being made must not take it
+    # for a stopped one: the lock file has its name only once it is held.
+    import fcntl
+
+    real = fcntl.flock
+    seen: list[bool] = []
+
+    def flock(f, how):
+        seen.append((tmp_path / codex_mod.GAME_ALIVE).exists())
+        return real(f, how)
+
+    monkeypatch.setattr(fcntl, "flock", flock)
+    held = codex_mod._hold_game(tmp_path)
+    assert seen == [False]
+    assert codex_mod._take_if_stopped(tmp_path) is None
+    held.close()
+    fd = codex_mod._take_if_stopped(tmp_path)
+    assert fd is not None
+    os.close(fd)
+
+
+def test_the_games_folder_is_for_its_user_only(tmp_path):
+    root = tmp_path / "a" / "codex"
+    agent_cli.private_root(root, tighten=True)
+    assert root.stat().st_mode & 0o777 == 0o700
+    root.chmod(0o775)  # what an older client left under umask 002
+    agent_cli.private_root(root, tighten=False)
+    assert root.stat().st_mode & 0o777 == 0o775  # a folder the caller named
+    agent_cli.private_root(root, tighten=True)
+    assert root.stat().st_mode & 0o777 == 0o700
 
 
 def test_read_deny_on_linux_refuses_root(tmp_path, monkeypatch):
@@ -1819,3 +1879,52 @@ def test_an_exited_app_server_ends_the_game(tmp_path):
                 ad.converse(ConverseInput("rules", [ACT], turns, timeout_s=5))
     finally:
         ad.close()
+
+
+def test_preflight_wants_the_program_and_a_login(tmp_path, monkeypatch):
+    """Before a game is asked for, not at the first turn of a counted game."""
+    script, _ = _fake_codex(tmp_path)
+    for name in ("CODEX_API_KEY", "CODEX_ACCESS_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    with contextlib.closing(_adapter(tmp_path, codex_bin=str(script))) as ready:
+        ready.preflight()
+    missing = str(tmp_path / "no-codex")
+    with contextlib.closing(_adapter(tmp_path, codex_bin=missing)) as adapter:
+        with pytest.raises(AdapterError, match="was not found.*CODEX_BIN"):
+            adapter.preflight()
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with contextlib.closing(
+        CodexAdapter(
+            "gpt-test",
+            login_home=empty,
+            games_dir=tmp_path / "games",
+            codex_bin=str(script),
+            sandbox=False,
+        )
+    ) as adapter:
+        with pytest.raises(AdapterError, match="no Codex login.*codex login"):
+            adapter.preflight()
+        monkeypatch.setenv("CODEX_API_KEY", "k")
+        adapter.preflight()
+
+
+def test_agent_output_is_read_as_utf8_whatever_the_locale(tmp_path):
+    """On a Korean Windows the locale's encoding is cp949: a curly quote ended
+    the thread that reads Codex, and the turn waited for nothing."""
+    code = "import sys; sys.stdout.buffer.write(b'\\xe2\\x80\\x99 \\xff\\n')"
+    proc = popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+    assert proc.stdout is not None and proc.stdout.encoding == "utf-8"
+    assert proc.communicate()[0] == "\u2019 \ufffd\n"
+
+
+def test_a_reader_that_fails_still_ends_the_wait(tmp_path, monkeypatch):
+    with contextlib.closing(_adapter(tmp_path)) as adapter:
+
+        def broken() -> None:
+            raise UnicodeDecodeError("cp949", b"x", 0, 1, "no")
+
+        monkeypatch.setattr(adapter, "_read_messages", broken)
+        with pytest.raises(UnicodeDecodeError):
+            adapter._read()
+        assert adapter._inbox.get_nowait() is None

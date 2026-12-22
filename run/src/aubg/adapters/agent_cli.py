@@ -148,6 +148,26 @@ def existing(paths: Iterable[Path]) -> list[Path]:
     return out
 
 
+def private_root(root: Path, *, tighten: bool) -> None:
+    """Make the folder the games' folders go in, for its user only. ``tighten``
+    (the client's own folder, not one the caller named) also closes one that an
+    older client left open to other users; each game's folder is 0700 anyway."""
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if tighten and sys.platform != "win32":
+        st = root.stat()
+        if st.st_uid == os.getuid() and st.st_mode & 0o077:
+            root.chmod(0o700)
+
+
+def require_program(binary: str, name: str, env: str) -> None:
+    """Fail when the agent's program cannot be found, before a game is asked for."""
+    if shutil.which(binary) is None:
+        raise AdapterError(
+            f"the {name} program ({binary}) was not found: install it, or set "
+            f"{env} to its path"
+        )
+
+
 def install_root(binary: str, hidden: list[Path]) -> Path | None:
     """The folder of the CLI's install when it lies in a hidden folder (for
     example ``~/.claude/local``), so the sandbox can show it again."""
@@ -208,6 +228,13 @@ def popen(
     ``Popen`` is raised in the caller's thread."""
     if lean_route is not None and not isolation.required():
         raise AdapterError("the private model route requires agent isolation")
+    if kwargs.get("text"):
+        # The agents write UTF-8. The locale's own encoding (cp949, cp1252 on
+        # Windows) fails on a curly quote and ends the thread that reads them.
+        kwargs = {"encoding": "utf-8", "errors": "replace", **kwargs}
+    if sys.platform == "win32":
+        # npm installs a ``.cmd`` file, which only its full name starts.
+        args = [shutil.which(args[0]) or args[0], *args[1:]]
     if isolation.required():
         kwargs["env"] = isolation.clean_env(
             kwargs.get("env", {}),

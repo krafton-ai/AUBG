@@ -397,5 +397,10 @@ def test_adapter_error_texts_are_reported_once_capped_and_cut(
     assert (
         len(seen[1].encode()) <= len("Model call failed: ") + loop.MAX_ERROR_TEXT_BYTES
     )
-    assert len(seen) == loop.MAX_DISTINCT_ERRORS
+    distinct = [line for line in seen if line.startswith("Model call failed: ")]
+    assert len(distinct) == loop.MAX_DISTINCT_ERRORS
+    # Past the cap, and for repeats, only the count at a power of two.
+    assert [line for line in seen if line not in distinct] == [
+        "Model calls failed so far: 32. Last: e29"
+    ]
     assert seen.count("Model call failed: e0") == 1

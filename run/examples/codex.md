@@ -11,10 +11,19 @@ Codex login (a ChatGPT sign-in works; no API key is used or passed on):
 ```bash
 pip install -e "run[media]"          # beside README.md; see its "Quick start"
 codex login                          # once, if you have not signed in
+aubg doctor --adapter codex          # finds Codex and its login; starts no game
 aubg play --adapter codex --model <model-id> --effort high
 ```
 
-It needs the Codex CLI with `codex app-server` on `PATH` (or set `CODEX_BIN`).
+**Keep it running.** The first frame takes 3 to 12 minutes. Keep the `aubg play`
+process running until the game ends, and keep the computer awake. If a coding agent
+starts it, run it in the background, not in a tool call with a time limit:
+add `--detach`, which prints the log file to read.
+
+It needs the Codex CLI with `codex app-server` on `PATH` (or set `CODEX_BIN`) and
+a login stored in a file in `$CODEX_HOME` (or `~/.codex`). A login that Codex keeps in
+the system keyring is not read: set `cli_auth_credentials_store = "file"` in Codex's
+`config.toml` and sign in again. `aubg play` checks both before it asks for a game.
 What happens in a game:
 
 - Codex keeps its own instructions. The harness's prompt is sent as the first
@@ -30,11 +39,12 @@ What happens in a game:
 - Each game gets its own Codex home under `~/.cache/aubg/codex` with your login
   copied in, so your `AGENTS.md`, memories, skills and settings stay out of the
   game. A login Codex refreshed during the game is copied back only if your main
-  login did not change meanwhile. On Linux, a game killed before its end is
-  cleaned up by your next Codex game. On macOS, and for any client from before
-  2026-12-09, remove leftover `game-*` folders in `~/.cache/aubg/codex` by hand
-  when no Codex game is running: they hold a copy of your login. The folder is
-  deleted at the end; a trace stays in
+  login did not change meanwhile. The folder is deleted when the game ends or you
+  stop it. One that was killed outright (`kill -9`, a crash) leaves its `game-*` folder,
+  with that copy of your login, until your next Codex game removes it, on Linux and
+  macOS. Remove a leftover `game-*` folder by hand, when no Codex game is running, on
+  Windows and when an older client left it (before 2026-12-09 on Linux, before
+  2026-12-22 on macOS). A trace stays in
   `~/.cache/aubg/traces/<session_id>.jsonl` (see "Agent trace" in
   the client's `docs/harness.md`).
 - On Linux with `bwrap`, the app server runs in a sandbox: your key's folder,
