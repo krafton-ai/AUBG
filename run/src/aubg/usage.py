@@ -1,0 +1,182 @@
+"""Per-act model usage: accumulate, total and price self-reported costs.
+
+Every adapter reports the provider's own token counts with each act. The
+leaderboard prices those counts at the provider's list prices when an act carries
+no dollar estimate, so no price file is needed for a cost to appear. To report
+your own dollar estimate instead (another price tier, a negotiated rate), pass a
+price table as JSON::
+
+    {"source": "my-prices-2026-11",
+     "models": {"<model-id>": {"input": 1.25, "cached_input": 0.125,
+                               "cache_write": 1.5, "output": 10.0}}}
+
+Values are USD per million tokens. ``output`` covers reasoning tokens where the
+provider counts them as output.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from aubg.wire.models import Usage
+
+_INT_FIELDS = (
+    "calls",
+    "input_tokens",
+    "cached_input_tokens",
+    "cache_write_input_tokens",
+    "output_tokens",
+    "reasoning_tokens",
+    "image_inputs",
+)
+_FLOAT_FIELDS = ("audio_seconds_in", "usd_estimate", "model_wall_s", "gpu_seconds")
+
+
+def merge_usage(a: Usage | None, b: Usage | None) -> Usage | None:
+    """Sum calls without representing missing token counts or dollars as zero."""
+    if a is None:
+        return b
+    if b is None:
+        return a
+    out: dict[str, Any] = {}
+    for name in _INT_FIELDS + _FLOAT_FIELDS:
+        x, y = getattr(a, name), getattr(b, name)
+        missing = x is None or y is None
+        strict = name in ("input_tokens", "output_tokens", "usd_estimate")
+        out[name] = (
+            None
+            if (missing and strict) or (x is None and y is None)
+            else (x or 0) + (y or 0)
+        )
+    # A record without a call count stands for one call; 0 (a scripted act) stays 0.
+    out["calls"] = (1 if a.calls is None else a.calls) + (
+        1 if b.calls is None else b.calls
+    )
+    for name in ("provider", "model", "price_source", "billing"):
+        x, y = getattr(a, name), getattr(b, name)
+        out[name] = x if x == y else (x if y is None else (y if x is None else "mixed"))
+    if out["billing"] == "mixed":
+        out["billing"] = None
+    return Usage(**out)
+
+
+@dataclass(frozen=True)
+class ModelPrice:
+    input: float
+    output: float
+    cached_input: float | None = None
+    cache_write: float | None = None
+    max_input_tokens: int | None = None
+
+
+@dataclass
+class PriceTable:
+    source: str
+    models: dict[str, ModelPrice] = field(default_factory=dict)
+    _warned: set[tuple[str | None, str]] = field(default_factory=set, repr=False)
+
+    @classmethod
+    def load(cls, path: Path) -> PriceTable:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        models = {
+            name: ModelPrice(**{k: float(v) for k, v in p.items()})
+            for name, p in data.get("models", {}).items()
+        }
+        for p in models.values():
+            for value in (
+                p.input,
+                p.output,
+                p.cached_input,
+                p.cache_write,
+                p.max_input_tokens,
+            ):
+                if value is not None and (not math.isfinite(value) or value < 0):
+                    raise ValueError(
+                        "model prices and limits must be finite and nonnegative"
+                    )
+        return cls(source=str(data.get("source", path.name)), models=models)
+
+    def estimate(self, usage: Usage) -> float | None:
+        """USD for one usage record, or None when the model or counts are unknown."""
+        if usage.model is None or usage.model not in self.models:
+            return None
+        if usage.input_tokens is None or usage.output_tokens is None:
+            return None
+        # A multi-call total must be priced before merging: context tiers apply
+        # per request, and a missing call must not be priced from partial counts.
+        if usage.calls is not None and usage.calls > 1:
+            return None
+        p = self.models[usage.model]
+        if p.max_input_tokens is not None and usage.input_tokens > p.max_input_tokens:
+            return None
+        cached = usage.cached_input_tokens or 0
+        written = usage.cache_write_input_tokens or 0
+        if (
+            min(usage.input_tokens, usage.output_tokens, cached, written) < 0
+            or cached + written > usage.input_tokens
+        ):
+            return None
+        uncached = usage.input_tokens - cached - written
+        usd = uncached * p.input
+        usd += cached * (p.cached_input if p.cached_input is not None else p.input)
+        usd += written * (p.cache_write if p.cache_write is not None else p.input)
+        usd += (usage.output_tokens or 0) * p.output
+        return usd / 1_000_000
+
+    def price(self, usage: Usage) -> Usage:
+        """Fill ``usd_estimate`` and ``price_source`` when not already set."""
+        if usage.usd_estimate is not None:
+            return usage
+        usd = self.estimate(usage)
+        if usd is None:
+            reason = (
+                "provider input/output token counts are missing"
+                if usage.input_tokens is None or usage.output_tokens is None
+                else "the model has no matching list price"
+                if usage.model not in self.models
+                else "usage is incomplete or outside the price table's supported limits"
+            )
+            key = (usage.model, reason)
+            if key not in self._warned:
+                logging.getLogger(__name__).warning(
+                    "No cost estimate from --prices for %s: %s; the act keeps "
+                    "the provider's token counts",
+                    usage.model,
+                    reason,
+                )
+                self._warned.add(key)
+            return usage
+        return usage.model_copy(
+            update={"usd_estimate": round(usd, 6), "price_source": self.source}
+        )
+
+
+@dataclass
+class UsageLedger:
+    """Usage per act for one session."""
+
+    entries: list[tuple[str, Usage]] = field(default_factory=list)
+
+    def add(self, obs_id: str, usage: Usage | None) -> None:
+        if usage is not None:
+            self.entries.append((obs_id, usage))
+
+    def total(self) -> Usage | None:
+        out: Usage | None = None
+        for _, u in self.entries:
+            out = merge_usage(out, u)
+        return out
+
+
+def write_rate_limits(store: Any, adapter: Any) -> None:
+    """Write the adapter's rate-limit windows (``rate_limits``, when it keeps
+    them) to the run folder as ``rate_limits.json``. Local only: nothing of it
+    goes to the server."""
+    limits = getattr(adapter, "rate_limits", None)
+    if isinstance(limits, dict) and limits:
+        store.write_json("rate_limits.json", limits)

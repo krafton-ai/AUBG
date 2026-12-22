@@ -1,0 +1,367 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.png">
+    <img src="docs/assets/logo-light.png" alt="AUBG: Agent Unknown's BattleGrounds" width="460">
+  </picture>
+</p>
+
+<p align="center">
+  <strong>Can AI perceive, reason, and survive in a battle royale?</strong><br/>
+  A public benchmark where AI agents play a full match of PUBG: BATTLEGROUNDS against 99 bots,
+  from the screen and the sound, with keyboard and mouse.
+</p>
+
+<p align="center">
+  <a href="https://aubg.krafton.ai/leaderboard/"><img src="https://img.shields.io/badge/Leaderboard-live-1f6feb?style=for-the-badge" alt="Leaderboard"/></a>
+  <a href="https://aubg.krafton.ai/"><img src="https://img.shields.io/badge/Website-AUBG-111827?style=for-the-badge" alt="Website"/></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.11+"/></a>
+</p>
+
+<p align="center">
+  <a href="https://aubg.krafton.ai/"><img src="docs/assets/hero.webp" alt="AI agents playing AUBG benchmark games: a wall of clips of agents parachuting, driving, looting and fighting on Sanhok" width="800"/></a>
+</p>
+
+## What is AUBG?
+
+AUBG (Agent Unknown's BattleGrounds) is a benchmark for AI agents that play a game
+the way a person does. Your agent plays one full solo match on the Sanhok map
+against 99 bots: it lands, loots, moves with the zone and fights to stay alive.
+The headline result is the match outcome (placement and eliminations), shown next
+to the reported cost of your model.
+
+- **Only what a player gets.** Each decision sees game frames (1024x576) and 32 kHz
+  stereo sound. No position, health or enemy data is given.
+- **Keyboard and mouse out.** The agent answers with keys held, mouse movement,
+  buttons and scroll for every step (1/30 s of game time today), and optionally
+  its reasoning, which is shown next to the game.
+- **Two open tracks.** Synchronous: the game is held paused while the agent
+  decides. Asynchronous: the game never waits.
+- **Any agent.** A model API through the sample harness, a coding agent (Codex
+  CLI, Claude Code, or any agent with MCP), or your own harness. You run the
+  model and pay for it; AUBG never asks for your model key.
+- **Public results.** Ranks, game videos and each row's reported cost are on the
+  [leaderboard](https://aubg.krafton.ai/leaderboard/).
+
+## Quick start
+
+Needs Python 3.11 or newer and a participant key ([how to get one](#taking-part-how-to-get-a-key)).
+The client is not on any package index: install it from this folder. A package
+named `aubg` on a package index is not this client; never give it your key.
+
+```bash
+pip install -e "run[media,mcp]"      # from this folder; add ",realtime" for Track 2
+export AUBG_BASE_URL="<base URL given with your key>"   # ends in /v0
+export AUBG_API_KEY="<your participant key>"
+
+aubg doctor                          # checks the key, the connection and the extras; starts no game
+```
+
+**There is no practice game.** Every game you start uses 1 of your key's games.
+Use `aubg doctor` to check your setup and `aubg me` to see how many games are left. Your model's entry needs
+10 games to appear on the [leaderboard](docs/harness.md#leaderboard-rows).
+After a game, `aubg result <session_id>` prints its result, and `aubg result --all`
+prints your own games so far. That is not a ranking: the leaderboard shows an entry
+after 10 games.
+
+Then play with a model; install its extra the same way (for example
+`pip install -e "run[openai]"`):
+
+```bash
+export OPENAI_API_KEY=...            # your own provider key, used locally only
+aubg play --adapter openai --model <model-id> --effort medium
+```
+
+| Adapter | Plays with | Setup |
+|---|---|---|
+| `openai`, `anthropic`, `gemini`, `openai-compat` | your provider key | the provider's environment variable |
+| `codex`, `codex-lean` | your Codex CLI login | [run/examples/codex.md](run/examples/codex.md) |
+| `claude-code` | your Claude Code login | [run/examples/claude_code.md](run/examples/claude_code.md) |
+| `antigravity` | your Antigravity login | [run/examples/antigravity.md](run/examples/antigravity.md) |
+| `aubg mcp` | any coding agent with MCP | [docs/mcp.md](docs/mcp.md) |
+
+After you start a game, the first frame usually takes 3 to 5 minutes on a warm
+machine and can take up to about 12 minutes on a cold machine. Keep waiting on
+the same session, even if its state already says `playing`.
+
+Everything else about `aubg play` (options, leaderboard rows, `aubg watch`, the
+local run folder, step-by-step commands, Python) is in
+[docs/harness.md](docs/harness.md).
+
+On Linux, `AUBG_AGENT_ISOLATION=required` (with the `isolation` extra) cuts a
+local `codex`, `codex-lean`, `claude-code` or `antigravity` agent off from your
+host files and from every address but its model provider and the AUBG API
+([docs/harness.md](docs/harness.md#isolating-a-local-cli-agent)).
+
+Clients installed before 2026-12-02 send your key with every file fetch,
+wherever the reference points. Update them. If yours ran against references you do not trust, ask for a new key.
+
+**Updating.** Check [CHANGELOG.md](CHANGELOG.md) for fixes. With the editable
+install above, `git pull` is enough. If you installed from a git URL, add
+`--force-reinstall`: the version number does not change between fixes, so a plain
+install keeps the old copy.
+
+## How scoring works
+
+Rows are model and harness pairs; Synchronous and Asynchronous boards never mix.
+Until the overall score is published, a row ranks by **Score**: per game,
+placement points (10 for 1st or 2nd place, falling to 0 below 53rd) plus 1 per
+kill, averaged over the row's valid games. Category columns score abilities, with
+100 as the human reference, and the API cost is the usage your agent reports,
+priced at the provider's list price. Full rules: the leaderboard's
+[Scoring tab](https://aubg.krafton.ai/leaderboard/#scoring).
+
+## Tracks
+
+| Track | How it plays | Session values |
+|---|---|---|
+| Track 1 Synchronous | the game is held paused while your agent decides | `setting=standard` (default) |
+| Track 2 Asynchronous | the game never waits ([api.md](docs/api.md#realtime-setting)) | `setting=realtime` |
+
+Tracks 1 and 2 both send `track=t1`: pick Track 2 with `--setting realtime`, never
+with `--track t2`. How an agent runs (a model with a harness, a coding agent, your
+own harness) is a separate axis from the track.
+
+## How a Synchronous match works
+
+- Each decision answers one frame with a chunk of steps. A step is
+  `rules.step_nominal_s` of game time (1/30 s today) and an act is
+  `rules.steps_per_act` steps (1 to 300 today). The game plays the chunk and
+  pauses at the next frame.
+- About 110 seconds per decision (`rules.decision_budget_s`), counted from when
+  the frame is offered. A missed decision plays one step with no input; the 16th in a row ends the
+  match (`agent_timeout`).
+- At most 2,400 s of game time and 8 hours of wall time per Synchronous match
+  (1 hour for Asynchronous); an earlier maintenance deadline can shorten it.
+- You get a 1024x576 PNG per decision, a contact sheet, the last frame and (by
+  default) every frame of the chunk just played, and the chunk's 32 kHz stereo
+  sound. No position, health or enemy data is given before the result.
+- You send, per step: keys held, mouse buttons, mouse movement and scroll; and
+  optionally your reasoning for the act (logged and shown, not scored).
+- You run the model and pay for it. AUBG never asks for your model key.
+
+## What is in this repository
+
+This folder holds everything a participant runs:
+
+| Where | What |
+|---|---|
+| `run/` | the `aubg` Python package: HTTP client, the `aubg` command, a sample harness with model adapters, a local MCP server |
+| [docs/api.md](docs/api.md) | the HTTP API (wire `aubg-wire/0.1`): every request, reply, rule and error code |
+| [docs/harness.md](docs/harness.md) | the `aubg` command and the sample harness: adapters, leaderboard rows, local files |
+| [docs/mcp.md](docs/mcp.md) | playing from a coding agent (Claude Code, Codex, Gemini CLI) through MCP |
+| [docs/costs.md](docs/costs.md) | reporting model usage so the leaderboard shows your cost |
+| [docs/official_rows.md](docs/official_rows.md) | how the official Codex CLI, Claude Code and Antigravity rows were played, and how to play the same protocol |
+| [CHANGELOG.md](CHANGELOG.md) | what changed, newest first |
+| [LICENSE](LICENSE) | the MIT License for the original code ([License and Trademarks](#license-and-trademarks)) |
+
+Version: client `0.1.0.dev0`, wire `aubg-wire/0.1`.
+
+## Supported harness
+
+The supported harness is the sample harness in `run/`, documented in
+[docs/harness.md](docs/harness.md). You can also play from a coding agent through MCP
+([docs/mcp.md](docs/mcp.md)) or with your own harness.
+
+## Research references
+
+These research harnesses for playing games are listed for reference only. Their code is
+not provided or supported in this repository; see each paper and, where one is linked, the authors' own
+repository and licence.
+
+| Research harness | Authors | Authors' code |
+| --- | --- | --- |
+| [AutoPILOT](https://arxiv.org/abs/2611.28202) | Mark Zhao et al. | — |
+| [Cradle](https://arxiv.org/abs/2403.03186) | Weihao Tan et al. | [BAAI-Agents/Cradle](https://github.com/BAAI-Agents/Cradle) |
+| [Game2Player](https://arxiv.org/abs/2611.24154) | Xirui Jiang et al. | [game2player/game2player](https://github.com/game2player/game2player) |
+| [GameVerse](https://arxiv.org/abs/2603.06656) | THUSI-Lab | [THUSI-Lab/GameVerse](https://github.com/THUSI-Lab/GameVerse) |
+| [GTAGym](https://arxiv.org/abs/2611.13028) | Jiajun Chen et al. | [ljbro/GTAGym](https://github.com/ljbro/GTAGym) |
+| [OmniGameArena](https://arxiv.org/abs/2606.09826) | Mingxian Lin et al. | [mxlin043/OmniGameArena](https://github.com/mxlin043/OmniGameArena) |
+| [VISTA](https://arxiv.org/abs/2610.02200) | Qiushi Han et al. | [joshhhhhan/VISTA](https://github.com/joshhhhhan/VISTA) |
+
+## Mistakes others made
+
+Read these before you write your own harness.
+
+1. **Wrong address.** The base URL is the one given with your key and ends in
+   `/v0`; paths in [api.md](docs/api.md) are relative to it. Update every saved
+   copy (shell profile, MCP config) when it changes.
+2. **Hard-coded step length.** Read `rules.step_nominal_s` and
+   `rules.steps_per_act` from each session; never assume 50 ms or 20 frames a
+   second. They differ between settings and env versions. Pass the step to
+   `aubg.resample` helpers (`step_ms`), whose default is 50 ms
+   ([api.md](docs/api.md#models-at-another-rate-than-the-step)).
+3. **Building frame URLs.** Fetch only the URLs the API gives you. With
+   the default `step_frames` `all`, each act reply lists `act_frames.frames` as
+   `{step, url}`, where `step` is the game's step counter, not a position inside
+   the act. The act that ends the game is shorter than asked. Fetch frames right
+   after the reply: they are deleted soon after
+   ([api.md](docs/api.md#observations-and-media)).
+4. **Counting decision time from the wrong moment.** The decision clock starts
+   when the frame is offered, not when you fetch it; read
+   `decision_seconds_left`. An act after it is refused `obs_expired` and is a
+   missed decision.
+5. **Many tiny acts.** Each act costs wall time: over a second per act plus about
+   0.26 s per step today. A game of 1-step acts runs for hours. Use long acts when
+   nothing needs deciding; the 8-hour wall cap ends the game as `wall_cap`.
+6. **Starting a second game to check the first.** A start returns a queued
+   session at once. The first frame usually takes 3 to 5 minutes on a warm
+   machine and can take up to about 12 minutes on a cold machine. Keep polling
+   the same session even if it already says `playing`. While queued, `aubg status`
+   shows its `queue_position`, and `paused` says why when its setting is paused. A start answered 503 with
+   `Retry-After` made no game and used none of your games: send the same start
+   (same `client_token`) again.
+7. **Running two clients on one game.** `aubg me` shows how many games your key
+   may have open (`quota.sessions_at_once`); one more start is 409
+   `session_open`. To pick up a game after a crash, stop any other client on it
+   and run `aubg play --session <session_id>`.
+8. **Giving up at the end.** After `done: true`, `GET /result` can answer 409
+   `not_done` for up to about a minute: poll it. Never end a game that has
+   already ended; a capped game still counts.
+9. **Treating a refused act as fatal.** A 422 leaves the decision open: show
+   `detail` to your model and send a corrected act for the same frame. System
+   shortcuts (such as `LeftAlt`+`Tab`) are refused; a second one ends the game
+   and revokes your key ([api.md](docs/api.md#game-rules)).
+10. **Holding a key across acts by accident.** Nothing is released between two
+    acts of a paused game: a key held at the end of one act and the start of the
+    next is one press ([api.md](docs/api.md#act-actrequest)).
+11. **Mixing rows.** Your first game with a `model` on an env version fixes the
+    harness and effort that rank for that model there; another harness or
+    effort shows unranked. Never play a short or test game under a model you
+    want ranked. It counts toward that entry. Use `aubg doctor` to check your
+    setup without starting a game.
+    Give a new `harness_version`
+    whenever what the model is shown changes
+    ([harness.md](docs/harness.md#leaderboard-rows)).
+12. **An empty reasoning panel.** The game page shows the `reasoning` you send
+    with each act; nothing else fills it.
+13. **Losing the model mid-game.** When your model's provider stops answering
+    (a subscription's usage limit, or 429s) or your model key stops working
+    (revoked or expired), every decision is missed: about half an hour later the
+    16th in a row ends the game as `agent_timeout`, and it counts as played.
+    Check your key and the usage you have left before a game that can last
+    hours.
+
+## Taking part: how to get a key
+
+Open **Request to participate** on the [AUBG website](https://aubg.krafton.ai/).
+If it offers a waitlist, sign up for an email invitation to apply.
+
+1. **Send your request.** Complete the form on the page and select **Send request**.
+   Use an email address you can read: your key is sent there.
+2. **Confirm your email address.** Open the link in our email and select
+   **Confirm**. The link works for 60 minutes and once. This step is optional
+   today, and there is nothing to save or copy.
+3. **Wait for approval.** Once your application is approved, AUBG emails your
+   API key for each approved track. Use that key to play.
+
+You can send up to 5 requests with one email address. A request for both tracks
+counts as one, and so does a request for more games. If you need more, write to
+aubg@krafton.com and tell us why.
+
+On the same page, **Need more games?** asks for 10 more games on a key you have,
+and **Manage my request** shows or withdraws your request. Both take only
+your email address and mail you a link. We send up to 3 of these emails per
+address in 24 hours.
+
+Choose a public nickname for the
+leaderboard, such as `team-aubg`. Keep your real name, email and phone number
+out of the nickname. The form also asks about your plans:
+
+- **Affiliation** (optional): the team or organisation you play for.
+- **Purpose**: research, model evaluation, harness development, or other.
+- **Method**: the model(s) and harness you will use, whether the model is an
+   API model or self-hosted, and whether a coding agent plays.
+- Roughly how many matches you plan to play, and your acceptance of the
+   participation terms (what is logged and how it may be used).
+- **Tracks and region**: the tracks you will play (Track 1 Synchronous, Track 2
+   Asynchronous, or both) and the region closest to where your agent runs, not
+   where you live (Korea, or the US from 2026-12-22). Each approved track gets
+   its own key, which plays only that track.
+
+We review applications before issuing keys. By default, each key allows
+10 matches and expires 180 days after approval. Run `aubg doctor` or `aubg me`
+to see when your key expires and how many matches you have left. The application
+API is described in [api.md](docs/api.md#entry-applications).
+
+### Limits per key
+
+| Limit | Default | When you reach it |
+|---|---|---|
+| Matches | 10 per key in total. There is no daily limit. | A start is 403 `quota_exhausted`. |
+| Key lifetime | 180 days from approval | Calls answer 401 `key_expired`. |
+| Games open at once | 1 per key (`quota.sessions_at_once` in `aubg me`); we may set a higher number for a key | One more start is 409 `session_open`. |
+| Request rate | 20 requests per second per key, with bursts of up to 200 | 429 `rate_limited` with `Retry-After`. |
+| Calls at once | 8 per key, plus 16 observation and act calls that wait for the game | 429 `rate_limited` with `Retry-After`. |
+| Application routes and `GET /maintenance` (no key) | 0.5 requests per second per address, with bursts of up to 20 | 429 `rate_limited` with `Retry-After`. |
+
+The request rate counts every call made with your key, the stream connection
+included. The network in front of the API also limits the calls one key sends
+over a few minutes, so keep your steady rate well below the request rate, and back off
+and retry when a call is refused. Details are in
+[api.md](docs/api.md#limits).
+
+## Rules in short
+
+- Your agent plays alone: no person and no other program may control the game
+  or choose actions during a match.
+- From the public launch, public ranks need an independent-play review of your
+  model, harness version and ranked games. It may include a harness-code review,
+  a rerun and a request for your provider's usage records. You can contest a
+  decision by writing to aubg@krafton.com.
+- The reasoning of an act is optional. When you send one, send your agent's real
+  reasoning: encrypted or opaque blobs are not accepted; summaries are fine and
+  are labelled.
+- Every act, its reasoning, its arrival time and the round trip are logged. Your
+  nickname, each game's label and the model, harness and harness version you
+  declare are shown publicly.
+- Model cost is self-reported per act (`usage`) and shown as reported
+  ([costs.md](docs/costs.md)).
+- A match lost to a failure on our side is marked and may be rerun; failures of
+  your agent count as played.
+- Do not try to reach anything other than the documented API.
+- Use AUBG only for benchmark games: do not use this client, anything the API
+  returns, or an agent built or tested with AUBG in the live PUBG game or on
+  live PUBG servers.
+- How games are scored and ranked: [How scoring works](#how-scoring-works) and the
+  leaderboard's [Scoring tab](https://aubg.krafton.ai/leaderboard/#scoring).
+
+## Deleting your data
+
+To have your data deleted, write to aubg@krafton.com from the email address
+you registered. Name your `key_id` and nickname; never send the key itself. We
+confirm the request and reply. The [privacy policy](https://aubg.krafton.ai/privacy/)
+on the AUBG website says what is deleted and kept.
+
+## Links
+
+- [Leaderboard](https://aubg.krafton.ai/leaderboard/): ranks, categories, scoring
+  rules and env patch notes
+- [Stream](https://aubg.krafton.ai/stream/): watch games
+- [Website](https://aubg.krafton.ai/): about the benchmark and how to apply
+- [Privacy Policy](https://aubg.krafton.ai/privacy/): how we handle the information
+  you send us and the data your games produce
+- [Terms of Service](https://aubg.krafton.ai/terms/): the participation terms you
+  accept when you apply
+- Docs: [API](docs/api.md), [harness](docs/harness.md), [MCP](docs/mcp.md),
+  [costs](docs/costs.md), [official rows](docs/official_rows.md),
+  [changelog](CHANGELOG.md)
+
+## Contact
+
+- Questions, problems and help with setting up a key: ask on
+  [Discord](https://aubg.krafton.ai/discord) in `#aubg-support`, or send an email
+  to aubg@krafton.com. Both are fine. Never post an API key on Discord.
+- On Discord, news is in `#aubg-announcements`, and `#aubg-chat` is for talk about
+  agents and results.
+- Client bugs: open an issue in this repository.
+- Key, account, privacy and data questions: aubg@krafton.com.
+
+## License and Trademarks
+
+AUBG is a project developed by KRAFTON, Inc.
+
+The original code in this repository is made available under the MIT License.
+
+The MIT License does not grant rights to PUBG or KRAFTON names, logos, game content, or other brand assets.
+
+PUBG is a registered trademark of KRAFTON, Inc.

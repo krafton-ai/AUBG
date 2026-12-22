@@ -1,0 +1,254 @@
+"""OpenAI Responses API adapter (extra ``openai``).
+
+Reasoning: the Responses API returns a readable reasoning summary when asked
+(``reasoning.summary``); that summary is sent as ``reasoning`` with
+``reasoning_kind="summary"``. Encrypted reasoning content is never sent. When
+no summary comes back, the model's own ``reasoning`` field is used.
+"""
+
+from __future__ import annotations
+
+import base64
+import os
+import time
+from typing import Any
+
+from aubg.adapters.base import (
+    AdapterError,
+    AssistantTurn,
+    ConverseInput,
+    Decision,
+    DecisionInput,
+    ImageInput,
+    ModelTurn,
+    ToolCall,
+    Turn,
+    UserTurn,
+    count_images,
+    decision_from_answer,
+    extract_json_object,
+    parse_arguments,
+)
+from aubg.extra import install_hint
+from aubg.harness.prompt import decision_schema
+from aubg.wire.models import ReasoningKind, Usage
+
+
+class OpenAIAdapter:
+    name = "openai"
+    provider = "openai"
+    #: Sound input through the Responses API is not used here.
+    accepts_audio = False
+
+    def __init__(
+        self,
+        model: str,
+        *,
+        effort: str | None = "medium",
+        summary: str = "auto",
+        max_output_tokens: int = 16000,
+        api_key: str | None = None,
+        client: Any = None,
+        **_: Any,
+    ) -> None:
+        self.model = model
+        self._effort = effort
+        self._summary = summary
+        self._max_out = max_output_tokens
+        if client is None:
+            try:
+                import openai
+            except ImportError as exc:
+                raise AdapterError(install_hint("openai")) from exc
+            client = openai.OpenAI(api_key=api_key or os.environ.get("OPENAI_API_KEY"))
+        self._client = client
+
+    @property
+    def effort(self) -> str | None:
+        """The reasoning effort sent with every request (None: none is sent); the
+        harness declares it as the game's reasoning budget."""
+        return self._effort
+
+    def decide(self, inp: DecisionInput) -> Decision:
+        content: list[dict[str, Any]] = [{"type": "input_text", "text": inp.text}]
+        for img in inp.images:
+            b64 = base64.b64encode(img.data).decode()
+            content.append({"type": "input_text", "text": img.label})
+            content.append(
+                {"type": "input_image", "image_url": f"data:{img.mime};base64,{b64}"}
+            )
+        kwargs: dict[str, Any] = {
+            "model": self.model,
+            "instructions": inp.system,
+            "input": [{"role": "user", "content": content}],
+            "max_output_tokens": self._max_out,
+            # verify against the SDK docs: text.format json_schema shape
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": "decision",
+                    "schema": decision_schema(inp.rules),
+                    "strict": False,
+                }
+            },
+            "timeout": inp.timeout_s,
+        }
+        if self._effort:
+            # verify against the SDK docs: reasoning.effort / reasoning.summary
+            kwargs["reasoning"] = {"effort": self._effort, "summary": self._summary}
+        t0 = time.monotonic()
+        try:
+            resp = self._client.responses.create(**kwargs)
+        except Exception as exc:  # the SDK raises many error types
+            raise AdapterError(f"model call failed: {exc}") from exc
+        wall = time.monotonic() - t0
+
+        summaries: list[str] = []
+        for item in getattr(resp, "output", None) or []:
+            if getattr(item, "type", None) == "reasoning":
+                for part in getattr(item, "summary", None) or []:
+                    text = getattr(part, "text", None)
+                    if text:
+                        summaries.append(text)
+        text = getattr(resp, "output_text", "") or ""
+
+        u = getattr(resp, "usage", None)
+        in_d = getattr(u, "input_tokens_details", None)
+        out_d = getattr(u, "output_tokens_details", None)
+        usage = Usage(
+            provider=self.provider,
+            model=self.model,
+            calls=1,
+            input_tokens=getattr(u, "input_tokens", None),
+            cached_input_tokens=getattr(in_d, "cached_tokens", None),
+            output_tokens=getattr(u, "output_tokens", None),
+            reasoning_tokens=getattr(out_d, "reasoning_tokens", None),
+            image_inputs=len(inp.images),
+            model_wall_s=round(wall, 3),
+            billing="api",
+        )
+        return decision_from_answer(
+            extract_json_object(text),
+            provider_reasoning="\n\n".join(summaries) or None,
+            provider_kind=ReasoningKind.summary,
+            usage=usage,
+            raw_text=text,
+        )
+
+    # ------------------------------------------------------- tool conversation
+
+    @staticmethod
+    def _image_items(images: list[ImageInput]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for img in images:
+            b64 = base64.b64encode(img.data).decode()
+            out.append({"type": "input_text", "text": img.label})
+            out.append(
+                {"type": "input_image", "image_url": f"data:{img.mime};base64,{b64}"}
+            )
+        return out
+
+    def _input(self, turns: list[Turn]) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        for turn in turns:
+            if isinstance(turn, AssistantTurn):
+                items.extend(turn.raw or [])  # the response's own output items
+            elif isinstance(turn, UserTurn):
+                content = [{"type": "input_text", "text": turn.text}]
+                content += self._image_items(turn.images)
+                items.append({"role": "user", "content": content})
+            else:
+                images: list[dict[str, Any]] = []
+                for r in turn.results:
+                    items.append(
+                        {
+                            "type": "function_call_output",
+                            "call_id": r.call_id,
+                            "output": r.text,
+                        }
+                    )
+                    images += self._image_items(r.images)
+                if images:  # function outputs carry text; the frames follow
+                    items.append({"role": "user", "content": images})
+        return items
+
+    def converse(self, inp: ConverseInput) -> ModelTurn:
+        kwargs: dict[str, Any] = {
+            "model": self.model,
+            "instructions": inp.system,
+            "input": self._input(inp.turns),
+            "tools": [
+                {
+                    "type": "function",
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.input_schema,
+                    "strict": False,
+                }
+                for t in inp.tools
+            ],
+            "tool_choice": "auto",
+            "max_output_tokens": self._max_out,
+            "timeout": inp.timeout_s,
+        }
+        if self._effort:
+            kwargs["reasoning"] = {"effort": self._effort, "summary": self._summary}
+        t0 = time.monotonic()
+        try:
+            resp = self._client.responses.create(**kwargs)
+        except Exception as exc:  # the SDK raises many error types
+            raise AdapterError(f"model call failed: {exc}") from exc
+        wall = time.monotonic() - t0
+
+        summaries: list[str] = []
+        calls: list[ToolCall] = []
+        raw: list[dict[str, Any]] = []
+        for item in getattr(resp, "output", None) or []:
+            raw.append(_item_dict(item))
+            kind = getattr(item, "type", None)
+            if kind == "reasoning":
+                for part in getattr(item, "summary", None) or []:
+                    text = getattr(part, "text", None)
+                    if text:
+                        summaries.append(text)
+            elif kind == "function_call":
+                args, error = parse_arguments(getattr(item, "arguments", None))
+                calls.append(ToolCall(item.call_id, item.name, args, error))
+        text = getattr(resp, "output_text", "") or ""
+        status = getattr(resp, "status", None)
+        if status == "incomplete":
+            raise AdapterError("the model's answer was incomplete")
+        return ModelTurn(
+            assistant=AssistantTurn(text, calls, raw),
+            reasoning="\n\n".join(summaries) or None,
+            reasoning_kind=ReasoningKind.summary,
+            usage=self._usage(resp, wall, count_images(inp.turns)),
+            stop_reason=status,
+        )
+
+    def _usage(self, resp: Any, wall: float, images: int) -> Usage:
+        u = getattr(resp, "usage", None)
+        in_d = getattr(u, "input_tokens_details", None)
+        out_d = getattr(u, "output_tokens_details", None)
+        return Usage(
+            provider=self.provider,
+            model=self.model,
+            calls=1,
+            input_tokens=getattr(u, "input_tokens", None),
+            cached_input_tokens=getattr(in_d, "cached_tokens", None),
+            output_tokens=getattr(u, "output_tokens", None),
+            reasoning_tokens=getattr(out_d, "reasoning_tokens", None),
+            image_inputs=images,
+            model_wall_s=round(wall, 3),
+            billing="api",
+        )
+
+
+def _item_dict(item: Any) -> dict[str, Any]:
+    """A response output item as the dict the API takes back as input."""
+    if isinstance(item, dict):
+        return dict(item)
+    dump = getattr(item, "model_dump", None)
+    if callable(dump):
+        return dump(exclude_none=True)
+    return {k: v for k, v in vars(item).items() if v is not None}

@@ -1,0 +1,269 @@
+"""Any OpenAI-compatible ``/chat/completions`` endpoint (self-hosted or a router).
+
+Uses ``httpx`` directly, so no extra SDK is needed::
+
+    aubg play --adapter openai-compat --model <model-id> \
+        --compat-base-url http://127.0.0.1:8000/v1
+
+The key, if the endpoint needs one, is read from ``OPENAI_COMPAT_API_KEY``.
+"""
+
+from __future__ import annotations
+
+import base64
+import os
+import time
+from typing import Any
+
+import httpx
+
+from aubg.adapters.base import (
+    AdapterError,
+    AssistantTurn,
+    ConverseInput,
+    Decision,
+    DecisionInput,
+    ImageInput,
+    ModelTurn,
+    ToolCall,
+    Turn,
+    UserTurn,
+    count_images,
+    decision_from_answer,
+    extract_json_object,
+    parse_arguments,
+)
+from aubg.wire.models import ReasoningKind, Usage
+
+
+class OpenAICompatAdapter:
+    name = "openai-compat"
+    #: Sound goes as an ``input_audio`` part; a model without sound input may
+    #: be refused by its endpoint (send_audio=False turns it off).
+    accepts_audio = True
+
+    def __init__(
+        self,
+        model: str,
+        *,
+        base_url: str | None = None,
+        api_key: str | None = None,
+        provider: str = "self_hosted",
+        max_tokens: int = 4096,
+        http: httpx.Client | None = None,
+        self_hosted: bool = True,
+        **_: Any,
+    ) -> None:
+        url = base_url or os.environ.get("OPENAI_COMPAT_BASE_URL")
+        if not url:
+            raise AdapterError("set --compat-base-url or OPENAI_COMPAT_BASE_URL")
+        self.model = model
+        self.provider = provider
+        self.base_url = url.rstrip("/")
+        self._key = api_key or os.environ.get("OPENAI_COMPAT_API_KEY")
+        self._max_tokens = max_tokens
+        self._http = http or httpx.Client()
+        self._self_hosted = self_hosted
+
+    def _messages(self, inp: DecisionInput) -> list[dict[str, Any]]:
+        content: list[dict[str, Any]] = [{"type": "text", "text": inp.text}]
+        for img in inp.images:
+            b64 = base64.b64encode(img.data).decode()
+            content.append({"type": "text", "text": img.label})
+            content.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{img.mime};base64,{b64}"},
+                }
+            )
+        return [
+            {"role": "system", "content": inp.system},
+            {"role": "user", "content": content},
+        ]
+
+    def decide(self, inp: DecisionInput) -> Decision:
+        body = {
+            "model": self.model,
+            "messages": self._messages(inp),
+            "max_tokens": self._max_tokens,
+            "response_format": {"type": "json_object"},
+        }
+        headers = {"Content-Type": "application/json"}
+        if self._key:
+            headers["Authorization"] = f"Bearer {self._key}"
+        t0 = time.monotonic()
+        try:
+            resp = self._http.post(
+                f"{self.base_url}/chat/completions",
+                json=body,
+                headers=headers,
+                timeout=inp.timeout_s,
+            )
+        except httpx.HTTPError as exc:
+            raise AdapterError(f"model call failed: {exc}") from exc
+        wall = time.monotonic() - t0
+        if resp.status_code != 200:
+            raise AdapterError(f"model endpoint answered {resp.status_code}")
+        data = resp.json()
+        try:
+            msg = data["choices"][0]["message"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise AdapterError("unexpected chat completion shape") from exc
+        text = msg.get("content") or ""
+        # Servers expose raw reasoning under one of these names, when at all.
+        thought = msg.get("reasoning_content") or msg.get("reasoning")
+        u = data.get("usage") or {}
+        usage = Usage(
+            provider=self.provider,
+            model=self.model,
+            calls=1,
+            input_tokens=u.get("prompt_tokens"),
+            cached_input_tokens=(u.get("prompt_tokens_details") or {}).get(
+                "cached_tokens"
+            ),
+            output_tokens=u.get("completion_tokens"),
+            reasoning_tokens=(u.get("completion_tokens_details") or {}).get(
+                "reasoning_tokens"
+            ),
+            image_inputs=len(inp.images),
+            model_wall_s=round(wall, 3),
+            billing="self_hosted" if self._self_hosted else "api",
+        )
+        return decision_from_answer(
+            extract_json_object(text),
+            provider_reasoning=thought if isinstance(thought, str) else None,
+            provider_kind=ReasoningKind.raw,
+            usage=usage,
+            raw_text=text,
+        )
+
+    # ------------------------------------------------------- tool conversation
+
+    @staticmethod
+    def _audio_parts(wav: bytes | None) -> list[dict[str, Any]]:
+        if not wav:
+            return []
+        data = base64.b64encode(wav).decode()
+        return [
+            {"type": "text", "text": "Sound of the chunk:"},
+            {"type": "input_audio", "input_audio": {"data": data, "format": "wav"}},
+        ]
+
+    @staticmethod
+    def _image_parts(images: list[ImageInput]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for img in images:
+            b64 = base64.b64encode(img.data).decode()
+            out.append({"type": "text", "text": img.label})
+            out.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{img.mime};base64,{b64}"},
+                }
+            )
+        return out
+
+    def _chat(self, system: str, turns: list[Turn]) -> list[dict[str, Any]]:
+        messages: list[dict[str, Any]] = [{"role": "system", "content": system}]
+        for turn in turns:
+            if isinstance(turn, AssistantTurn):
+                raw = turn.raw or {}
+                if raw.get("content") or raw.get("tool_calls"):
+                    messages.append(raw)  # the assistant message as it came
+            elif isinstance(turn, UserTurn):
+                content = [{"type": "text", "text": turn.text}]
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": content
+                        + self._image_parts(turn.images)
+                        + self._audio_parts(turn.audio_wav),
+                    }
+                )
+            else:
+                images: list[dict[str, Any]] = []
+                for r in turn.results:
+                    messages.append(
+                        {"role": "tool", "tool_call_id": r.call_id, "content": r.text}
+                    )
+                    images += self._image_parts(r.images)
+                    images += self._audio_parts(r.audio_wav)
+                if images:  # tool messages carry text; the frames follow
+                    messages.append({"role": "user", "content": images})
+        return messages
+
+    def converse(self, inp: ConverseInput) -> ModelTurn:
+        body = {
+            "model": self.model,
+            "messages": self._chat(inp.system, inp.turns),
+            "max_tokens": self._max_tokens,
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.input_schema,
+                    },
+                }
+                for t in inp.tools
+            ],
+            "tool_choice": "auto",
+        }
+        headers = {"Content-Type": "application/json"}
+        if self._key:
+            headers["Authorization"] = f"Bearer {self._key}"
+        t0 = time.monotonic()
+        try:
+            resp = self._http.post(
+                f"{self.base_url}/chat/completions",
+                json=body,
+                headers=headers,
+                timeout=inp.timeout_s,
+            )
+        except httpx.HTTPError as exc:
+            raise AdapterError(f"model call failed: {exc}") from exc
+        wall = time.monotonic() - t0
+        if resp.status_code != 200:
+            raise AdapterError(f"model endpoint answered {resp.status_code}")
+        data = resp.json()
+        try:
+            choice = data["choices"][0]
+            msg = choice["message"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise AdapterError("unexpected chat completion shape") from exc
+        if choice.get("finish_reason") == "length":
+            raise AdapterError("the model's answer hit max_tokens")
+        calls: list[ToolCall] = []
+        for tc in msg.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            args, error = parse_arguments(fn.get("arguments"))
+            calls.append(ToolCall(str(tc.get("id")), str(fn.get("name")), args, error))
+        raw = {"role": "assistant", "content": msg.get("content")}
+        if msg.get("tool_calls"):
+            raw["tool_calls"] = msg["tool_calls"]
+        thought = msg.get("reasoning_content") or msg.get("reasoning")
+        u = data.get("usage") or {}
+        usage = Usage(
+            provider=self.provider,
+            model=self.model,
+            calls=1,
+            input_tokens=u.get("prompt_tokens"),
+            cached_input_tokens=(u.get("prompt_tokens_details") or {}).get(
+                "cached_tokens"
+            ),
+            output_tokens=u.get("completion_tokens"),
+            reasoning_tokens=(u.get("completion_tokens_details") or {}).get(
+                "reasoning_tokens"
+            ),
+            image_inputs=count_images(inp.turns),
+            model_wall_s=round(wall, 3),
+            billing="self_hosted" if self._self_hosted else "api",
+        )
+        return ModelTurn(
+            assistant=AssistantTurn(msg.get("content") or "", calls, raw),
+            reasoning=thought if isinstance(thought, str) and thought.strip() else None,
+            reasoning_kind=ReasoningKind.raw,
+            usage=usage,
+            stop_reason=choice.get("finish_reason"),
+        )

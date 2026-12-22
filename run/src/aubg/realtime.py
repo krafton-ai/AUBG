@@ -1,0 +1,937 @@
+"""Realtime client over a session's stream WebSocket (``GET .../stream``).
+
+The realtime setting never waits for you: the game runs on its own tick clock
+(one tick per ``rules.step_nominal_s``, 50 ms today), streams video frames as binary messages, and plays each act from the tick
+after it arrives. This client keeps the latest frame and tick, answers every
+``ping`` at once (the server measures your round trip from it), sends acts and
+collects their acks, and reconnects within the session when the socket drops.
+
+It needs the optional ``websockets`` package (the client's ``realtime`` extra).
+
+Everything it receives and sends lands in the run folder (``aubg.store``): the
+latest frame as ``frames/latest.jpg``, one ``acts.jsonl`` line per act, ack and
+refusal, and the latest ``latency.json``, so ``aubg watch`` works while it runs.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import json
+import logging
+import re
+import sys
+import time
+import uuid
+from collections import deque
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Any, Literal, Protocol
+from urllib.parse import urlsplit, urlunsplit
+
+import httpx
+
+from aubg import __version__
+from aubg.api import _redact, _validate_api_key
+from aubg.extra import install_hint
+from aubg.realtime_audio import AudioWindow, PcmBuffer
+from aubg.store import RunStore
+from aubg.video import VideoDecodeError, VideoDecoder
+from aubg.wire.models import (
+    MediaRules,
+    RealtimeRules,
+    ReasoningKind,
+    StepInput,
+    Usage,
+)
+from aubg.wire.stream import (
+    CLOSE_ENDED,
+    CLOSE_KEY,
+    CLOSE_NOT_FOUND,
+    CLOSE_WRONG_SETTING,
+    MEDIA_AUDIO,
+    MEDIA_VIDEO,
+    StreamAct,
+    StreamActAck,
+    StreamActRefused,
+    StreamEnd,
+    StreamEnded,
+    StreamHello,
+    StreamPing,
+    StreamPong,
+    StreamStats,
+    parse_server_message,
+    unpack_media,
+)
+
+#: Close codes after which reconnecting cannot help.
+FATAL_CLOSE_CODES = {
+    CLOSE_KEY: "key_invalid",
+    CLOSE_NOT_FOUND: "not_found",
+    CLOSE_WRONG_SETTING: "wrong_setting",
+}
+#: Largest message accepted (a 1024x576 key frame fits with room to spare).
+MAX_MESSAGE_BYTES = 8 * 1024 * 1024
+
+
+class RealtimeUnavailable(ImportError):
+    """The optional ``websockets`` package is not installed."""
+
+
+class StreamError(RuntimeError):
+    """The stream cannot go on. ``code`` is a wire ``ErrorCode`` or a local one."""
+
+    def __init__(
+        self,
+        code: str,
+        detail: str,
+        close_code: int | None = None,
+        *,
+        security_event_id: str | None = None,
+        session_id: str | None = None,
+    ) -> None:
+        super().__init__(f"{code}: {detail}")
+        self.code = code
+        self.detail = detail
+        self.close_code = close_code
+        #: With ``key_revoked`` after a security violation: the event to quote when
+        #: reporting a false positive, and the game it was in.
+        self.security_event_id = security_event_id
+        self.session_id = session_id
+
+
+class Connection(Protocol):
+    """The part of a WebSocket connection the client uses."""
+
+    async def send(self, message: str | bytes) -> None: ...
+
+    async def recv(self) -> str | bytes: ...
+
+    async def close(self, code: int = 1000, reason: str = "") -> None: ...
+
+
+Connector = Callable[[str, dict[str, str]], Awaitable[Connection]]
+
+
+@dataclass(frozen=True)
+class Frame:
+    """One streamed video frame."""
+
+    tick: int
+    data: bytes
+    codec: str
+    received_at: float
+
+
+@dataclass(frozen=True)
+class _DecodedFrame(Frame):
+    loop: float | None
+    decoded: float
+
+
+@dataclass
+class _ModelCall:
+    loop: float | None
+    decoded: float | None
+    request: float
+    response: float | None = None
+    act_ids: list[str] = dataclasses.field(default_factory=list)
+
+
+@dataclass
+class _StreamTiming:
+    """Optional in-memory observations, in seconds on the stream clock."""
+
+    # Per decoder epoch. None marks an ambiguous or already consumed tick.
+    packets: dict[int, float | None] = dataclasses.field(default_factory=dict)
+    calls: list[_ModelCall] = dataclasses.field(default_factory=list)
+    sends: list[tuple[str, float]] = dataclasses.field(default_factory=list)
+    receipts: list[tuple[str, float, bool]] = dataclasses.field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ReceiptArrival:
+    """One act receipt and the connection that delivered it.
+
+    ``connection`` is the index of the socket the receipt was read from: 0 for the
+    first socket the client installed, one more for each later one (see
+    :attr:`RealtimeClient.connection_index`). ``receipt`` is a copy, detached
+    from :attr:`RealtimeClient.acks`."""
+
+    act_id: str
+    #: ``"ack"`` (:class:`StreamActAck`) or ``"refused"`` (:class:`StreamActRefused`).
+    kind: Literal["ack", "refused"]
+    #: ``None`` only for a receipt not read from a socket.
+    connection: int | None
+    receipt: StreamActAck | StreamActRefused
+
+
+def stream_url(base_url: str, session_id: str, stream_path: str = "stream") -> str:
+    """``http(s)://host/base`` -> ``ws(s)://host/base/sessions/{id}/{stream_path}``.
+
+    The host is the ASCII name httpx sends the API's HTTP requests to (IDNA 2008),
+    so the stream, which carries the key, goes to the same host; any userinfo in
+    the base is dropped."""
+    parts = urlsplit(base_url.rstrip("/"))
+    scheme = {"http": "ws", "https": "wss"}.get(parts.scheme, parts.scheme)
+    if scheme not in ("ws", "wss"):
+        raise ValueError(f"base URL must be http(s) or ws(s), got {base_url!r}")
+    try:
+        url = httpx.URL(base_url)
+        host = url.raw_host.decode("ascii").lower()
+    except (httpx.InvalidURL, ValueError):
+        raise ValueError(f"base URL is not a valid URL: {base_url!r}") from None
+    if not host or "%" in host or url.port == 0:
+        raise ValueError(
+            f"base URL needs a host (no IPv6 zone) and a nonzero port: {base_url!r}"
+        )
+    netloc = f"[{host}]" if ":" in host else host
+    if url.port is not None:
+        netloc += f":{url.port}"
+    path = f"{parts.path}/sessions/{session_id}/{stream_path.strip('/')}"
+    return urlunsplit((scheme, netloc, path, "", ""))
+
+
+#: The first websockets whose client drops Authorization on a cross-origin redirect
+#: (``websockets.asyncio.client.connect.process_redirect``).
+MIN_WEBSOCKETS_MAJOR = 17
+
+_VERSION = re.compile(r"v?(\d+(?:\.\d+)*)(.*)", re.IGNORECASE)
+_PRE_OR_DEV = re.compile(r"[-_.]?(a|b|c|rc|alpha|beta|pre|preview|dev)", re.IGNORECASE)
+
+
+def _at_least_17(version: str) -> bool:
+    """*version* >= 17.0 under PEP 440: a pre-release or development release of
+    17.0 (``17.0rc1``, ``17.0.dev1``) is below it; a post-release or a local
+    label is not. An unreadable version is below it."""
+    m = _VERSION.fullmatch(version.strip())
+    if m is None:
+        return False
+    release = [int(p) for p in m.group(1).split(".")]
+    release += [0] * (3 - len(release))
+    floor = [MIN_WEBSOCKETS_MAJOR, 0, 0]
+    if release != floor:
+        return release > floor
+    suffix = m.group(2).split("+", 1)[0]
+    if not suffix:
+        return True
+    if _PRE_OR_DEV.match(suffix):
+        return False
+    return (
+        re.fullmatch(r"[-_.]?(post|rev|r)?\d*([-_.]?dev\d*)?", suffix, re.I) is not None
+    )
+
+
+def _require_websockets() -> Any:
+    try:
+        from websockets.asyncio.client import connect
+    except ImportError as exc:
+        raise RealtimeUnavailable(
+            "the realtime setting needs the websockets package: "
+            + install_hint("realtime")
+        ) from exc
+    from websockets.version import version
+
+    if not _at_least_17(version):
+        # Before 17 a handshake redirected to another origin keeps the key.
+        raise RealtimeUnavailable(
+            f"the realtime setting needs websockets>={MIN_WEBSOCKETS_MAJOR} "
+            f"(found {version}); older versions send the key on a cross-origin "
+            "redirect: " + install_hint("realtime")
+        )
+    return connect
+
+
+def _ws_origin(url: str) -> tuple[str, str, int | None]:
+    """Scheme, ASCII wire host and effective port of a ws(s) URL."""
+    u = httpx.URL(url)
+    if u.scheme not in ("ws", "wss"):
+        raise ValueError(f"not a ws(s) URL: {url!r}")
+    port = u.port if u.port is not None else {"ws": 80, "wss": 443}[u.scheme]
+    return u.scheme, u.raw_host.decode("ascii").lower(), port
+
+
+def _origin_text(origin: tuple[str, str, int | None]) -> str:
+    scheme, host, port = origin
+    host = f"[{host}]" if ":" in host else host
+    return f"{scheme}://{host}:{port}"
+
+
+class _KeyOmittingLogger(logging.LoggerAdapter):
+    """Keep credentials out of handshake headers, reflected text and exceptions."""
+
+    def __init__(self, logger: logging.Logger, api_key: str) -> None:
+        super().__init__(logger, {})
+        self._secrets = (api_key,) if api_key else ()
+
+    def process(self, msg: Any, kwargs: Any) -> tuple[Any, Any]:
+        # Python 3.11's default replaces the caller's extra, losing websocket.
+        if "extra" in kwargs:
+            kwargs["extra"] = _redact(kwargs["extra"], self._secrets)
+        return msg, kwargs
+
+    def log(self, level: int, msg: object, *args: Any, **kwargs: Any) -> None:
+        if not self.isEnabledFor(level):
+            return
+        if (
+            len(args) == 2
+            and isinstance(args[0], str)
+            and args[0].lower() in ("authorization", "proxy-authorization")
+        ):
+            args = (args[0], "[key omitted]")
+        text = str(msg) % args if args else str(msg)
+        exc_info = kwargs.pop("exc_info", None)
+        if exc_info:
+            if isinstance(exc_info, BaseException):
+                exc_info = (type(exc_info), exc_info, exc_info.__traceback__)
+            elif not isinstance(exc_info, tuple):
+                exc_info = sys.exc_info()
+            text += "\n" + logging.Formatter().formatException(exc_info)
+        super().log(level, _redact(text, self._secrets), **kwargs)
+
+
+async def websockets_connector(url: str, headers: dict[str, str]) -> Connection:
+    """Open a connection with the ``websockets`` package (imported lazily).
+
+    websockets 17+ (the ``realtime`` extra's floor) drops Authorization when a
+    handshake is redirected to another origin."""
+    api_key = next(
+        (
+            value.removeprefix("Bearer ")
+            for name, value in headers.items()
+            if name.lower() == "authorization"
+        ),
+        None,
+    )
+    if api_key is not None:
+        _validate_api_key(api_key)
+    secrets = (api_key,) if api_key else ()
+    connect = _require_websockets()
+    from websockets.exceptions import InvalidStatus
+
+    try:
+        return await connect(
+            url,
+            additional_headers=headers,
+            logger=_KeyOmittingLogger(
+                logging.getLogger("websockets.client"), api_key or ""
+            ),
+            max_size=MAX_MESSAGE_BYTES,
+            compression=None,  # media is compressed already
+            open_timeout=20,
+            # The server's own ping/pong carries the RTT; keep the library's
+            # keepalive too, it costs nothing.
+        )
+    except InvalidStatus as exc:
+        status = exc.response.status_code
+        if status in (429, 503):
+            # Busy or over a stream cap: worth another try after the backoff.
+            raise ConnectionRefusedError(
+                f"the server is busy ({status}); retrying"
+            ) from None
+        code = {401: "key_invalid", 404: "not_found", 409: "wrong_setting"}.get(
+            status, f"http_{status}"
+        )
+        detail = f"the server refused the stream ({status})"
+        ids: dict[str, str] = {}
+        if status == 401:
+            # The server's ErrorBody names which: key_missing, key_expired, ...
+            try:
+                body = json.loads(getattr(exc.response, "body", None) or b"")
+            except ValueError:
+                body = None
+            body = _redact(body, secrets) if isinstance(body, dict) else {}
+            named = body.get("code")
+            if isinstance(named, str) and named.startswith("key_"):
+                code = named
+            # A revoked key's words name the cause and the security event.
+            if code == "key_revoked":
+                if isinstance(body.get("detail"), str):
+                    detail = f"{detail}: {body['detail']}"
+                ids = {
+                    k: body[k]
+                    for k in ("security_event_id", "session_id")
+                    if isinstance(body.get(k), str) and body[k]
+                }
+        raise StreamError(code, detail, **ids) from None
+
+
+def _close_reason(exc: BaseException) -> str:
+    rcvd = getattr(exc, "rcvd", None)
+    reason = getattr(rcvd if rcvd is not None else exc, "reason", "")
+    return reason if isinstance(reason, str) else ""
+
+
+def _key_closed(exc: BaseException, session_id: str) -> StreamError:
+    """A 4401 close: ``key_revoked [<event id>]`` or ``key_expired`` as the server
+    names it, else ``key_invalid``."""
+    words = _close_reason(exc).split()
+    named = words[0] if words else ""
+    code = named if named in ("key_revoked", "key_expired") else "key_invalid"
+    detail = f"the server closed the stream ({CLOSE_KEY})"
+    event_id = words[1] if code == "key_revoked" and len(words) > 1 else None
+    if code == "key_revoked":
+        detail += ": the participant key was revoked"
+        if event_id:
+            detail += f" after a security violation (security event {event_id})"
+    return StreamError(
+        code,
+        detail,
+        CLOSE_KEY,
+        security_event_id=event_id,
+        session_id=session_id if event_id else None,
+    )
+
+
+def _close_code(exc: BaseException) -> int | None:
+    rcvd = getattr(exc, "rcvd", None)
+    if rcvd is not None:
+        return getattr(rcvd, "code", None)
+    return getattr(exc, "code", None)
+
+
+def _is_closed(exc: BaseException) -> bool:
+    try:
+        from websockets.exceptions import ConnectionClosed
+    except ImportError:  # pragma: no cover - only with a custom connector
+        return False
+    return isinstance(exc, ConnectionClosed)
+
+
+class RealtimeClient:
+    """One realtime session's stream.
+
+    Run :meth:`run` as a task; from other coroutines call :meth:`wait_frame`,
+    :meth:`send_act`, :meth:`wait_ack` and :meth:`end`. ``connect`` and ``sleep``
+    are injectable for tests.
+    """
+
+    _timing: _StreamTiming | None = None
+
+    def _begin_call(self, frame: Frame) -> _ModelCall | None:
+        if self._timing is None:
+            return None
+        if isinstance(frame, _DecodedFrame):
+            call = _ModelCall(frame.loop, frame.decoded, self._clock())
+        else:
+            call = _ModelCall(None, None, self._clock())
+        self._timing.calls.append(call)
+        return call
+
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        session_id: str,
+        *,
+        rules: RealtimeRules | None = None,
+        media: MediaRules | None = None,
+        store: RunStore | None = None,
+        connect: Connector | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        max_reconnects: int = 10,
+        reconnect_backoff_s: float = 0.5,
+        frame_save_interval_s: float = 0.25,
+        video_decoder: VideoDecoder | None = None,
+    ) -> None:
+        _validate_api_key(api_key)
+        self._secrets = (api_key,) if api_key else ()
+        self.session_id = session_id
+        self.url = stream_url(
+            base_url, session_id, rules.stream_path if rules else "stream"
+        )
+        #: The stream's origin, pinned: every handshake carries the key, so each
+        #: one (the first and every reconnect) must go to this origin.
+        self._origin = _ws_origin(self.url)
+        self._headers = {
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": f"aubg/{__version__}",
+        }
+        self.rules = rules
+        self._pcm = (
+            PcmBuffer(media.audio_sample_rate, media.audio_channels) if media else None
+        )
+        self.store = store
+        self._connect = connect or websockets_connector
+        self._clock = clock
+        self._sleep = sleep
+        self.max_reconnects = max_reconnects
+        self.reconnect_backoff_s = reconnect_backoff_s
+        self.frame_save_interval_s = frame_save_interval_s
+        self._video_decoder = video_decoder
+
+        self.hello: StreamHello | None = None
+        self.frame: Frame | None = None
+        self._capture: deque[Frame] | None = None
+        self.audio: tuple[int, bytes] | None = None
+        self.stats: StreamStats | None = None
+        self.ended: StreamEnded | None = None
+        self.acks: dict[str, StreamActAck | StreamActRefused] = {}
+        self._arrivals: dict[str, list[ReceiptArrival]] = {}
+        #: Sockets installed so far, and the index of the one now bound to ``_ws``.
+        self._sockets = 0
+        self._ws_index: int | None = None
+        self.pings_answered = 0
+        self.frames_received = 0
+        self.reconnects = 0
+        self.ignored_messages = 0
+
+        self._ws: Connection | None = None
+        self._send_lock = asyncio.Lock()
+        self._connected = asyncio.Event()
+        self._frame_event = asyncio.Event()
+        self._ack_events: dict[str, asyncio.Event] = {}
+        self._done = asyncio.Event()
+        self._closing = False
+        self._last_save = -1e18
+
+    # ------------------------------------------------------------------ state
+
+    @property
+    def tick(self) -> int | None:
+        """The tick of the latest frame (or of the stream start)."""
+        if self.frame is not None:
+            return self.frame.tick
+        return self.hello.start_tick if self.hello is not None else None
+
+    @property
+    def codec(self) -> str:
+        return self.rules.video_codec if self.rules is not None else "jpeg"
+
+    @property
+    def done(self) -> bool:
+        return self._done.is_set()
+
+    # -------------------------------------------------------------- connection
+
+    async def run(self) -> StreamEnded | None:
+        """Read the stream until the game ends; reconnect when it drops.
+
+        Returns the ``ended`` message (None when closed locally). Raises
+        :class:`StreamError` on an unrecoverable close (bad key, unknown
+        session, not a playing realtime session) or after too many reconnects.
+        """
+        failures = 0
+        try:
+            while not self._closing and self.ended is None:
+                self._check_origin()  # before the key goes into a handshake
+                try:
+                    ws = await self._connect(self.url, dict(self._headers))
+                except StreamError:
+                    raise
+                except (OSError, asyncio.TimeoutError) as exc:
+                    failures = await self._backoff(failures, exc)
+                    continue
+                self._ws = ws
+                self._ws_index = self._sockets
+                self._sockets += 1
+                self._connected.set()
+                try:
+                    if await self._read(ws):
+                        failures = 0
+                except StreamError:
+                    raise
+                except Exception as exc:  # classified below; others propagate
+                    if not (_is_closed(exc) or isinstance(exc, OSError)):
+                        raise
+                    code = _close_code(exc)
+                    if code == CLOSE_ENDED or self.ended is not None:
+                        break
+                    if code == CLOSE_KEY:
+                        raise _key_closed(exc, self.session_id) from exc
+                    if code in FATAL_CLOSE_CODES:
+                        raise StreamError(
+                            FATAL_CLOSE_CODES[code],
+                            f"the server closed the stream ({code})",
+                            code,
+                        ) from exc
+                    if self._closing:
+                        break
+                    failures = await self._backoff(failures, exc)
+                finally:
+                    await _quiet_close(ws)
+                    self._connected.clear()
+                    self._ws = None
+                    self._ws_index = None
+            return self.ended
+        except StreamError as exc:
+            raise StreamError(
+                _redact(exc.code, self._secrets),
+                _redact(exc.detail, self._secrets),
+                exc.close_code,
+                security_event_id=_redact(exc.security_event_id, self._secrets),
+                session_id=_redact(exc.session_id, self._secrets),
+            ) from None
+        finally:
+            self._done.set()
+            self._frame_event.set()
+            for ev in self._ack_events.values():
+                ev.set()
+
+    def _check_origin(self) -> None:
+        """Raise :class:`aubg.api.ForeignOriginError` unless :attr:`url` still has
+        the origin it was built with."""
+        from aubg.api import ForeignOriginError
+
+        try:
+            now = _ws_origin(self.url)
+        except (httpx.InvalidURL, ValueError):
+            raise ForeignOriginError(
+                "an invalid URL", _origin_text(self._origin)
+            ) from None
+        if now != self._origin:
+            raise ForeignOriginError(_origin_text(now), _origin_text(self._origin))
+
+    async def _backoff(self, failures: int, exc: BaseException) -> int:
+        failures += 1
+        if failures > self.max_reconnects:
+            raise StreamError(
+                "connection_error", f"stream lost {failures} times in a row: {exc}"
+            ) from exc
+        self.reconnects += 1
+        if self._pcm is not None:
+            self._pcm.mark_discontinuity()
+        await self._sleep(min(self.reconnect_backoff_s * 2 ** (failures - 1), 10.0))
+        return failures
+
+    async def _read(self, ws: Connection) -> bool:
+        """Handle messages until the connection closes or the game ends."""
+        got_hello = False
+        while True:
+            msg = await ws.recv()
+            arrived = self._clock() if self._timing is not None else None
+            if isinstance(msg, bytes | bytearray | memoryview):
+                if arrived is None:
+                    self._on_media(bytes(msg))
+                else:
+                    self._on_media(bytes(msg), arrived=arrived)
+                continue
+            try:
+                parsed = parse_server_message(json.loads(msg))
+            except ValueError:
+                self.ignored_messages += 1  # newer server, unknown message
+                continue
+            if isinstance(parsed, StreamPing):
+                await self._send_text(StreamPong(id=parsed.id).model_dump_json())
+                self.pings_answered += 1
+            elif isinstance(parsed, StreamHello):
+                got_hello = True
+                if self._video_decoder is not None:
+                    self._video_decoder.reset()
+                    if self._timing is not None:
+                        self._timing.packets.clear()
+                    self.frame = None
+                self.hello = parsed
+                if parsed.rules.realtime is not None:
+                    self.rules = parsed.rules.realtime
+            elif isinstance(parsed, StreamActAck | StreamActRefused):
+                if self._timing is not None and arrived is not None:
+                    self._timing.receipts.append(
+                        (parsed.act_id, arrived, isinstance(parsed, StreamActAck))
+                    )
+                self._on_ack(parsed)
+            elif isinstance(parsed, StreamStats):
+                self.stats = parsed
+                if self.store is not None:
+                    self.store.write_json(
+                        "latency.json",
+                        {"tick": parsed.tick, **parsed.latency.model_dump(mode="json")},
+                    )
+            elif isinstance(parsed, StreamEnded):
+                self.ended = parsed
+                if self.store is not None:
+                    self.store.write_json("stream_end.json", parsed.model_dump())
+                self._frame_event.set()
+                return got_hello
+
+    def _on_media(self, data: bytes, *, arrived: float | None = None) -> None:
+        try:
+            kind, tick, payload = unpack_media(data)
+        except ValueError:
+            self.ignored_messages += 1
+            return
+        if kind == MEDIA_AUDIO:
+            self.audio = (tick, payload)
+            if (
+                self._pcm is not None
+                and self.rules is not None
+                and self.rules.audio_codec == "pcm_s16le"
+            ):
+                self._pcm.append(tick, payload)
+                if self.store is not None:
+                    path = self.store.path("audio", "stream.s16le")
+                    with path.open("ab") as stream:
+                        offset = stream.tell()
+                        stream.write(payload)
+                    self.store.append_jsonl(
+                        "audio/chunks.jsonl",
+                        {
+                            "envelope_tick": tick,
+                            "offset_bytes": offset,
+                            "bytes": len(payload),
+                            "sample_rate": self._pcm.sample_rate,
+                            "channels": self._pcm.channels,
+                            "reconnects": self.reconnects,
+                            "received_monotonic_s": self._clock(),
+                        },
+                    )
+            return
+        if kind != MEDIA_VIDEO:  # pragma: no cover - unpack_media checks kinds
+            return
+        now = self._clock()
+        self.frames_received += 1
+        codec = self.codec
+        if self._video_decoder is not None:
+            if self._timing is not None:
+                packets = self._timing.packets
+                received = now if arrived is None else arrived
+                packets[tick] = None if tick in packets else received
+            try:
+                decoded = self._video_decoder.decode(payload, codec, tick)
+            except VideoDecodeError as exc:
+                self.frame = None
+                raise StreamError("video_decode_failed", str(exc)) from exc
+            if decoded is None:
+                return
+            tick, payload = decoded
+            codec = "jpeg"
+        if self._timing is not None and self._video_decoder is not None:
+            # A delayed picture belongs to its input packet. Keep the public
+            # frame clock unchanged even when this output is for an older tick.
+            completed = self._clock()
+            loop = self._timing.packets.get(tick)
+            self._timing.packets[tick] = None
+            self.frame = _DecodedFrame(tick, payload, codec, now, loop, completed)
+        else:
+            self.frame = Frame(tick, payload, codec, now)
+        if self._capture is not None:
+            self._capture.append(self.frame)
+        self._frame_event.set()
+        if (
+            self.store is not None
+            and now - self._last_save >= self.frame_save_interval_s
+        ):
+            self._last_save = now
+            self.store.save_latest_frame(payload, codec, tick)
+
+    def _on_ack(self, msg: StreamActAck | StreamActRefused) -> None:
+        kind: Literal["ack", "refused"] = (
+            "ack" if isinstance(msg, StreamActAck) else "refused"
+        )
+        self._arrivals.setdefault(msg.act_id, []).append(
+            # ``_read`` only reads the socket bound to ``_ws``: tag it with its index.
+            ReceiptArrival(msg.act_id, kind, self._ws_index, msg.model_copy(deep=True))
+        )
+        self.acks[msg.act_id] = msg
+        if self.store is not None:
+            if isinstance(msg, StreamActAck):
+                rec: dict[str, Any] = {
+                    "type": "ack",
+                    **msg.model_dump(exclude={"type"}),
+                }
+            else:
+                rec = {
+                    "type": "refused",
+                    **msg.model_dump(mode="json", exclude={"type"}),
+                }
+            # The act row's ``sent_at`` clock: act sent -> answer received.
+            rec["received_at"] = time.time()
+            self.store.log_act(rec)
+        ev = self._ack_events.get(msg.act_id)
+        if ev is not None:
+            ev.set()
+
+    async def _send_text(self, text: str, *, act_id: str | None = None) -> None:
+        ws = self._ws
+        if ws is None:
+            raise StreamError("not_connected", "the stream is not connected")
+        async with self._send_lock:
+            try:
+                if self._timing is not None and act_id is not None:
+                    self._timing.sends.append((act_id, self._clock()))
+                await ws.send(text)
+            except Exception as exc:
+                if _is_closed(exc) or isinstance(exc, OSError):
+                    raise StreamError(
+                        "not_connected", "the stream closed", _close_code(exc)
+                    ) from None
+                raise
+
+    # ------------------------------------------------------------------- calls
+
+    async def wait_connected(self, timeout_s: float | None = None) -> bool:
+        if self._connected.is_set():
+            return True
+        try:
+            await asyncio.wait_for(self._connected.wait(), timeout_s)
+        except asyncio.TimeoutError:
+            return False
+        return True
+
+    def audio_window(self, *, after_tick: int = -1, through_tick: int) -> AudioWindow:
+        """NEW PCM through the observed tick; no inferred silence or stretching.
+
+        Pass the session's ``media`` at construction to use this API. A caller
+        must disclose ``truncated``; it is not a complete sound observation.
+        """
+        if (
+            self._pcm is None
+            or self.rules is None
+            or self.rules.audio_codec != "pcm_s16le"
+        ):
+            raise ValueError("audio_window requires negotiated PCM and session media")
+        window = self._pcm.window(after_tick=after_tick, through_tick=through_tick)
+        if self.store is not None:
+            self.store.log_act(
+                {
+                    "type": "audio_window",
+                    "first_tick": window.first_tick,
+                    "last_tick": window.last_tick,
+                    "sample_frames": window.frames,
+                    "truncated": window.truncated,
+                }
+            )
+        return window
+
+    @contextmanager
+    def capture_frames(self, limit: int) -> Iterator[deque[Frame]]:
+        """Keep a bounded window of video while a tool waits for an act.
+
+        Start before sending because video can arrive ahead of the ack.
+        """
+        frames: deque[Frame] = deque(maxlen=limit)
+        self._capture = frames if limit else None
+        try:
+            yield frames
+        finally:
+            self._capture = None
+
+    async def wait_frame(
+        self, after_tick: int | None = None, timeout_s: float | None = None
+    ) -> Frame | None:
+        """The latest frame newer than ``after_tick``; None when the game ended,
+        the stream stopped or ``timeout_s`` passed first."""
+        while True:
+            f = self.frame
+            if f is not None and (after_tick is None or f.tick > after_tick):
+                return f
+            if self.ended is not None or self.done:
+                return None
+            self._frame_event.clear()
+            try:
+                await asyncio.wait_for(self._frame_event.wait(), timeout_s)
+            except asyncio.TimeoutError:
+                return None
+
+    async def send_act(
+        self,
+        chunk: list[StepInput],
+        reasoning: str,
+        *,
+        seen_tick: int | None = None,
+        reasoning_kind: ReasoningKind | None = None,
+        reasoning_compacted: str | None = None,
+        usage: Usage | None = None,
+        act_id: str | None = None,
+        log_extra: dict[str, Any] | None = None,
+    ) -> StreamAct:
+        """Send one act. ``seen_tick`` defaults to the latest frame's tick.
+
+        ``log_extra`` adds fields to this act's local ``acts.jsonl`` row only
+        (for example the harness's ``timing``); it is never sent."""
+        tick = seen_tick if seen_tick is not None else self.tick
+        act = StreamAct(
+            act_id=act_id or uuid.uuid4().hex[:16],
+            seen_tick=max(0, tick or 0),
+            reasoning=reasoning,
+            chunk=chunk,
+            reasoning_kind=reasoning_kind,
+            reasoning_compacted=reasoning_compacted,
+            usage=usage,
+        )
+        self._ack_events.setdefault(act.act_id, asyncio.Event())
+        text = act.model_dump_json(exclude_none=True)
+        if getattr(self, "_timing", None) is None:
+            await self._send_text(text)
+        else:
+            await self._send_text(text, act_id=act.act_id)
+        if self.store is not None:
+            self.store.log_act(
+                {
+                    "type": "act",
+                    "act_id": act.act_id,
+                    "seen_tick": act.seen_tick,
+                    "reasoning": act.reasoning,
+                    "reasoning_kind": act.reasoning_kind,
+                    "chunk": [e.model_dump(exclude_defaults=True) for e in act.chunk],
+                    "sent_at": time.time(),
+                    **(log_extra or {}),
+                }
+            )
+        return act
+
+    @property
+    def connection_index(self) -> int | None:
+        """The index of the socket :meth:`send_act` writes to now: 0 for the first
+        socket the client installed, one more for each later one; ``None`` while
+        no socket is bound. A socket keeps its index until it is closed, also
+        while the client waits to reconnect after it failed.
+
+        Read it on the client's event loop just before :meth:`send_act`, with no
+        ``await`` in between, to note the socket an act was written to; then
+        compare it with :meth:`receipts_for`. A receipt with that index was read
+        from that socket. A receipt with another index came in on another socket,
+        so it does not show which socket the act reached the server on."""
+        return self._ws_index
+
+    def receipts_for(self, act_id: str) -> tuple[ReceiptArrival, ...]:
+        """Every receipt that arrived for ``act_id``, oldest first, each with the
+        socket it was read from. :attr:`acks` keeps only the latest one. Each call
+        returns fresh copies, so changing one changes neither the log nor
+        :attr:`acks`."""
+        return tuple(
+            dataclasses.replace(a, receipt=a.receipt.model_copy(deep=True))
+            for a in self._arrivals.get(act_id, ())
+        )
+
+    async def wait_ack(
+        self, act_id: str, timeout_s: float | None = None
+    ) -> StreamActAck | StreamActRefused | None:
+        if act_id in self.acks:
+            return self.acks[act_id]
+        ev = self._ack_events.setdefault(act_id, asyncio.Event())
+        try:
+            await asyncio.wait_for(ev.wait(), timeout_s)
+        except asyncio.TimeoutError:
+            return None
+        return self.acks.get(act_id)
+
+    async def end(self, reason: str | None = None) -> None:
+        """Ask the server to end the game (``participant_end``); ``reason``
+        ``agent_timeout`` ends it so (too many missed decisions in a row)."""
+        await self._send_text(
+            StreamEnd(reason=reason).model_dump_json(exclude_none=True)
+        )
+
+    async def wait_done(self, timeout_s: float | None = None) -> bool:
+        try:
+            await asyncio.wait_for(self._done.wait(), timeout_s)
+        except asyncio.TimeoutError:
+            return False
+        return True
+
+    async def close(self) -> None:
+        """Stop reading without ending the game (it keeps running server-side)."""
+        self._closing = True
+        ws = self._ws
+        if ws is not None:
+            await ws.close()
+
+
+async def _quiet_close(ws: Connection) -> None:
+    try:
+        await ws.close()
+    except Exception:  # the socket may already be gone
+        pass

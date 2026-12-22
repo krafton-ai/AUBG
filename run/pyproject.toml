@@ -1,0 +1,67 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "aubg"
+version = "0.1.0.dev0"
+description = "Client, sample harness and local MCP server for the AUBG agent benchmark"
+license = "MIT"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "h11>=0.16,<1",
+    "httpx>=0.28,<1",
+    "pydantic>=2.7,<3",
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+]
+
+[project.optional-dependencies]
+# Local stdio MCP server (`aubg mcp`). Written against the 2.x SDK; 1.x is also accepted.
+mcp = ["mcp>=1.2"]
+# PNG -> JPEG for model input.
+media = ["pillow>=10"]
+# Optional owned-agent TLS boundary; the generic client does not require it.
+isolation = ["cryptography>=44,<51"]
+openai = ["openai>=1.66"]
+anthropic = ["anthropic>=0.50"]
+gemini = ["google-genai>=1.0"]
+# Realtime setting: WebSocket transport and H.264 pictures for the sample harness.
+# websockets 17 is the first that drops Authorization on a cross-origin redirect.
+realtime = ["websockets>=17", "av>=14,<17", "pillow>=10"]
+all = [
+    "cryptography>=44,<51",
+    "mcp>=1.2",
+    "pillow>=10",
+    "openai>=1.66",
+    "anthropic>=0.50",
+    "google-genai>=1.0",
+    "websockets>=17",
+    "av>=14,<17",
+]
+
+[project.scripts]
+aubg = "aubg.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8.3", "ruff>=0.8.4", "websockets>=17", "av>=14,<17", "pillow>=10", "cryptography>=44,<51"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/aubg"]
+
+[tool.ruff]
+line-length = 88
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B"]
+
+[tool.pytest.ini_options]
+addopts = "--import-mode=importlib"
+testpaths = ["tests"]
+tmp_path_retention_policy = "failed"
+tmp_path_retention_count = 1

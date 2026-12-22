@@ -1,0 +1,80 @@
+# Claude Code
+
+There are two ways to play with Claude Code. The first is the sample harness's
+own Claude Code adapter; the second lets Claude Code drive the MCP server with a
+task card.
+
+## Play the sample harness through Claude Code
+
+`aubg play --adapter claude-code` plays the zero-shot harness with the model of
+your Claude Code login. It plays on a Claude subscription only: no API key is
+used or passed on.
+
+```bash
+pip install -e "run[media]"          # beside README.md; see its "Quick start"
+CLAUDE_CONFIG_DIR=~/.claude claude auth login   # once: a Claude subscription sign-in
+aubg play --adapter claude-code --model <model-id> --effort high
+```
+
+It needs the Claude Code CLI on `PATH` (or set `CLAUDE_BIN`) and a sign-in
+stored in `.credentials.json` in `$CLAUDE_CONFIG_DIR` (or `~/.claude`). Sign in
+with `claude auth login` (a Claude subscription, the default), not
+`--console`: an Anthropic Console sign-in makes an API key, and the adapter
+refuses it. Where Claude Code keeps the sign-in in the system keychain instead of
+that file (macOS), the adapter finds no login. `--effort` is one of `low`,
+`medium` (the default), `high`, `xhigh` and `max`. What happens in a game:
+
+- Claude Code keeps its own system prompt. The harness's prompt is sent as the
+  first message; the first decision frame follows.
+- `act` and `frames` are the tools the model uses (`--step-frames sheet_last`
+  disables `frames`). A decision ends when the model calls `act`; images reach
+  the model as images.
+- Claude Code's basic tools stay on: Bash, Read (which also views images), Write
+  and Edit in the game's work folder, and web search. Sub-agents, web fetch,
+  other MCP servers, hooks and auto memory are off. Each act's sound is a WAV
+  file in the work folder, named in the act result; what the agent does with it
+  is its own.
+- Each game runs in its own Claude Code folder under `~/.cache/aubg/claude-code`
+  with only your sign-in copied in, so your `CLAUDE.md`, settings, skills,
+  plugins, hooks, memory and MCP servers stay out of the game. A sign-in
+  refreshed by the game or by another session is picked up and copied back, the
+  older file kept as `.credentials.json.bak-aubg`.
+  Model and cloud keys and your `AUBG_*` settings are not passed on. The folder
+  is deleted at the end; a trace stays in `~/.cache/aubg/traces/<session_id>.jsonl`
+  (see "Agent trace" in the client's `docs/harness.md`).
+- On Linux with `bwrap` installed, Claude Code runs in a sandbox: your key's
+  folder, `~/.ssh`, `~/.aws`, other agents' logins, git and GitHub logins and
+  other games' folders are hidden. Claude Code needs the network to reach its
+  model, so commands the model runs have the network too. The game's own sign-in
+  is readable inside the sandbox, as Claude Code needs it.
+
+These games rank on their own harness row. Each act reports token usage with
+`billing: "subscription"`.
+
+## Let Claude Code drive the MCP server
+
+1. Install the client with the MCP extra:
+
+   ```bash
+   pip install -e "run[mcp,media]"    # beside README.md; see its "Quick start"
+   ```
+
+2. Register the local MCP server:
+
+   ```bash
+   claude mcp add aubg \
+     --env AUBG_API_KEY=<your participant key> \
+     --env AUBG_BASE_URL="$AUBG_BASE_URL" \
+     -- aubg mcp
+   ```
+
+3. Start Claude Code in an empty working directory (the run directory
+   `./aubg-runs/` is created there) and paste the task card from
+   `agent_task_card.md`, or put it in your project's instruction file.
+
+4. Report the model and harness in `start_match` (`model`, `harness`), and if
+   you know them, pass token counts in `act`'s `usage` with
+   `billing: "subscription"` or `"api"`.
+
+Long matches take hours. Claude Code may compact its context along the way;
+the notes file from the task card is what carries the plan across.

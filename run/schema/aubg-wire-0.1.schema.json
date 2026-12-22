@@ -1,0 +1,3166 @@
+{
+  "$defs": {
+    "ActFrames": {
+      "properties": {
+        "count": {
+          "title": "Count",
+          "type": "integer"
+        },
+        "frames": {
+          "items": {
+            "$ref": "#/$defs/StepFrame"
+          },
+          "title": "Frames",
+          "type": "array"
+        },
+        "last": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Last"
+        },
+        "sheet": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sheet"
+        },
+        "sheet_steps": {
+          "items": {
+            "type": "integer"
+          },
+          "title": "Sheet Steps",
+          "type": "array"
+        },
+        "steps": {
+          "anyOf": [
+            {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "integer"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Steps"
+        }
+      },
+      "required": [
+        "count"
+      ],
+      "title": "ActFrames",
+      "type": "object"
+    },
+    "ActPending": {
+      "properties": {
+        "detail": {
+          "title": "Detail",
+          "type": "string"
+        },
+        "obs_id": {
+          "pattern": "^\\d{1,12}$",
+          "title": "Obs Id",
+          "type": "string"
+        },
+        "pending": {
+          "const": true,
+          "default": true,
+          "title": "Pending",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "obs_id",
+        "detail"
+      ],
+      "title": "ActPending",
+      "type": "object"
+    },
+    "ActReply": {
+      "description": "The played chunk plus the next decision frame (when not done).",
+      "properties": {
+        "act_frames": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ActFrames"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "audio": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Audio"
+        },
+        "audio_layout": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Audio Layout"
+        },
+        "decision_seconds_left": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Decision Seconds Left"
+        },
+        "done": {
+          "title": "Done",
+          "type": "boolean"
+        },
+        "image": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Image"
+        },
+        "nominal_time_s": {
+          "title": "Nominal Time S",
+          "type": "number"
+        },
+        "obs_id": {
+          "anyOf": [
+            {
+              "pattern": "^\\d{1,12}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Obs Id"
+        },
+        "ok": {
+          "title": "Ok",
+          "type": "boolean"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EndReason"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "step": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Step"
+        }
+      },
+      "required": [
+        "ok",
+        "nominal_time_s",
+        "done"
+      ],
+      "title": "ActReply",
+      "type": "object"
+    },
+    "ActRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "chunk": {
+          "items": {
+            "$ref": "#/$defs/StepInput"
+          },
+          "maxItems": 200,
+          "minItems": 1,
+          "title": "Chunk",
+          "type": "array"
+        },
+        "obs_id": {
+          "pattern": "^\\d{1,12}$",
+          "title": "Obs Id",
+          "type": "string"
+        },
+        "reasoning": {
+          "default": "",
+          "title": "Reasoning",
+          "type": "string"
+        },
+        "reasoning_compacted": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reasoning Compacted"
+        },
+        "reasoning_kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReasoningKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Usage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "obs_id",
+        "chunk"
+      ],
+      "title": "ActRequest",
+      "type": "object"
+    },
+    "AgentInfo": {
+      "additionalProperties": false,
+      "properties": {
+        "harness": {
+          "description": "Your harness's name. Shown publicly. Do not enter personal information (such as your real name, email or phone number).",
+          "maxLength": 120,
+          "minLength": 1,
+          "title": "Harness",
+          "type": "string"
+        },
+        "harness_version": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Your harness build (a hash or version); a new value starts a new leaderboard row. Shown publicly. Do not enter personal information (such as your real name, email or phone number).",
+          "title": "Harness Version"
+        },
+        "model": {
+          "description": "The model, as its provider names it. Shown publicly. Do not enter personal information (such as your real name, email or phone number).",
+          "maxLength": 120,
+          "minLength": 1,
+          "title": "Model",
+          "type": "string"
+        },
+        "provider": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Provider"
+        },
+        "reasoning_budget": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReasoningBudget"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "reasoning_budget_tokens": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reasoning Budget Tokens"
+        },
+        "self_hosted": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Self Hosted"
+        }
+      },
+      "required": [
+        "model",
+        "harness"
+      ],
+      "title": "AgentInfo",
+      "type": "object"
+    },
+    "ApplicationCreate": {
+      "additionalProperties": false,
+      "description": "``POST /applications``: a first application needs no key; an existing\nnickname needs ownership proof. ``name`` is the public leaderboard nickname;\napplicant_name, email, affiliation (optional) and purpose are private review\nfields.",
+      "properties": {
+        "accepted_terms": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z0-9._-]{1,64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Accepted Terms"
+        },
+        "affiliation": {
+          "anyOf": [
+            {
+              "maxLength": 200,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Affiliation"
+        },
+        "age_confirmed": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Age Confirmed"
+        },
+        "applicant_name": {
+          "maxLength": 200,
+          "minLength": 1,
+          "title": "Applicant Name",
+          "type": "string"
+        },
+        "email": {
+          "maxLength": 254,
+          "minLength": 3,
+          "title": "Email",
+          "type": "string"
+        },
+        "name": {
+          "description": "Your public leaderboard nickname, such as team-falcon. Shown publicly. Do not enter personal information (such as your real name, email or phone number).",
+          "pattern": "^[A-Za-z0-9._-]{1,40}$",
+          "title": "Name",
+          "type": "string"
+        },
+        "play_region": {
+          "anyOf": [
+            {
+              "enum": [
+                "kr",
+                "us"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Play Region"
+        },
+        "purpose": {
+          "maxLength": 1000,
+          "minLength": 1,
+          "title": "Purpose",
+          "type": "string"
+        },
+        "region": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Region"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "tracks": {
+          "anyOf": [
+            {
+              "items": {
+                "enum": [
+                  "track1",
+                  "track2"
+                ],
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tracks"
+        }
+      },
+      "required": [
+        "name",
+        "applicant_name",
+        "email",
+        "purpose"
+      ],
+      "title": "ApplicationCreate",
+      "type": "object"
+    },
+    "ApplicationState": {
+      "description": "Where an entry application stands. ``expired``: it waited, or its key went\nunclaimed, for too long; apply again. ``withdrawn``: its holder withdrew it,\nor a new application with its claim token replaced it.",
+      "enum": [
+        "pending",
+        "approved",
+        "rejected",
+        "claimed",
+        "expired",
+        "withdrawn"
+      ],
+      "title": "ApplicationState",
+      "type": "string"
+    },
+    "ApplicationTicket": {
+      "description": "202 to an application. ``claim_token`` is shown once: it alone reads the\napplication and claims its key.",
+      "properties": {
+        "application_id": {
+          "title": "Application Id",
+          "type": "string"
+        },
+        "claim_token": {
+          "title": "Claim Token",
+          "type": "string"
+        },
+        "detail": {
+          "title": "Detail",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/ApplicationState"
+        }
+      },
+      "required": [
+        "application_id",
+        "claim_token",
+        "state",
+        "detail"
+      ],
+      "title": "ApplicationTicket",
+      "type": "object"
+    },
+    "ApplicationView": {
+      "properties": {
+        "application_id": {
+          "title": "Application Id",
+          "type": "string"
+        },
+        "key_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Key Id"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "quota": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Quota"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "state": {
+          "$ref": "#/$defs/ApplicationState"
+        },
+        "submitted": {
+          "title": "Submitted",
+          "type": "string"
+        }
+      },
+      "required": [
+        "application_id",
+        "name",
+        "state",
+        "submitted"
+      ],
+      "title": "ApplicationView",
+      "type": "object"
+    },
+    "AudioLayout": {
+      "description": "Per-step slices of a WAV file; sample indices count sample frames.",
+      "properties": {
+        "channels": {
+          "title": "Channels",
+          "type": "integer"
+        },
+        "sample_rate": {
+          "title": "Sample Rate",
+          "type": "integer"
+        },
+        "steps": {
+          "items": {
+            "$ref": "#/$defs/AudioStep"
+          },
+          "title": "Steps",
+          "type": "array"
+        }
+      },
+      "required": [
+        "sample_rate",
+        "channels"
+      ],
+      "title": "AudioLayout",
+      "type": "object"
+    },
+    "AudioStep": {
+      "properties": {
+        "first_sample": {
+          "title": "First Sample",
+          "type": "integer"
+        },
+        "invalid": {
+          "default": false,
+          "title": "Invalid",
+          "type": "boolean"
+        },
+        "samples": {
+          "title": "Samples",
+          "type": "integer"
+        },
+        "step": {
+          "title": "Step",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "step",
+        "first_sample",
+        "samples"
+      ],
+      "title": "AudioStep",
+      "type": "object"
+    },
+    "ClientInfo": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "version": {
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version"
+      ],
+      "title": "ClientInfo",
+      "type": "object"
+    },
+    "CrashReport": {
+      "additionalProperties": false,
+      "description": "Why a client ended its game because it crashed (``EndRequest.crash``).\n\nPlain one-line text, no secrets and no file paths: the server keeps it with\nthe game and shows it back to the key's owner only. A server may refund a\ncrashed game within a per-key allowance when its own records confirm the\nreport (it failed the request the client stopped on, which the message\nnames); ``EndReply.end_note`` says what it did.",
+      "properties": {
+        "act": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Act",
+          "type": "integer"
+        },
+        "client": {
+          "default": "",
+          "maxLength": 60,
+          "title": "Client",
+          "type": "string"
+        },
+        "error": {
+          "maxLength": 80,
+          "minLength": 1,
+          "title": "Error",
+          "type": "string"
+        },
+        "message": {
+          "default": "",
+          "maxLength": 240,
+          "title": "Message",
+          "type": "string"
+        },
+        "phase": {
+          "default": "",
+          "maxLength": 40,
+          "title": "Phase",
+          "type": "string"
+        }
+      },
+      "required": [
+        "error"
+      ],
+      "title": "CrashReport",
+      "type": "object"
+    },
+    "EndReason": {
+      "enum": [
+        "won",
+        "died",
+        "game_time_cap",
+        "agent_timeout",
+        "wall_cap",
+        "participant_end",
+        "operator_stop",
+        "infra_failure",
+        "security_violation"
+      ],
+      "title": "EndReason",
+      "type": "string"
+    },
+    "EndReply": {
+      "properties": {
+        "end_note": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "End Note"
+        },
+        "ending": {
+          "default": false,
+          "title": "Ending",
+          "type": "boolean"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EndReason"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "state": {
+          "$ref": "#/$defs/SessionState"
+        }
+      },
+      "required": [
+        "state"
+      ],
+      "title": "EndReply",
+      "type": "object"
+    },
+    "EndRequest": {
+      "additionalProperties": false,
+      "description": "``POST /sessions/{id}/end``'s optional body: the model calls no act\ncarried (``docs/costs.md``), and ``crash`` when the client ends the game\nbecause it crashed. On a game that has already ended, the end only records\nits usage.",
+      "properties": {
+        "crash": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CrashReport"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reason"
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Usage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "title": "EndRequest",
+      "type": "object"
+    },
+    "ErrorBody": {
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ErrorCode"
+        },
+        "detail": {
+          "title": "Detail",
+          "type": "string"
+        },
+        "obs_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Obs Id"
+        },
+        "security_event_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Security Event Id"
+        },
+        "session_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Session Id"
+        },
+        "state": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionState"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "detail",
+        "code"
+      ],
+      "title": "ErrorBody",
+      "type": "object"
+    },
+    "ErrorCode": {
+      "enum": [
+        "bad_request",
+        "old_act_form",
+        "reasoning_missing",
+        "reasoning_too_long",
+        "key_missing",
+        "key_invalid",
+        "key_expired",
+        "key_revoked",
+        "quota_exhausted",
+        "entry_full",
+        "track_not_permitted",
+        "not_found",
+        "session_open",
+        "obs_stale",
+        "obs_expired",
+        "act_in_flight",
+        "not_playing",
+        "not_done",
+        "not_queued",
+        "unknown_field",
+        "bad_obs_id",
+        "bad_chunk",
+        "steps_out_of_range",
+        "unknown_key",
+        "duplicate_input",
+        "mouse_cap",
+        "invalid_act",
+        "system_input",
+        "rate_limited",
+        "setting_not_permitted",
+        "wrong_setting",
+        "region_not_allowed",
+        "region_unavailable",
+        "unavailable",
+        "maintenance",
+        "internal",
+        "name_taken",
+        "not_approved",
+        "already_claimed",
+        "application_expired",
+        "too_large"
+      ],
+      "title": "ErrorCode",
+      "type": "string"
+    },
+    "KeyClaim": {
+      "description": "200 to a claim: the key, shown this once. ``region`` is the key's home\nregion: the key plays only on that region's API (null from a server that does\nnot say). An application for both tracks gets a key per track: ``key`` plays\nTrack 1 and ``more_keys`` holds the Track 2 key; each plays only its track.",
+      "properties": {
+        "detail": {
+          "title": "Detail",
+          "type": "string"
+        },
+        "key": {
+          "title": "Key",
+          "type": "string"
+        },
+        "key_id": {
+          "title": "Key Id",
+          "type": "string"
+        },
+        "more_keys": {
+          "items": {
+            "$ref": "#/$defs/TrackKey"
+          },
+          "title": "More Keys",
+          "type": "array"
+        },
+        "participant": {
+          "title": "Participant",
+          "type": "string"
+        },
+        "quota": {
+          "$ref": "#/$defs/Quota"
+        },
+        "region": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Region"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "key_id",
+        "key",
+        "participant",
+        "quota",
+        "detail"
+      ],
+      "title": "KeyClaim",
+      "type": "object"
+    },
+    "LatencyStats": {
+      "description": "Per-run latency, stamped by the server (realtime; null fields = not measured).",
+      "properties": {
+        "act_delay_ms_p50": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Act Delay Ms P50"
+        },
+        "act_delay_ms_p95": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Act Delay Ms P95"
+        },
+        "acts": {
+          "default": 0,
+          "title": "Acts",
+          "type": "integer"
+        },
+        "region": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Region"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rtt_ms_p50": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Rtt Ms P50"
+        },
+        "rtt_ms_p95": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Rtt Ms P95"
+        },
+        "rtt_samples": {
+          "default": 0,
+          "title": "Rtt Samples",
+          "type": "integer"
+        }
+      },
+      "title": "LatencyStats",
+      "type": "object"
+    },
+    "MachineStart": {
+      "description": "Compatible capacity is starting for this queue; not a reservation or ETA.",
+      "properties": {
+        "elapsed_s": {
+          "minimum": 0,
+          "title": "Elapsed S",
+          "type": "integer"
+        },
+        "samples": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Samples",
+          "type": "integer"
+        },
+        "since": {
+          "title": "Since",
+          "type": "string"
+        },
+        "typical_s": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Typical S"
+        }
+      },
+      "required": [
+        "since",
+        "elapsed_s"
+      ],
+      "title": "MachineStart",
+      "type": "object"
+    },
+    "Maintenance": {
+      "description": "The server's maintenance (``Me.maintenance``, ``GET /maintenance``).\n\nWhile ``active``, a new start is refused with 503 ``maintenance`` and\n``Retry-After``, and every open game, queued or playing, is ended\n``operator_stop``: not counted, rerun eligible. Times are RFC 3339 UTC.",
+      "properties": {
+        "active": {
+          "title": "Active",
+          "type": "boolean"
+        },
+        "daily": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Daily"
+        },
+        "ends_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ends At"
+        },
+        "next_end": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Next End"
+        },
+        "next_start": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Next Start"
+        },
+        "note": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Note"
+        },
+        "paused": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/SettingPause"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Paused"
+        }
+      },
+      "required": [
+        "active"
+      ],
+      "title": "Maintenance",
+      "type": "object"
+    },
+    "Me": {
+      "properties": {
+        "maintenance": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Maintenance"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "pending_starts": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/WakeProgress"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pending Starts"
+        },
+        "quota": {
+          "$ref": "#/$defs/Quota"
+        },
+        "region": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Region"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "server_time": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Server Time"
+        },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "sessions": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/SessionView"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sessions"
+        },
+        "wire_version": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Wire Version"
+        }
+      },
+      "required": [
+        "name",
+        "quota"
+      ],
+      "title": "Me",
+      "type": "object"
+    },
+    "MediaRules": {
+      "properties": {
+        "audio_channels": {
+          "default": 2,
+          "title": "Audio Channels",
+          "type": "integer"
+        },
+        "audio_sample_format": {
+          "default": "s16le",
+          "title": "Audio Sample Format",
+          "type": "string"
+        },
+        "audio_sample_rate": {
+          "default": 32000,
+          "title": "Audio Sample Rate",
+          "type": "integer"
+        },
+        "frame_format": {
+          "default": "png",
+          "title": "Frame Format",
+          "type": "string"
+        },
+        "frame_height": {
+          "default": 576,
+          "title": "Frame Height",
+          "type": "integer"
+        },
+        "frame_width": {
+          "default": 1024,
+          "title": "Frame Width",
+          "type": "integer"
+        },
+        "game_screen": {
+          "anyOf": [
+            {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "integer"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Game Screen"
+        },
+        "sheet_max_tiles": {
+          "default": 16,
+          "title": "Sheet Max Tiles",
+          "type": "integer"
+        },
+        "sheet_tile": {
+          "default": [
+            256,
+            144
+          ],
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "Sheet Tile",
+          "type": "array"
+        },
+        "step_frame_format": {
+          "default": "png",
+          "enum": [
+            "png",
+            "jpeg"
+          ],
+          "title": "Step Frame Format",
+          "type": "string"
+        },
+        "step_frames": {
+          "default": "all",
+          "enum": [
+            "sheet_last",
+            "all"
+          ],
+          "title": "Step Frames",
+          "type": "string"
+        }
+      },
+      "title": "MediaRules",
+      "type": "object"
+    },
+    "Observation": {
+      "description": "A frame waiting for a decision.",
+      "properties": {
+        "audio": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Audio"
+        },
+        "audio_layout": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Audio Layout"
+        },
+        "decision_seconds_left": {
+          "title": "Decision Seconds Left",
+          "type": "number"
+        },
+        "done": {
+          "const": false,
+          "default": false,
+          "title": "Done",
+          "type": "boolean"
+        },
+        "image": {
+          "title": "Image",
+          "type": "string"
+        },
+        "obs_id": {
+          "pattern": "^\\d{1,12}$",
+          "title": "Obs Id",
+          "type": "string"
+        },
+        "reason": {
+          "default": null,
+          "title": "Reason",
+          "type": "null"
+        },
+        "step": {
+          "title": "Step",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "obs_id",
+        "step",
+        "image",
+        "decision_seconds_left"
+      ],
+      "title": "Observation",
+      "type": "object"
+    },
+    "ObservationEnded": {
+      "properties": {
+        "done": {
+          "const": true,
+          "default": true,
+          "title": "Done",
+          "type": "boolean"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EndReason"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "state": {
+          "$ref": "#/$defs/SessionState"
+        }
+      },
+      "required": [
+        "state"
+      ],
+      "title": "ObservationEnded",
+      "type": "object"
+    },
+    "ObservationNone": {
+      "description": "Nothing to decide by the wait deadline; poll again.",
+      "properties": {
+        "ending": {
+          "default": false,
+          "title": "Ending",
+          "type": "boolean"
+        },
+        "machine_start": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MachineStart"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "state": {
+          "$ref": "#/$defs/SessionState"
+        },
+        "waiting": {
+          "const": false,
+          "default": false,
+          "title": "Waiting",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "state"
+      ],
+      "title": "ObservationNone",
+      "type": "object"
+    },
+    "Opponents": {
+      "properties": {
+        "count": {
+          "title": "Count",
+          "type": "integer"
+        },
+        "kind": {
+          "default": "bot",
+          "title": "Kind",
+          "type": "string"
+        },
+        "tag": {
+          "title": "Tag",
+          "type": "string"
+        }
+      },
+      "required": [
+        "count",
+        "tag"
+      ],
+      "title": "Opponents",
+      "type": "object"
+    },
+    "PublicOutcome": {
+      "description": "Public game outcome. A null field means \"not measured\", never zero.",
+      "properties": {
+        "available": {
+          "title": "Available",
+          "type": "boolean"
+        },
+        "damage_dealt": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Damage Dealt"
+        },
+        "kills": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Kills"
+        },
+        "placement": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Placement"
+        },
+        "placement_range": {
+          "anyOf": [
+            {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "integer"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Placement Range"
+        },
+        "points": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Points"
+        },
+        "survival_censored": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Survival Censored"
+        },
+        "survival_s": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Survival S"
+        },
+        "won": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Won"
+        }
+      },
+      "required": [
+        "available"
+      ],
+      "title": "PublicOutcome",
+      "type": "object"
+    },
+    "Quota": {
+      "properties": {
+        "expires_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expires At"
+        },
+        "games_left": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Games Left"
+        },
+        "sessions_at_once": {
+          "title": "Sessions At Once",
+          "type": "integer"
+        },
+        "settings": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/Setting"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Settings"
+        },
+        "wall_cap_s": {
+          "title": "Wall Cap S",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "sessions_at_once",
+        "wall_cap_s"
+      ],
+      "title": "Quota",
+      "type": "object"
+    },
+    "RealtimeRules": {
+      "description": "Present in ``Rules`` only when ``setting == realtime``.",
+      "properties": {
+        "act_rule": {
+          "default": "replace",
+          "enum": [
+            "replace",
+            "action_end"
+          ],
+          "title": "Act Rule",
+          "type": "string"
+        },
+        "audio_codec": {
+          "default": "pcm_s16le",
+          "enum": [
+            "pcm_s16le",
+            "opus",
+            "none"
+          ],
+          "title": "Audio Codec",
+          "type": "string"
+        },
+        "idle_input": {
+          "const": "release",
+          "default": "release",
+          "title": "Idle Input",
+          "type": "string"
+        },
+        "ping_interval_s": {
+          "default": 5.0,
+          "title": "Ping Interval S",
+          "type": "number"
+        },
+        "reconnect_grace_s": {
+          "default": 60.0,
+          "title": "Reconnect Grace S",
+          "type": "number"
+        },
+        "stream_fps": {
+          "default": 20,
+          "title": "Stream Fps",
+          "type": "integer"
+        },
+        "stream_path": {
+          "default": "stream",
+          "title": "Stream Path",
+          "type": "string"
+        },
+        "tick_hz": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tick Hz"
+        },
+        "tick_ms": {
+          "default": 50,
+          "title": "Tick Ms",
+          "type": "integer"
+        },
+        "version": {
+          "default": 1,
+          "title": "Version",
+          "type": "integer"
+        },
+        "video_bitrate_kbps": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Video Bitrate Kbps"
+        },
+        "video_codec": {
+          "default": "h264",
+          "enum": [
+            "h264",
+            "jpeg"
+          ],
+          "title": "Video Codec",
+          "type": "string"
+        }
+      },
+      "title": "RealtimeRules",
+      "type": "object"
+    },
+    "ReasoningBudget": {
+      "description": "The reasoning budget a run declares: one point per budget on the\nscore-vs-cost chart. ``custom`` with\n``AgentInfo.reasoning_budget_tokens`` for a token budget.",
+      "enum": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "custom"
+      ],
+      "title": "ReasoningBudget",
+      "type": "string"
+    },
+    "ReasoningKind": {
+      "enum": [
+        "raw",
+        "summary",
+        "self_report"
+      ],
+      "title": "ReasoningKind",
+      "type": "string"
+    },
+    "Region": {
+      "description": "Where the game runs. Placement picks one when a request says ``auto``.",
+      "enum": [
+        "seoul",
+        "oregon"
+      ],
+      "title": "Region",
+      "type": "string"
+    },
+    "Result": {
+      "description": "A finished session's result. ``rerun_eligible`` and ``metric_set`` are 0.1\nfields: an older server omits them, and its outcome may be an error\nobject instead, which reads as \"not available\".",
+      "properties": {
+        "end_note": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "End Note"
+        },
+        "env_version": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Env Version"
+        },
+        "latency": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LatencyStats"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "metric_set": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Metric Set"
+        },
+        "outcome": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PublicOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EndReason"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "region": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Region"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "release": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Release"
+        },
+        "rerun_eligible": {
+          "default": false,
+          "title": "Rerun Eligible",
+          "type": "boolean"
+        },
+        "session_id": {
+          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "title": "Session Id",
+          "type": "string"
+        },
+        "setting": {
+          "$ref": "#/$defs/Setting",
+          "default": "standard"
+        },
+        "state": {
+          "$ref": "#/$defs/SessionState"
+        }
+      },
+      "required": [
+        "session_id",
+        "state"
+      ],
+      "title": "Result",
+      "type": "object"
+    },
+    "Rules": {
+      "description": "Session rules. Fields new in ``aubg-wire/0.1`` have defaults so the client\nalso reads an older server, which omits them.",
+      "properties": {
+        "act_wait_s": {
+          "default": 50.0,
+          "title": "Act Wait S",
+          "type": "number"
+        },
+        "action_space": {
+          "title": "Action Space",
+          "type": "string"
+        },
+        "buttons": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Buttons",
+          "type": "array"
+        },
+        "client_language": {
+          "title": "Client Language",
+          "type": "string"
+        },
+        "decision_budget_s": {
+          "title": "Decision Budget S",
+          "type": "number"
+        },
+        "game_time_cap_s": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Game Time Cap S"
+        },
+        "keys": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Keys",
+          "type": "array"
+        },
+        "map": {
+          "title": "Map",
+          "type": "string"
+        },
+        "max_dx_per_step": {
+          "title": "Max Dx Per Step",
+          "type": "integer"
+        },
+        "max_dy_per_step": {
+          "title": "Max Dy Per Step",
+          "type": "integer"
+        },
+        "max_misses_in_row": {
+          "title": "Max Misses In Row",
+          "type": "integer"
+        },
+        "media": {
+          "$ref": "#/$defs/MediaRules"
+        },
+        "observation_max_wait_s": {
+          "default": 60.0,
+          "title": "Observation Max Wait S",
+          "type": "number"
+        },
+        "opponents": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Opponents"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "optional_act_fields": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Optional Act Fields",
+          "type": "array"
+        },
+        "realtime": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RealtimeRules"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "reasoning_max_bytes": {
+          "title": "Reasoning Max Bytes",
+          "type": "integer"
+        },
+        "release": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Release"
+        },
+        "release_label": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Release Label"
+        },
+        "setting": {
+          "$ref": "#/$defs/Setting",
+          "default": "standard"
+        },
+        "step_nominal_s": {
+          "title": "Step Nominal S",
+          "type": "number"
+        },
+        "steps_per_act": {
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "Steps Per Act",
+          "type": "array"
+        },
+        "track": {
+          "$ref": "#/$defs/Track",
+          "default": "t1"
+        },
+        "wall_cap_s": {
+          "title": "Wall Cap S",
+          "type": "integer"
+        },
+        "wire_version": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Wire Version"
+        }
+      },
+      "required": [
+        "map",
+        "client_language",
+        "action_space",
+        "steps_per_act",
+        "step_nominal_s",
+        "max_dx_per_step",
+        "max_dy_per_step",
+        "keys",
+        "buttons",
+        "decision_budget_s",
+        "max_misses_in_row",
+        "wall_cap_s",
+        "reasoning_max_bytes"
+      ],
+      "title": "Rules",
+      "type": "object"
+    },
+    "SessionCreate": {
+      "additionalProperties": false,
+      "properties": {
+        "agent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentInfo"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "client": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClientInfo"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "client_token": {
+          "pattern": "^[A-Za-z0-9._:-]{8,128}$",
+          "title": "Client Token",
+          "type": "string"
+        },
+        "label": {
+          "description": "Your model and harness, such as 'my-model + my-harness v1'; never a person's name. Shown publicly. Do not enter personal information (such as your real name, email or phone number).",
+          "maxLength": 120,
+          "minLength": 1,
+          "title": "Label",
+          "type": "string"
+        },
+        "map": {
+          "default": "sanhok",
+          "title": "Map",
+          "type": "string"
+        },
+        "media": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionMedia"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "region": {
+          "default": "auto",
+          "enum": [
+            "auto",
+            "seoul",
+            "oregon"
+          ],
+          "title": "Region",
+          "type": "string"
+        },
+        "rtt_hint_ms": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "number"
+              },
+              "propertyNames": {
+                "$ref": "#/$defs/Region"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Rtt Hint Ms"
+        },
+        "setting": {
+          "$ref": "#/$defs/Setting",
+          "default": "standard"
+        },
+        "track": {
+          "$ref": "#/$defs/Track",
+          "default": "t1"
+        }
+      },
+      "required": [
+        "label",
+        "client_token"
+      ],
+      "title": "SessionCreate",
+      "type": "object"
+    },
+    "SessionCreated": {
+      "properties": {
+        "session_id": {
+          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "title": "Session Id",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/SessionState"
+        }
+      },
+      "required": [
+        "session_id",
+        "state"
+      ],
+      "title": "SessionCreated",
+      "type": "object"
+    },
+    "SessionMedia": {
+      "additionalProperties": false,
+      "description": "Choose ``all`` (default) for intermediate frames of the last act.\nSynchronous replies list them in ``act_frames.frames``. Asynchronous\nharnesses read them from the stream. Choose ``sheet_last`` to omit them.",
+      "properties": {
+        "step_frames": {
+          "default": "all",
+          "enum": [
+            "sheet_last",
+            "all"
+          ],
+          "title": "Step Frames",
+          "type": "string"
+        }
+      },
+      "title": "SessionMedia",
+      "type": "object"
+    },
+    "SessionState": {
+      "enum": [
+        "queued",
+        "starting",
+        "playing",
+        "done",
+        "failed"
+      ],
+      "title": "SessionState",
+      "type": "string"
+    },
+    "SessionView": {
+      "properties": {
+        "acts_used": {
+          "default": 0,
+          "title": "Acts Used",
+          "type": "integer"
+        },
+        "board_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Board Id"
+        },
+        "created": {
+          "title": "Created",
+          "type": "string"
+        },
+        "decision_seconds_left": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Decision Seconds Left"
+        },
+        "end_note": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "End Note"
+        },
+        "ending": {
+          "default": false,
+          "title": "Ending",
+          "type": "boolean"
+        },
+        "env_version": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Env Version"
+        },
+        "label": {
+          "title": "Label",
+          "type": "string"
+        },
+        "latency": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LatencyStats"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "machine_start": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MachineStart"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "map": {
+          "title": "Map",
+          "type": "string"
+        },
+        "match_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Match Id"
+        },
+        "paused": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SettingPause"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "queue_position": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Queue Position"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EndReason"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "region": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Region"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rules": {
+          "$ref": "#/$defs/Rules"
+        },
+        "session_id": {
+          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "title": "Session Id",
+          "type": "string"
+        },
+        "setting": {
+          "$ref": "#/$defs/Setting",
+          "default": "standard"
+        },
+        "state": {
+          "$ref": "#/$defs/SessionState"
+        },
+        "step": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Step"
+        },
+        "track": {
+          "$ref": "#/$defs/Track",
+          "default": "t1"
+        },
+        "wall_cap_s": {
+          "title": "Wall Cap S",
+          "type": "integer"
+        },
+        "wall_s": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Wall S"
+        }
+      },
+      "required": [
+        "session_id",
+        "label",
+        "map",
+        "state",
+        "created",
+        "wall_cap_s",
+        "rules"
+      ],
+      "title": "SessionView",
+      "type": "object"
+    },
+    "Setting": {
+      "description": "The one API flag between the two settings.\n\n``standard`` is the paused setting: the game waits for each act. ``realtime``\nnever waits: acts apply from the tick they arrive on, over ``.../stream``.",
+      "enum": [
+        "standard",
+        "realtime"
+      ],
+      "title": "Setting",
+      "type": "string"
+    },
+    "SettingPause": {
+      "description": "The operators paused the games of one setting, for example for an\nenvironment update. A new start of that setting is still accepted and waits in\nthe queue; games of the other setting play on. It is not maintenance, a\nreservation or an ETA.",
+      "properties": {
+        "message": {
+          "title": "Message",
+          "type": "string"
+        },
+        "setting": {
+          "$ref": "#/$defs/Setting"
+        },
+        "since": {
+          "title": "Since",
+          "type": "string"
+        }
+      },
+      "required": [
+        "setting",
+        "since",
+        "message"
+      ],
+      "title": "SettingPause",
+      "type": "object"
+    },
+    "StepFrame": {
+      "properties": {
+        "step": {
+          "title": "Step",
+          "type": "integer"
+        },
+        "url": {
+          "title": "Url",
+          "type": "string"
+        }
+      },
+      "required": [
+        "step",
+        "url"
+      ],
+      "title": "StepFrame",
+      "type": "object"
+    },
+    "StepInput": {
+      "additionalProperties": false,
+      "description": "One step's input (``rules.step_nominal_s``), held for ``repeat`` steps.",
+      "properties": {
+        "buttons": {
+          "items": {
+            "enum": [
+              "0",
+              "1",
+              "2"
+            ],
+            "type": "string"
+          },
+          "title": "Buttons",
+          "type": "array"
+        },
+        "dx": {
+          "default": 0,
+          "title": "Dx",
+          "type": "integer"
+        },
+        "dy": {
+          "default": 0,
+          "title": "Dy",
+          "type": "integer"
+        },
+        "keys": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Keys",
+          "type": "array"
+        },
+        "repeat": {
+          "default": 1,
+          "minimum": 1,
+          "title": "Repeat",
+          "type": "integer"
+        },
+        "scroll": {
+          "default": 0,
+          "enum": [
+            -1,
+            0,
+            1
+          ],
+          "title": "Scroll",
+          "type": "integer"
+        }
+      },
+      "title": "StepInput",
+      "type": "object"
+    },
+    "StreamAct": {
+      "additionalProperties": false,
+      "properties": {
+        "act_id": {
+          "pattern": "^[A-Za-z0-9._:-]{1,64}$",
+          "title": "Act Id",
+          "type": "string"
+        },
+        "chunk": {
+          "items": {
+            "$ref": "#/$defs/StepInput"
+          },
+          "maxItems": 200,
+          "minItems": 1,
+          "title": "Chunk",
+          "type": "array"
+        },
+        "reasoning": {
+          "title": "Reasoning",
+          "type": "string"
+        },
+        "reasoning_compacted": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reasoning Compacted"
+        },
+        "reasoning_kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReasoningKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "seen_tick": {
+          "minimum": 0,
+          "title": "Seen Tick",
+          "type": "integer"
+        },
+        "type": {
+          "const": "act",
+          "default": "act",
+          "title": "Type",
+          "type": "string"
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Usage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "act_id",
+        "seen_tick",
+        "reasoning",
+        "chunk"
+      ],
+      "title": "StreamAct",
+      "type": "object"
+    },
+    "StreamActAck": {
+      "properties": {
+        "act_id": {
+          "title": "Act Id",
+          "type": "string"
+        },
+        "applied_tick": {
+          "title": "Applied Tick",
+          "type": "integer"
+        },
+        "delay_ms": {
+          "title": "Delay Ms",
+          "type": "number"
+        },
+        "end_tick": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "End Tick"
+        },
+        "received_tick": {
+          "title": "Received Tick",
+          "type": "integer"
+        },
+        "seen_tick": {
+          "title": "Seen Tick",
+          "type": "integer"
+        },
+        "type": {
+          "const": "act_ack",
+          "default": "act_ack",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "act_id",
+        "seen_tick",
+        "received_tick",
+        "applied_tick",
+        "delay_ms"
+      ],
+      "title": "StreamActAck",
+      "type": "object"
+    },
+    "StreamActRefused": {
+      "properties": {
+        "act_id": {
+          "title": "Act Id",
+          "type": "string"
+        },
+        "code": {
+          "$ref": "#/$defs/ErrorCode"
+        },
+        "detail": {
+          "title": "Detail",
+          "type": "string"
+        },
+        "end_tick": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "End Tick"
+        },
+        "type": {
+          "const": "act_refused",
+          "default": "act_refused",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "act_id",
+        "code",
+        "detail"
+      ],
+      "title": "StreamActRefused",
+      "type": "object"
+    },
+    "StreamEnd": {
+      "additionalProperties": false,
+      "properties": {
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reason"
+        },
+        "type": {
+          "const": "end",
+          "default": "end",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "title": "StreamEnd",
+      "type": "object"
+    },
+    "StreamEnded": {
+      "properties": {
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EndReason"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "state": {
+          "$ref": "#/$defs/SessionState"
+        },
+        "type": {
+          "const": "ended",
+          "default": "ended",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "state"
+      ],
+      "title": "StreamEnded",
+      "type": "object"
+    },
+    "StreamHello": {
+      "properties": {
+        "rules": {
+          "$ref": "#/$defs/Rules"
+        },
+        "server_time": {
+          "title": "Server Time",
+          "type": "string"
+        },
+        "session_id": {
+          "title": "Session Id",
+          "type": "string"
+        },
+        "start_tick": {
+          "title": "Start Tick",
+          "type": "integer"
+        },
+        "type": {
+          "const": "hello",
+          "default": "hello",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "server_time",
+        "start_tick",
+        "rules"
+      ],
+      "title": "StreamHello",
+      "type": "object"
+    },
+    "StreamPing": {
+      "properties": {
+        "id": {
+          "title": "Id",
+          "type": "integer"
+        },
+        "t_server_ms": {
+          "title": "T Server Ms",
+          "type": "number"
+        },
+        "type": {
+          "const": "ping",
+          "default": "ping",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "t_server_ms"
+      ],
+      "title": "StreamPing",
+      "type": "object"
+    },
+    "StreamPong": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "title": "Id",
+          "type": "integer"
+        },
+        "type": {
+          "const": "pong",
+          "default": "pong",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "title": "StreamPong",
+      "type": "object"
+    },
+    "StreamStats": {
+      "properties": {
+        "latency": {
+          "$ref": "#/$defs/LatencyStats"
+        },
+        "tick": {
+          "title": "Tick",
+          "type": "integer"
+        },
+        "type": {
+          "const": "stats",
+          "default": "stats",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "tick",
+        "latency"
+      ],
+      "title": "StreamStats",
+      "type": "object"
+    },
+    "Track": {
+      "enum": [
+        "t1",
+        "t2"
+      ],
+      "title": "Track",
+      "type": "string"
+    },
+    "TrackKey": {
+      "description": "One more key of a claim, for another track: shown this once, like the first.\nIts ``quota.settings`` names the one setting (track) it plays.",
+      "properties": {
+        "key": {
+          "title": "Key",
+          "type": "string"
+        },
+        "key_id": {
+          "title": "Key Id",
+          "type": "string"
+        },
+        "quota": {
+          "$ref": "#/$defs/Quota"
+        }
+      },
+      "required": [
+        "key_id",
+        "key",
+        "quota"
+      ],
+      "title": "TrackKey",
+      "type": "object"
+    },
+    "Usage": {
+      "additionalProperties": false,
+      "description": "Self-reported model cost for one act. Every field is optional.",
+      "properties": {
+        "audio_seconds_in": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Audio Seconds In"
+        },
+        "billing": {
+          "anyOf": [
+            {
+              "enum": [
+                "api",
+                "subscription",
+                "self_hosted"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Billing"
+        },
+        "cache_write_input_tokens": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache Write Input Tokens"
+        },
+        "cached_input_tokens": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cached Input Tokens"
+        },
+        "calls": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Calls"
+        },
+        "gpu_seconds": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Gpu Seconds"
+        },
+        "image_inputs": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Image Inputs"
+        },
+        "input_tokens": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Input Tokens"
+        },
+        "model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Model"
+        },
+        "model_wall_s": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Model Wall S"
+        },
+        "output_tokens": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Output Tokens"
+        },
+        "price_source": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Price Source"
+        },
+        "provider": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Provider"
+        },
+        "reasoning_tokens": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reasoning Tokens"
+        },
+        "usd_estimate": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Usd Estimate"
+        }
+      },
+      "title": "Usage",
+      "type": "object"
+    },
+    "WakeProgress": {
+      "description": "Preparation for a requested game before a session exists; not an ETA.",
+      "properties": {
+        "elapsed_s": {
+          "minimum": 0,
+          "title": "Elapsed S",
+          "type": "integer"
+        },
+        "phase": {
+          "enum": [
+            "starting",
+            "checking",
+            "warming"
+          ],
+          "title": "Phase",
+          "type": "string"
+        },
+        "since": {
+          "title": "Since",
+          "type": "string"
+        }
+      },
+      "required": [
+        "phase",
+        "since",
+        "elapsed_s"
+      ],
+      "title": "WakeProgress",
+      "type": "object"
+    }
+  },
+  "$id": "aubg-wire-0.1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "AUBG participant wire schema aubg-wire/0.1, action space per-step-v1. Response objects may carry extra fields; request objects may not.",
+  "title": "aubg-wire/0.1"
+}

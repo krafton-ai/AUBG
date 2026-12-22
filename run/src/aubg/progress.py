@@ -1,0 +1,115 @@
+"""Private, opt-in terminal progress for ``aubg play`` only.
+
+The SDK and MCP install no output handler. The heartbeat reads local phase and
+clock state; it never calls the API or changes a request's timeout or retries.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import sys
+import threading
+import time
+from collections.abc import Callable
+from typing import TextIO
+
+from aubg.wire.models import MachineStart
+
+logger = logging.getLogger("aubg.play.progress")
+logger.addHandler(logging.NullHandler())
+logger.setLevel(logging.INFO)
+logger.propagate = False
+
+
+def machine_start_words(start: MachineStart | None) -> str | None:
+    """Shared terminal/watch wording, with history explicitly distinct from ETA."""
+    if start is None:
+        return None
+    elapsed = f"{start.elapsed_s // 60}:{start.elapsed_s % 60:02d}"
+    words = f"A game machine is starting for this queue ({elapsed} elapsed)"
+    if start.typical_s is None:
+        return words + ". Cold starts can take about 12 minutes."
+    typical = f"{start.typical_s // 60}:{start.typical_s % 60:02d}"
+    return words + f". Recent successful starts typically took {typical}; not an ETA."
+
+
+def report(message: str, *args: object, phase: str | None = None) -> None:
+    # No records at all outside play, even when an embedding app captures logs.
+    if any(isinstance(handler, PlayProgress) for handler in logger.handlers):
+        logger.info(message, *args, extra={"phase": phase})
+
+
+class PlayProgress(logging.Handler):
+    """One command's stderr handler and stoppable 30-second heartbeat."""
+
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        stream: TextIO | None = None,
+    ) -> None:
+        super().__init__()
+        self.clock = clock
+        self.stream = stream if stream is not None else sys.stderr
+        self.started = clock()
+        self.last_output = self.started
+        self.phase = "Preparing to play."
+        self.stop = threading.Event()
+        self.worker = threading.Thread(
+            target=self._heartbeat, name="aubg-play-progress", daemon=True
+        )
+
+    def _write(self, message: str) -> None:
+        now = self.clock()
+        elapsed = max(0, int(now - self.started))
+        # One line per event, even if a public server detail contains newlines.
+        line = re.sub(
+            r"https?://\S+",
+            "[URL omitted]",
+            " ".join(message.split()),
+            flags=re.IGNORECASE,
+        )
+        try:
+            self.stream.write(f"[aubg {elapsed // 60}:{elapsed % 60:02d}] {line}\n")
+            self.stream.flush()
+        except (OSError, ValueError):
+            pass  # a closed diagnostic stream must not interrupt a game
+        self.last_output = now
+
+    def emit(self, record: logging.LogRecord) -> None:
+        # Handler.handle holds the handler's lock, shared with the heartbeat.
+        phase = getattr(record, "phase", None)
+        if phase is not None:
+            self.phase = phase
+        self._write(record.getMessage())
+
+    def _heartbeat(self) -> None:
+        delay = 30.0
+        while not self.stop.wait(delay):
+            self.acquire()
+            try:
+                if self.clock() - self.last_output >= 30.0:
+                    self._write(self.phase)
+                delay = max(0.001, 30.0 - (self.clock() - self.last_output))
+            finally:
+                self.release()
+
+    def __enter__(self) -> PlayProgress:
+        logger.addHandler(self)
+        try:
+            report("Preparing to play.", phase="Preparing to play.")
+            self.worker.start()
+        except BaseException:
+            logger.removeHandler(self)
+            self.close()
+            raise
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.stop.set()
+        try:
+            self.worker.join()
+        finally:
+            logger.removeHandler(self)
+            self.close()
