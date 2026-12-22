@@ -44,7 +44,7 @@ from aubg.harness.prompt import (
     system_prompt,
 )
 from aubg.harness.result import wait_for_result_async
-from aubg.progress import machine_start_words, report
+from aubg.progress import machine_start_words, queued_words, report
 from aubg.realtime import (
     Connector,
     Frame,
@@ -205,9 +205,12 @@ class RealtimeHarness(SampleHarness):
                     start.samples,
                 ),
                 paused,
+                view.queue_position,
             )
             if current != last_progress:
                 phase = paused or waking or "Waiting for the first frame."
+                if view.state == SessionState.queued and view.queue_position:
+                    phase = queued_words(view).rstrip(".") + "."
                 report(
                     "%s Server state: %s.",
                     phase,

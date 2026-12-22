@@ -38,6 +38,7 @@ from aubg.adapters.base import (  # noqa: E402
 )
 from aubg.harness import HarnessConfig, run_session  # noqa: E402
 from aubg.harness import zero_shot as zs  # noqa: E402
+from aubg.harness.loop import RunSummary  # noqa: E402
 from aubg.harness.realtime_tools import RealtimeToolHarness  # noqa: E402
 from aubg.harness.version import HARNESS_VERSION, REFERENCE_RULES  # noqa: E402
 from aubg.realtime import Frame, RealtimeClient, StreamError, _StreamTiming  # noqa: E402
@@ -1611,13 +1612,14 @@ def test_the_realtime_setting_plays_a_tools_only_adapter_with_this_loop(
     monkeypatch, client
 ):
     played: list[Any] = []
+    summary = RunSummary(session_id="sess-1")
     monkeypatch.setattr(
         "aubg.harness.realtime_tools.run_realtime_tools_session",
-        lambda c, a, cfg, clock: played.append((a, cfg)) or "summary",
+        lambda c, a, cfg, clock: played.append((a, cfg)) or summary,
     )
     agent = FakeAgent(lambda *a: act())
     cfg = HarnessConfig(label="t", setting=Setting.realtime, track="t2")
-    assert run_session(client, agent, cfg) == "summary"
+    assert run_session(client, agent, cfg) is summary
     assert played == [(agent, cfg)]
 
 

@@ -15,7 +15,7 @@ from typing import Any
 
 from aubg.api import AubgClient, AubgError
 from aubg.harness.prompt import summarize_chunk
-from aubg.progress import machine_start_words
+from aubg.progress import queued_words
 from aubg.store import RunStore
 from aubg.wire.models import (
     TERMINAL_STATES,
@@ -57,12 +57,7 @@ def progress(view: SessionView | None, error: str | None = None) -> dict[str, An
         return {"state": "unknown", "words": words, "ended": False}
     state = view.state
     if state == SessionState.queued:
-        pos = view.queue_position
-        words = f"Queued, number {pos} in line" if pos else "Queued"
-        if view.paused is not None:
-            words += f". {view.paused.message}"
-        if waking := machine_start_words(view.machine_start):
-            words = f"{words.rstrip('.')}. {waking}"
+        words = queued_words(view)
     elif state == SessionState.starting:
         words = "Starting: the game is being prepared"
     elif state == SessionState.playing:

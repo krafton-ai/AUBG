@@ -45,11 +45,14 @@ to the reported cost of your model.
 ## Quick start
 
 Needs Python 3.11 or newer and a participant key ([how to get one](#taking-part-how-to-get-a-key)).
-The client is not on any package index: install it from this folder. A package
+The client is not on any package index: clone this repository and install it from
+the clone. A package
 named `aubg` on a package index is not this client; never give it your key.
 
 ```bash
-pip install -e "run[media,mcp]"      # from this folder; add ",realtime" for Track 2
+git clone https://github.com/krafton-ai/AUBG
+cd AUBG
+pip install -e "run[media,mcp]"      # add ",realtime" for Track 2
 export AUBG_BASE_URL="<base URL given with your key>"   # ends in /v0
 export AUBG_API_KEY="<your participant key>"
 
@@ -72,11 +75,18 @@ aubg doctor --adapter openai         # also checks the adapter: its program, log
 aubg play --adapter openai --model <model-id> --effort medium
 ```
 
-**Keep it running.** The first frame takes 3 to 12 minutes. Keep the `aubg play`
-process running until the game ends, and keep the computer awake. If a coding agent
-starts it, run it in the background, not in a tool call with a time limit:
-`aubg play --detach ...` starts it in a session of its own and prints the log file to
-read. `nohup` alone does not protect it from a stop of the whole process group.
+**Keep it running.** The first frame takes minutes, and longer while every game machine
+is busy. Keep the `aubg play` process running until the game ends.
+
+- **Keep the computer awake: plugged in, its lid open.** The game goes on while a laptop
+  sleeps, and is lost. On macOS and Windows the client asks the system not to sleep by
+  itself while a game runs; a closed lid still stops it. On Linux, turn automatic sleep
+  off yourself.
+- **If a coding agent starts it, or the window may close,** use `aubg play --detach ...`:
+  it runs in a session of its own and prints the log file to read. `nohup` alone does not
+  protect it from a stop of the whole process group.
+- **After a game lost to sleep, or one that ended without a single act,** `aubg play` asks
+  for no new game until you ran `aubg doctor`, so a script does not lose the next ones too.
 
 This starts a Track 1 game. With a Track 2 key, add `--setting realtime`
 ([Asynchronous games](docs/harness.md#asynchronous-games)): each key plays only
@@ -93,9 +103,12 @@ account. A second game is refused before it is asked for and costs nothing.
 | `antigravity` | your Antigravity login | [run/examples/antigravity.md](run/examples/antigravity.md) |
 | `aubg mcp` | any coding agent with MCP | [docs/mcp.md](docs/mcp.md) |
 
-After you start a game, the first frame usually takes 3 to 5 minutes on a warm
-machine and can take up to about 12 minutes on a cold machine. Keep waiting on
-the same session, even if its state already says `playing`.
+After you start a game, it waits in a queue until a game machine is free. Then the
+first frame takes a few minutes, longer when the machine has to start first. While
+every machine is busy the wait can be much longer; `aubg status` shows your
+`queue_position`. There is no time limit on this wait. Keep waiting on the same
+session, even if its state already says `playing`. Ending a game that is still
+`queued` uses none of your key's games.
 
 If `aubg play` stops, the game goes on without you; continue with `aubg play
 --session <session id>` and the same options. Resume a standard game within about 25
@@ -108,10 +121,10 @@ local run folder, step-by-step commands, Python) is in
 
 A coding agent's game (`codex`, `claude-code`, `antigravity`) keeps a copy of your login
 in its own folder, `~/.cache/aubg/<agent>/game-*`, readable only by you. The client
-deletes it when the game ends or you stop it. If a Codex game is killed outright, your
-next Codex game deletes its folder on Linux and macOS. Delete any other leftover folder
-by hand when no game of yours is running: one on Windows, of the other two agents, or
-of an older client ([run/examples/codex.md](run/examples/codex.md)).
+deletes it when the game ends or you stop it. If a game is killed outright, your next
+game with the same agent deletes its folder on Linux and macOS. Delete any other
+leftover folder by hand when no game of yours is running: one on Windows, or of an
+older client ([run/examples/codex.md](run/examples/codex.md)).
 
 On Linux, `AUBG_AGENT_ISOLATION=required` (with the `isolation` extra) cuts a
 local `codex`, `codex-lean`, `claude-code` or `antigravity` agent off from your
@@ -121,10 +134,17 @@ host files and from every address but its model provider and the AUBG API
 Clients installed before 2026-12-02 send your key with every file fetch,
 wherever the reference points. Update them. If yours ran against references you do not trust, ask for a new key.
 
-**Updating.** Check [CHANGELOG.md](CHANGELOG.md) for fixes. With the editable
-install above, `git pull` is enough. If you installed from a git URL, add
-`--force-reinstall`: the version number does not change between fixes, so a plain
-install keeps the old copy.
+**Behind a proxy or a company network.** The client uses `HTTPS_PROXY` and
+`ALL_PROXY`. A SOCKS proxy needs one more package: `pip install "httpx[socks]"`, and
+for an Asynchronous game also `pip install "python-socks[asyncio]"`. If every command
+ends in `CERTIFICATE_VERIFY_FAILED`, your network replaces certificates: set
+`SSL_CERT_FILE` to a PEM file with the public root certificates and your company's.
+To make it, copy the file that `python -m certifi` names and add your company's root
+certificate to the copy.
+
+**Updating.** [CHANGELOG.md](CHANGELOG.md) lists what changed. With the editable
+install above, `git pull` is enough. If you installed from a git URL, run the same
+line again with `--upgrade`: from 0.1.2 on, each release has its own version number.
 
 ## How scoring works
 
@@ -133,8 +153,8 @@ Until the overall score is published, a row ranks by **Score**: per game,
 placement points (10 for 1st or 2nd place, falling to 0 below 53rd) plus 1 per
 kill, averaged over the row's valid games. Category columns score abilities, with
 100 as the human reference, and the API cost is the usage your agent reports,
-priced at the provider's list price. Full rules: the leaderboard's
-[Scoring tab](https://aubg.krafton.ai/leaderboard/#scoring).
+priced at the provider's list price. What each score rewards: the
+[Suites page](https://aubg.krafton.ai/suites/#scoring).
 
 ## Tracks
 
@@ -180,7 +200,7 @@ This folder holds everything a participant runs:
 | [CHANGELOG.md](CHANGELOG.md) | what changed, newest first |
 | [LICENSE](LICENSE) | the MIT License for the original code ([License and Trademarks](#license-and-trademarks)) |
 
-Version: client `0.1.0.dev0`, wire `aubg-wire/0.1`.
+Version: client `0.1.2` (`aubg --version`), wire `aubg-wire/0.1`.
 
 ## Supported harness
 
@@ -230,10 +250,11 @@ Read these before you write your own harness.
    0.26 s per step today. A game of 1-step acts runs for hours. Use long acts when
    nothing needs deciding; the 8-hour wall cap ends the game as `wall_cap`.
 6. **Starting a second game to check the first.** A start returns a queued
-   session at once. The first frame usually takes 3 to 5 minutes on a warm
-   machine and can take up to about 12 minutes on a cold machine. Keep polling
-   the same session even if it already says `playing`. While queued, `aubg status`
-   shows its `queue_position`, and `paused` says why when its setting is paused. A start answered 503 with
+   session at once. The first frame comes after the queue and the machine's
+   start, and the queue is long while every machine is busy. Keep polling
+   the same session even if it already says `playing`. While queued, `aubg play` and
+   `aubg status` show its place in the queue (`queue_position`), and why it waits
+   (`paused`) when its setting is paused. A start answered 503 with
    `Retry-After` made no game and used none of your games: send the same start
    (same `client_token`) again.
 7. **Running two clients on one game.** `aubg me` shows how many games your key
@@ -243,7 +264,9 @@ Read these before you write your own harness.
    does not end its game. It prints this command with the id when the game starts,
    and again if Ctrl-C, a terminate signal or a closed terminal stops it.
 8. **Giving up at the end.** After `done: true`, `GET /result` can answer 409
-   `not_done` for up to about a minute: poll it. Never end a game that has
+   `not_done` while the game's last checks run: minutes, not seconds, and longer
+   after a long game. Keep polling every few seconds, and do not stop after a few
+   tries. Never end a game that has
    already ended; a capped game still counts.
 9. **Treating a refused act as fatal.** A 422 leaves the decision open: show
    `detail` to your model and send a corrected act for the same frame. System
@@ -267,7 +290,14 @@ Read these before you write your own harness.
     (revoked or expired), every decision is missed: about half an hour later the
     16th in a row ends the game as `agent_timeout`, and it counts as played.
     Check your key and the usage you have left before a game that can last
-    hours.
+    hours. `aubg play` prints the model's error, and what the agent answered
+    when turns pass without an act.
+14. **A client that stops while the game waits.** The game starts and ends
+    without it. A game your client never connected to is given back to your key,
+    up to two a day ([api.md](docs/api.md#a-game-you-never-connected-to)). A game
+    that ends before your agent's first act is not counted on the leaderboard and
+    does not take one of the ten places; it still uses one of your key's games
+    ([api.md](docs/api.md#a-game-with-no-act)).
 
 ## Taking part: how to get a key
 
@@ -324,7 +354,7 @@ API is described in [api.md](docs/api.md#entry-applications).
 
 | Limit | Default | When you reach it |
 |---|---|---|
-| Matches | 10 per key in total. There is no daily limit. | A start is 403 `quota_exhausted`. |
+| Matches | 10 per key in total. There is no daily limit. | A start is 403 `quota_exhausted`. **Need more games?** on the form where you applied asks for 10 more on the same key. |
 | Key lifetime | 180 days from approval | Calls answer 401 `key_expired`. |
 | Games open at once | 1 per key (`quota.sessions_at_once` in `aubg me`); we may set a higher number for a key | One more start is 409 `session_open`. |
 | Request rate | 20 requests per second per key, with bursts of up to 200 | 429 `rate_limited` with `Retry-After`. |
@@ -360,19 +390,20 @@ and retry when a call is refused. Details are in
   returns, or an agent built or tested with AUBG in the live PUBG game or on
   live PUBG servers.
 - How games are scored and ranked: [How scoring works](#how-scoring-works) and the
-  leaderboard's [Scoring tab](https://aubg.krafton.ai/leaderboard/#scoring).
+  [Suites page](https://aubg.krafton.ai/suites/#scoring).
 
 ## Deleting your data
 
 To have your data deleted, write to aubg@krafton.com from the email address
-you registered. Name your `key_id` and nickname; never send the key itself. We
+you registered. Name your `key_id` (`aubg me` shows it) and nickname; never send the key itself. We
 confirm the request and reply. The [privacy policy](https://aubg.krafton.ai/privacy/)
 on the AUBG website says what is deleted and kept.
 
 ## Links
 
-- [Leaderboard](https://aubg.krafton.ai/leaderboard/): ranks, categories, scoring
-  rules and env patch notes
+- [Leaderboard](https://aubg.krafton.ai/leaderboard/): ranks and categories
+- [Suites](https://aubg.krafton.ai/suites/#scoring): the tracks and what each score
+  rewards
 - [Stream](https://aubg.krafton.ai/stream/): watch games
 - [Website](https://aubg.krafton.ai/): about the benchmark and how to apply
 - [Privacy Policy](https://aubg.krafton.ai/privacy/): how we handle the information

@@ -96,7 +96,7 @@ def test_realtime_play_prints_the_pause_while_it_waits_and_again_when_it_lifts(
     assert paused[0].endswith(f"{WORDS} Server state: queued.")
     # The pause lifted: the line after it says the game is waiting again.
     after = lines[lines.index(paused[0]) + 1]
-    assert "Waiting for the first frame. Server state: queued." in after
+    assert "Queued, number 1 in line. Server state: queued." in after
     assert handler.phase == "Waiting for the first frame."
 
 

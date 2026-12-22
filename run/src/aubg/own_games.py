@@ -29,7 +29,7 @@ ENTRY_NOTE = (
     "under two of them are averaged together here, but are separate entries on the "
     "leaderboard."
 )
-#: (last place of the band, its points), as the leaderboard's Scoring tab lists them.
+#: (last place of the band, its points), as the Suites page lists them.
 PLACE_POINTS = (
     (2, 10), (4, 9), (5, 8), (7, 7), (14, 6), (20, 5), (27, 4), (33, 3), (47, 2),
     (53, 1), (100, 0),

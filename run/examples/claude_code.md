@@ -17,10 +17,12 @@ aubg doctor --adapter claude-code    # finds the program and its login; starts n
 aubg play --adapter claude-code --model <model-id> --effort high
 ```
 
-**Keep it running.** The first frame takes 3 to 12 minutes. Keep the `aubg play`
-process running until the game ends, and keep the computer awake. If a coding agent
-starts it, run it in the background, not in a tool call with a time limit:
-add `--detach`, which prints the log file to read.
+**Keep it running.** The first frame takes minutes, and longer while every game machine
+is busy. Keep the `aubg play` process running until the game ends, and keep the computer
+awake: plugged in, its lid open. If a coding agent starts it, add `--detach`: it runs on
+in the background and prints the log file to read.
+After a game lost to a sleeping computer, `aubg play` asks for the next one only once you
+ran `aubg doctor`.
 
 It needs the Claude Code CLI on `PATH` (or set `CLAUDE_BIN`) and a sign-in
 stored in `.credentials.json` in `$CLAUDE_CONFIG_DIR` (or `~/.claude`). Sign in
@@ -46,7 +48,13 @@ that file (macOS), the adapter finds no login. `--effort` is one of `low`,
   refreshed by the game or by another session is picked up and copied back, the
   older file kept as `.credentials.json.bak-aubg`.
   Model and cloud keys and your `AUBG_*` settings are not passed on. The folder
-  is deleted at the end; a trace stays in `~/.cache/aubg/traces/<session_id>.jsonl`
+  is deleted when the game ends or you stop it.
+  One that was killed outright leaves its `game-*` folder, with that copy of your
+  sign-in, until your next Claude Code game removes it, on Linux and macOS. A sign-in that
+  game refreshed goes back first to the folder it came from, unless you signed in there
+  again since. On Windows, or when an older client left the folder, remove it by hand when
+  no such game is running.
+  A trace stays in `~/.cache/aubg/traces/<session_id>.jsonl`
   (see "Agent trace" in the client's `docs/harness.md`).
 - On Linux with `bwrap` installed, Claude Code runs in a sandbox: your key's
   folder, `~/.ssh`, `~/.aws`, other agents' logins, git and GitHub logins and

@@ -76,7 +76,8 @@ def same_origin(url: str) -> bool:
 def call(
     method: str, path: str, *, body: bytes | None = None, **params
 ) -> httpx.Response:
-    """One API call with the wire's retry rule (transport errors, 429/5xx).
+    """One API call with the wire's retry rule (transport errors, 429/5xx). A 503
+    ``maintenance`` is not retried: no game opens until it ends.
 
     ``path`` is an API path or a file reference from a reply; one that resolves
     outside the API's origin is refused, so the key never leaves the API's host."""
@@ -103,11 +104,22 @@ def call(
         except httpx.TransportError:
             time.sleep(2**attempt)
             continue
+        if r.status_code == 503 and code_of(r) == "maintenance":
+            raise SystemExit(f"maintenance: {scrub(r.json().get('detail'))}")
         if r.status_code in RETRY:
             time.sleep(float(r.headers.get("Retry-After", 2**attempt)))
             continue
         return r
     raise RuntimeError("API request kept failing")
+
+
+def code_of(r: httpx.Response) -> str | None:
+    """The error code of an answer, or None when it has none."""
+    try:
+        body = r.json()
+    except ValueError:
+        return None
+    return body.get("code") if isinstance(body, dict) else None
 
 
 def decide(png: bytes, rules: dict) -> tuple[str, list[dict]]:

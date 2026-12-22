@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from aubg import __version__
+from aubg import __version__, still
 from aubg.act import ActValidationError, neutral_act, prepare_act, truncate_utf8
 from aubg.adapters import isolation
 from aubg.adapters.base import (
@@ -49,9 +49,9 @@ from aubg.harness.prompt import (
 from aubg.harness.result import wait_for_result
 from aubg.harness.trace import HarnessTrace, SessionStore
 from aubg.harness.version import REFERENCE_RULES
-from aubg.harness.zero_shot import REALTIME_TURN_BUDGET_S
+from aubg.harness.zero_shot import ACT_TOOL, REALTIME_TURN_BUDGET_S
 from aubg.media import model_image
-from aubg.progress import machine_start_words, report
+from aubg.progress import machine_start_words, read_queued_words, report
 from aubg.receipt import Launch
 from aubg.store import RunStore
 from aubg.timing import ActTiming, SessionClock, usage_tokens
@@ -179,6 +179,9 @@ class RunSummary:
     #: The words for the participant when the client crashed and ended the game
     #: with a crash report (:mod:`aubg.harness.crash`); None otherwise.
     crash: str | None = None
+    #: Why the game counts as lost on this side: it ended without one act, or while
+    #: the computer slept (:mod:`aubg.still`); None otherwise.
+    lost: str | None = None
     #: The agent could not play on and the harness ended the game (its CLI
     #: exited with no restart left): a failed game, however many acts it sent.
     agent_failed: bool = False
@@ -247,6 +250,7 @@ class SampleHarness:
         #: named once per distinct error instead of once per call.
         self._adapter_errors: set[str] = set()
         self._model_failures = 0
+        self._no_act_turns = 0  # in a row
         #: The game being played and its summary, once it started (the crash
         #: guard, :mod:`aubg.harness.crash`, ends that game).
         self.session_id: str | None = None
@@ -409,6 +413,31 @@ class SampleHarness:
                 "Model calls failed so far: %d. Last: %s", self._model_failures, text
             )
 
+    def _turn_answered(self, turn: ModelTurn) -> None:
+        """Say what the agent answers when turns pass without an act: at 2, 4,
+        8, ... turns in a row, its last answer cut to ``MAX_ERROR_TEXT_BYTES``
+        (a turn with an act call starts the count again)."""
+        if any(call.name == ACT_TOOL for call in turn.assistant.tool_calls):
+            self._no_act_turns = 0
+            return
+        if turn.assistant.tool_calls:
+            return  # another tool: the turn goes on
+        self._no_act_turns += 1
+        if self._no_act_turns < 2 or self._no_act_turns.bit_count() != 1:
+            return
+        said = turn.assistant.text.strip()
+        if said:
+            report(
+                "%d turns in a row without an act. The agent answered: %s",
+                self._no_act_turns,
+                truncate_utf8(said, MAX_ERROR_TEXT_BYTES),
+            )
+        else:
+            report(
+                "%d turns in a row without an act. The agent answered without text.",
+                self._no_act_turns,
+            )
+
     def _send_paused(
         self, sid: str, req: ActRequest, timing: dict[str, Any] | None = None
     ) -> ActReply:
@@ -512,7 +541,8 @@ class SampleHarness:
                         else "Waiting for the next frame."
                     )
                     if not ending and first_frame:
-                        phase = machine_start_words(o.machine_start) or phase
+                        place = read_queued_words(self.client, sid, o)
+                        phase = place or machine_start_words(o.machine_start) or phase
                     report("%s Server state: %s.", phase, o.state.value, phase=phase)
                     idle += 1
                     if (
@@ -829,7 +859,19 @@ def run_session(
     launch = None if config.session_id else Launch.capture(adapter, isolation.SWITCH)
     token = _launch.set(launch)
     try:
-        return _play_session(client, adapter, config, clock)
+        with still.watching(config.runs_root) as watch:
+            summary = _play_session(client, adapter, config, clock)
+            watch.check()
+            if summary.result is not None:
+                summary.lost = still.note_end(
+                    config.runs_root,
+                    summary.session_id,
+                    summary.result.reason,
+                    summary.acts,
+                    resumed=config.session_id is not None,
+                    still_s=watch.still_s,
+                )
+            return summary
     finally:
         _launch.reset(token)
         if launch is not None and launch.session_id and config.track == Track.t1:

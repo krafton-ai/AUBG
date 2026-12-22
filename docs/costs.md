@@ -90,6 +90,11 @@ act_body["usage"] = usage.model_dump(exclude_none=True)
   the whole game without a total. An act with nothing to report yet sends its
   calls as 0; the calls after the last act go with the end (below).
 - `input_tokens` is all input, cached and cache-write tokens included.
+- Send `cached_input_tokens` on every act when the provider reports it, including a
+  reported 0. If the provider gives no cached count, leave the field out; do not send 0.
+  An act with neither `cached_input_tokens` nor `cache_write_input_tokens`, for a model
+  whose list price discounts cached input, is priced with all input at the full rate and
+  the game's cost is shown as an upper limit.
 - Send each act's own usage, never a running session total: the board sums acts.
 - One act may combine several calls (`calls` > 1, counts summed). Prefer one call
   per act when its input is very large: a combined act over a provider's
@@ -110,7 +115,9 @@ client.end(session_id, usage=usage)  # or POST /sessions/{id}/end {"usage": {...
 ```
 
 - The body is `{"usage": U}`, where `U` has the same fields as an act's `usage` and is
-  checked the same way: a malformed one is refused with 422 and the end does nothing.
+  checked the same way. The end is never refused for its usage: a malformed one is
+  dropped without an error and the end still counts, so check the block before you
+  send it.
 - Send it once the game is over (the act reply said `done`, or the result is in). The
   end then only records the usage; the game's result does not change. Sent while the
   game still plays, it is also your end of the game (`participant_end`).
@@ -126,8 +133,7 @@ client.end(session_id, usage=usage)  # or POST /sessions/{id}/end {"usage": {...
   with K below N leaves the game without a total, and so does an end that says
   neither; the board names which. (Sending counts on
   every act stays the better choice: it prices each act.)
-- Synchronous games only for now: an Asynchronous game's end does not record
-  usage yet.
+- It works the same on Synchronous and Asynchronous games.
 
 The zero-shot sample harness (the default of `aubg play`) does this for you: a turn
 without an act, or an act the game had already ended for, goes with an end once the

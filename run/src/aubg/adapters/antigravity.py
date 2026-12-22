@@ -100,7 +100,11 @@ from aubg.adapters.agent_cli import (
     TraceLog,
     bwrap,
     existing,
+    finish_left_games,
+    has_flock,
+    hold_game,
     install_root,
+    note_login,
     popen,
     private_root,
     read_private,
@@ -293,6 +297,40 @@ def _login_expiry(login: dict[str, Any] | None) -> float:
         return 0.0
 
 
+def _login_back(
+    home: Path,
+    app: Path,
+    login_home: Path,
+    at_start: float,
+    *,
+    unchanged: bool = False,
+) -> bool:
+    """A login Antigravity refreshed during the game (in ``app``, its folder in
+    the game's ``home``) replaces the one in the login folder; the older file is
+    kept beside it as ``antigravity-oauth-token.bak-aubg``. ``at_start``: when the
+    login copied into the game expires. ``unchanged``: only while the login folder
+    still has that login. True when it was replaced."""
+    main_login = login_home / APP_DIR / LOGIN_FILE
+    # One read, never through a link: the agent can write its game home,
+    # and the text checked here is the text published.
+    try:
+        text = read_private(app / LOGIN_FILE, home)
+    except (OSError, ValueError):
+        return False
+    refreshed = _parse_login(text)
+    now = _expiry(main_login)
+    if unchanged and not 0 < now == at_start:
+        return False
+    if refreshed is None or _login_expiry(refreshed) <= max(at_start, now):
+        return False
+    if main_login.exists():
+        backup = main_login.with_name(LOGIN_FILE + ".bak-aubg")
+        shutil.copyfile(main_login, backup)
+        backup.chmod(0o600)
+    write_private(main_login, text)
+    return True
+
+
 class _Said:
     """What the model said in a turn: thought and message chunks, joined."""
 
@@ -375,7 +413,25 @@ class AntigravityAdapter(TracedAdapter):
         root = isolation.games_root(Path(games_dir or GAMES_DIR).expanduser())
         private_root(root, tighten=games_dir is None)
         self._games_dir = root
+        self._alive: Any = None  # the game folder's GAME_ALIVE lock (not Windows)
+        if has_flock():
+            # After the checks above: a folder left by a killed game never signs
+            # in a user who signed out.
+            finish_left_games(
+                root,
+                self.name,
+                f"home/.gemini/{APP_DIR}/{LOGIN_FILE}",
+                lambda game, login_home, at_start: _login_back(
+                    game / "home",
+                    game / "home" / ".gemini" / APP_DIR,
+                    login_home,
+                    at_start,
+                    unchanged=True,
+                ),
+            )
         self._dir = Path(tempfile.mkdtemp(prefix="game-", dir=root))
+        if has_flock():
+            self._alive = hold_game(self._dir, self.name)
         #: The game's home (``HOME``) and Antigravity folder (``--gemini-dir``).
         self._home = self._dir / "home"
         self._gemini = self._home / ".gemini"
@@ -390,6 +446,7 @@ class AntigravityAdapter(TracedAdapter):
             d.mkdir(mode=0o700, parents=True, exist_ok=True)
         write_private(self._app / LOGIN_FILE, login_file.read_text("utf-8"))
         self._login_at_start = _login_expiry(_login(self._app / LOGIN_FILE, self._home))
+        note_login(self._dir, self._login_home, self._login_at_start)
         onboarding = self._login_home / APP_DIR / ONBOARDING
         if onboarding.is_file():
             (self._app / ONBOARDING).parent.mkdir(parents=True, exist_ok=True)
@@ -1337,26 +1394,10 @@ class AntigravityAdapter(TracedAdapter):
             self._agent_box.close()
         self.agent_trace.keep_harness_log(self._home, SESSION_LOG)
         shutil.rmtree(self._dir, ignore_errors=True)
+        if self._alive is not None:
+            self._alive.close()
+            self._alive = None
 
     def _copy_login_back(self) -> None:
-        """A login Antigravity refreshed during the game replaces the one in the
-        login folder; the older file is kept beside it as
-        ``antigravity-oauth-token.bak-aubg``."""
-        game_login = self._app / LOGIN_FILE
-        main_login = self._login_home / APP_DIR / LOGIN_FILE
-        # One read, never through a link: the agent can write its game home,
-        # and the text checked here is the text published.
-        try:
-            text = read_private(game_login, self._home)
-        except (OSError, ValueError):
-            return
-        refreshed = _parse_login(text)
-        if refreshed is None or _login_expiry(refreshed) <= max(
-            self._login_at_start, _expiry(main_login)
-        ):
-            return
-        if main_login.exists():
-            backup = main_login.with_name(LOGIN_FILE + ".bak-aubg")
-            shutil.copyfile(main_login, backup)
-            backup.chmod(0o600)
-        write_private(main_login, text)
+        """See :func:`_login_back`."""
+        _login_back(self._home, self._app, self._login_home, self._login_at_start)

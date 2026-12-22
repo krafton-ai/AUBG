@@ -369,7 +369,7 @@
     },
     "ApplicationCreate": {
       "additionalProperties": false,
-      "description": "``POST /applications``: a first application needs no key; an existing\nnickname needs ownership proof. ``name`` is the public leaderboard nickname;\napplicant_name, email, affiliation (optional) and purpose are private review\nfields.",
+      "description": "``POST /applications``: a first application comes from the entry's join page,\nnot from this call; an existing nickname needs ownership proof. ``name`` is the public leaderboard nickname;\napplicant_name, email, affiliation (optional) and purpose are private review\nfields.",
       "properties": {
         "accepted_terms": {
           "anyOf": [
@@ -422,7 +422,7 @@
           "type": "string"
         },
         "name": {
-          "description": "Your public leaderboard nickname, such as team-falcon. Shown publicly. Do not enter personal information (such as your real name, email or phone number).",
+          "description": "Your public leaderboard nickname, such as team-aubg. Shown publicly. Do not enter personal information (such as your real name, email or phone number).",
           "pattern": "^[A-Za-z0-9._-]{1,40}$",
           "title": "Name",
           "type": "string"
@@ -1161,6 +1161,18 @@
     },
     "Me": {
       "properties": {
+        "key_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Key Id"
+        },
         "maintenance": {
           "anyOf": [
             {

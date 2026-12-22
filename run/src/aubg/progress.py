@@ -2,6 +2,7 @@
 
 The SDK and MCP install no output handler. The heartbeat reads local phase and
 clock state; it never calls the API or changes a request's timeout or retries.
+:func:`read_queued_words` does ask the API, once for each wait of a queued game.
 """
 
 from __future__ import annotations
@@ -12,9 +13,12 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from typing import TextIO
+from typing import TYPE_CHECKING, TextIO
 
-from aubg.wire.models import MachineStart
+from aubg.wire.models import MachineStart, ObservationNone, SessionState, SessionView
+
+if TYPE_CHECKING:
+    from aubg.api import AubgClient
 
 logger = logging.getLogger("aubg.play.progress")
 logger.addHandler(logging.NullHandler())
@@ -29,14 +33,55 @@ def machine_start_words(start: MachineStart | None) -> str | None:
     elapsed = f"{start.elapsed_s // 60}:{start.elapsed_s % 60:02d}"
     words = f"A game machine is starting for this queue ({elapsed} elapsed)"
     if start.typical_s is None:
-        return words + ". Cold starts can take about 12 minutes."
+        return (
+            words + ". A cold start can take about 12 minutes, and games ahead of "
+            "yours in the queue go first."
+        )
     typical = f"{start.typical_s // 60}:{start.typical_s % 60:02d}"
     return words + f". Recent successful starts typically took {typical}; not an ETA."
 
 
+def queued_words(view: SessionView) -> str:
+    """A queued session in words: its place when the server gives one, why its setting
+    is paused, and the machine starting for the queue."""
+    pos = view.queue_position
+    words = f"Queued, number {pos} in line" if pos else "Queued"
+    if view.paused is not None:
+        words += f". {view.paused.message}"
+    if waking := machine_start_words(view.machine_start):
+        words = f"{words.rstrip('.')}. {waking}"
+    return words
+
+
+def read_queued_words(
+    client: AubgClient, session_id: str, seen: ObservationNone
+) -> str | None:
+    """The words for a game an observation found queued, since that answer has no place.
+
+    One short read, and only while ``aubg play`` shows its progress. None when the game
+    has left the queue, the server says nothing more, or the read fails: the wait goes on
+    as before, since the place is only shown.
+    """
+    if seen.state != SessionState.queued or not _shown():
+        return None
+    try:
+        view = client.peek(session_id)
+    except Exception:
+        return None
+    if view.state != SessionState.queued or not (view.queue_position or view.paused):
+        return None
+    if view.machine_start is None:
+        view = view.model_copy(update={"machine_start": seen.machine_start})
+    return queued_words(view).rstrip(".") + "."
+
+
+def _shown() -> bool:
+    return any(isinstance(handler, PlayProgress) for handler in logger.handlers)
+
+
 def report(message: str, *args: object, phase: str | None = None) -> None:
     # No records at all outside play, even when an embedding app captures logs.
-    if any(isinstance(handler, PlayProgress) for handler in logger.handlers):
+    if _shown():
         logger.info(message, *args, extra={"phase": phase})
 
 

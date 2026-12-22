@@ -521,6 +521,7 @@ class RealtimeToolHarness(RealtimeHarness):
                 if turn.reasoning:
                     look.summaries.append(turn.reasoning)
                 turns.append(turn.assistant)
+                self._turn_answered(turn)
                 if not turn.assistant.tool_calls:
                     store.log_act(look.no_act_row())
                     await self._missed(rtc, rules, store, look, summary)

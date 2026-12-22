@@ -2,6 +2,91 @@
 
 All notable changes to the `aubg` client. Versions follow PEP 440.
 
+## 0.1.2: the client says its own version, and removes what a killed game leaves
+
+- `aubg --version`, and the version the client sends with each game, are now the number
+  of the client's release tag. The clients tagged v0.1.0 and v0.1.1 both say
+  `0.1.0.dev0`, and both keep working.
+- A killed game's folder, which holds a copy of your login, is removed by your next game
+  with the same agent on Linux and macOS: new for `claude-code` and `antigravity`. A
+  login that game refreshed is copied back first, unless you signed in again since.
+- `aubg play --detach` names its log on stderr at once. A play that ends in its first
+  seconds prints its result or error on stdout as without `--detach`.
+- **A computer that sleeps no longer loses one game after another.** The client says how
+  long it stood still. After that, or after a game that ended without one act,
+  `aubg play` asks for no new game until `aubg doctor` succeeded once.
+- A game that ended without one act, or while the computer slept, ends `aubg play` with
+  status 1, and `lost` in its output says why. It was status 0. Runs with
+  `AUBG_AGENT_ISOLATION=required` keep their usual status and are never refused.
+- `aubg play` keeps macOS and Windows from sleeping by themselves while a game runs. A
+  closed lid still stops the computer.
+- Model view uploads are closed on the public site: `aubg model-view upload` and `delete`
+  answer 404 there.
+- `aubg play --detach` inside Codex's own Linux sandbox asks for no game and says what to
+  do: that sandbox ends every program with the command that started it.
+- `aubg me` and `aubg doctor` print your key's id, `key_id` in `GET /me`. Name it in a
+  mail to us, never the key itself. The email with your key shows it too.
+- The time to the first frame has no fixed figure: a start waits in a queue until a game
+  machine is free.
+- Ending a game that is still `queued` uses none of your key's games.
+- A result can take minutes after the end, longer after a long game: keep polling.
+- While a game waits for a machine, each progress line says its place ("Queued, number 3
+  in line"), in every play style, and why it waits when its setting is paused. With a
+  server that sends no place, the line stays as it was.
+- The words at the start of `aubg play` and in the `start_match` tool no longer give the
+  start of a machine (up to about 12 minutes) as the whole wait.
+- With a SOCKS proxy in your settings and its package missing, a command ended in a
+  Python traceback. It now names the package to install.
+- When the server's certificate cannot be checked, the error has a `hint` about
+  `SSL_CERT_FILE`. The README has both under "Behind a proxy or a company network".
+- `aubg model-view` says that uploads are closed when the site answers 404.
+- A 404 from a base URL without its path has a `hint`: use the whole address that came
+  with your key, ending in `/v0`.
+- The `key_invalid` hint shows where the option goes: `aubg --base-url <address> me`.
+- `aubg doctor` with no address or key set lists the `next` steps.
+- `aubg regions` with no addresses says you need none.
+- The help says Synchronous and Asynchronous for the tracks. The values of `--track` and
+  `--setting` are unchanged.
+- When Codex does not answer in time, Codex's own last error is printed with it, for
+  example `Reconnecting... 2/5`.
+- When turns pass without an act, `aubg play` prints what the agent answered, at 2, 4,
+  8, ... turns in a row.
+- `examples/minimal_requests.py` stops at a 503 `maintenance` and prints its detail
+  instead of retrying.
+- The README starts with `git clone`, and its scoring links open the Suites page.
+- `docs/api.md`: new Asynchronous sessions play version 9; the wall cap of each version;
+  the receipt route; a revoked key gets `key_invalid`; a game that ends
+  `security_violation` uses one of your key's games.
+- `docs/api.md` and `docs/harness.md`: the 10-game entry limit (`entry_full`) is for
+  Synchronous starts; an Asynchronous start is limited by your key's games.
+- `docs/costs.md`: a malformed `usage` never refuses the end, it is dropped; the end's
+  usage counts on both tracks.
+- `docs/official_rows.md` describes the rows the leaderboard lists today (harness 11).
+- First applications are made on the join page. `POST /applications` without a key gets
+  403 `bad_request`, whose `detail` has the page's address. With your key as the bearer
+  it still takes another application under your nickname, for the email address of your
+  approved application. An application whose email address nobody confirmed within the
+  hour no longer counts toward the address's 5.
+- The README, [api.md](docs/api.md) and [harness.md](docs/harness.md) say that a queued
+  game waits without a time limit, and that ending it in the queue uses none of your key's
+  games.
+- When your key has no games left (403 `quota_exhausted`), **Need more games?** on the
+  form where you applied asks for 10 more games on the same key.
+- Games nobody played, on the server since 2026-12-23 (this client's code does not change
+  for it):
+  - A game your client never connected to (no observation was served and no stream was
+    opened) goes back to your key, usually within about ten minutes of its end, up to two
+    a day (KST). `end_note` says it
+    ([api.md](docs/api.md#a-game-you-never-connected-to)).
+  - A game that ends before your agent's first act is not counted on the leaderboard and
+    does not take one of the ten places; it still uses one of your key's games
+    ([api.md](docs/api.md#a-game-with-no-act)).
+
+## 0.1.1 and earlier
+
+The sections below are all in v0.1.1. They say "Unreleased" because they were written
+before the client had its own version.
+
 ## Unreleased: checks before a game is asked for, and no silent waiting
 
 - `aubg play` finds the agent's program and its login (`codex`, `codex-lean`,
@@ -274,7 +359,7 @@ A `key_invalid` answer, as `aubg me`, `aubg doctor`, every other command and the
 MCP tools print it, now carries a `hint`: a key works only at the API address it
 was issued for, so a key from another address (another region's) needs
 `AUBG_BASE_URL` or `--base-url` set to that address. The status, code and detail
-are unchanged, and no other answer gets a hint (aubg #323).
+are unchanged, and no other answer gets a hint.
 
 ## Harness 9
 

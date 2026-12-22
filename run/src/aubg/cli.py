@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from aubg.adapters.isolation import LeanRoute
 
-from aubg import __version__
+from aubg import __version__, still
 from aubg.act import ActValidationError, prepare_act
 from aubg.adapters.base import ADAPTER_NAMES, PUBLIC_ADAPTER_NAMES
 from aubg.api import AubgClient, AubgError, is_waking
@@ -318,7 +318,12 @@ def cmd_play(
         and not _confirm_scripted_game(client, args.yes)
     ):
         return 1
-    with _signals_stop(), PlayProgress():
+    with (
+        _signals_stop(),
+        PlayProgress(),
+        still.keep_awake(),
+        still.watching(args.runs_dir),
+    ):
         return _play(client, args, lean_route=lean_route)
 
 
@@ -328,9 +333,38 @@ DETACHED_ENV = "AUBG_PLAY_DETACHED"
 DETACH_WATCH_S = 5.0
 
 
+#: The command line of the first process this one can see (Linux).
+FIRST_PROCESS = Path("/proc/1/cmdline")
+
+
+def _in_codex_sandbox() -> bool:
+    """Inside Codex's Linux sandbox, whose first process is Codex's own: every program
+    started there ends when the command returns, one in a session of its own too."""
+    try:
+        words = FIRST_PROCESS.read_bytes().split(b"\0")
+    except OSError:  # not Linux
+        return False
+    return words[0].endswith(b"codex-linux-sandbox")
+
+
 def _play_detached(args: argparse.Namespace, argv: Sequence[str]) -> int:
     """Start the same ``aubg play`` in a session of its own, writing to a log file:
     it outlives the shell, or the coding agent's tool call, that started it."""
+    try:
+        if _in_codex_sandbox():
+            raise AubgError(
+                0,
+                "codex_sandbox",
+                "No game was asked for. Codex's sandbox ends every program when the "
+                "command that started it returns, so the game would be lost. Run this "
+                "command in a terminal of your own, or let Codex run it without its "
+                "sandbox.",
+            )
+        if not args.session:
+            still.refuse_start(args.runs_dir)
+    except AubgError as err:
+        _print(err.public())
+        return 1
     logs = runs_root(args.runs_dir).resolve() / "play-logs"
     logs.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(
@@ -351,6 +385,12 @@ def _play_detached(args: argparse.Namespace, argv: Sequence[str]) -> int:
             env={**os.environ, DETACHED_ENV: "1", "PYTHONIOENCODING": "utf-8"},
             **kwargs,
         )
+    # Said before the watch: the caller may be ended within it, and the game goes on.
+    print(
+        f"aubg: started in the background (pid {proc.pid}); log: {name}",
+        file=sys.stderr,
+        flush=True,
+    )
     try:
         code = proc.wait(timeout=DETACH_WATCH_S)
     except subprocess.TimeoutExpired:
@@ -365,7 +405,16 @@ def _play_detached(args: argparse.Namespace, argv: Sequence[str]) -> int:
             }
         )
         return 0
-    print(Path(name).read_text("utf-8", errors="replace"), end="", file=sys.stderr)
+    # stdout stays the one JSON object of any ``aubg play``: its last, unindented
+    # ``{`` to the end; everything the process said before goes to stderr.
+    said = Path(name).read_text("utf-8", errors="replace")
+    start = said.rfind("\n{\n") + 1 or (0 if said.startswith("{\n") else len(said))
+    try:
+        json.loads(said[start:])
+    except ValueError:
+        start = len(said)
+    print(said[:start], end="", file=sys.stderr)
+    print(said[start:], end="")
     return code
 
 
@@ -524,13 +573,14 @@ def _play(
         if callable(preflight):  # also before any game is requested
             preflight()
         report(
-            "The first frame takes 3 to 12 minutes. Keep this process running until "
-            "the game ends, and keep the computer awake."
+            "The first frame takes minutes, and longer while every game machine is "
+            "busy: your place in the queue is shown here. Keep this process running until "
+            "the game ends, and keep the computer awake: plugged in, with its lid open."
         )
         if not os.environ.get(DETACHED_ENV):
             report(
-                "If a coding agent started this, run it in the background "
-                "(aubg play --detach), not in a tool call with a time limit."
+                "Keep this window open. If a coding agent started this, or the window "
+                "may close, use aubg play --detach."
             )
         cfg = HarnessConfig(
             label=args.label or f"{adapter.model} + aubg sample harness",
@@ -566,6 +616,8 @@ def _play(
             )
 
         cfg.on_session = on_session
+        if not args.session:
+            still.refuse_start(args.runs_dir)
         try:
             summary = run_session(client, adapter, cfg)
         except KeyboardInterrupt as stop:
@@ -620,6 +672,8 @@ def _play(
         out["agent_restarts"] = summary.agent_restarts
     if summary.crash is not None:
         out["crash"] = summary.crash
+    if summary.lost is not None:
+        out["lost"] = summary.lost
     _print(out)
     if summary.crash is not None:
         # The harness crashed and ended the game with a crash report.
@@ -629,6 +683,11 @@ def _play(
     # back in the wrong setting), or the agent could not play on and the game was
     # ended: a script must not read that as a played game.
     if summary.agent_failed:
+        return 1
+    if summary.lost is not None:
+        print(
+            f"aubg: {summary.lost}. {still.next_words(args.runs_dir)}", file=sys.stderr
+        )
         return 1
     return 1 if summary.errors and not summary.acts else 0
 
@@ -669,13 +728,17 @@ def cmd_regions(args: argparse.Namespace, http: Any = None) -> int:
         _print(
             {
                 "regions": {},
-                "detail": "no region ping URLs configured; set AUBG_PING_URLS or "
-                "AUBG_REGIONS_FILE, or pass --ping-url REGION=URL. Without them "
-                "the server places games by load alone.",
+                "detail": "no region ping URLs configured, and you need none: a key "
+                "plays in its own region, at the address it came with. `aubg doctor` "
+                "shows your round trip to it (round_trip_s). To time other addresses, "
+                "pass --ping-url REGION=URL.",
             }
         )
         return 0
-    results = measure(urls, samples=args.samples, http=http)
+    try:
+        results = measure(urls, samples=args.samples, http=http)
+    except ValueError as err:  # a proxy setting the client cannot use
+        raise SystemExit(f"aubg: {err}") from None
     _print({"regions": results, "nearest": nearest(results)})
     return 0
 
@@ -694,6 +757,21 @@ def _module_present(name: str) -> bool:
     return True
 
 
+#: What to do about each setting ``aubg doctor`` finds missing.
+DOCTOR_STEPS = (
+    (
+        "base_url_set",
+        "Set AUBG_BASE_URL to the API address that came with your key, path included "
+        "(it ends in /v0).",
+    ),
+    (
+        "api_key_set",
+        'Set AUBG_API_KEY to your key. No key yet? The README\'s "Taking part" '
+        "section says how to get one.",
+    ),
+)
+
+
 def cmd_doctor(args: argparse.Namespace, factory: ClientFactory) -> int:
     report: dict[str, Any] = {
         "aubg": __version__,
@@ -704,6 +782,8 @@ def cmd_doctor(args: argparse.Namespace, factory: ClientFactory) -> int:
         "api_key_set": bool(os.environ.get("AUBG_API_KEY")),
     }
     ok = report["base_url_set"] and report["api_key_set"]
+    if not ok:
+        report["next"] = [step for is_set, step in DOCTOR_STEPS if not report[is_set]]
     if ok:
         client = factory(args)
         t0 = time.monotonic()
@@ -717,6 +797,7 @@ def cmd_doctor(args: argparse.Namespace, factory: ClientFactory) -> int:
             report["me"] = {
                 "ok": True,
                 "name": me.name,
+                "key_id": me.key_id,
                 "games_left": me.quota.games_left,
                 "expires_at": me.quota.expires_at,
                 "open_session": me.session.session_id if me.session else None,
@@ -735,6 +816,10 @@ def cmd_doctor(args: argparse.Namespace, factory: ClientFactory) -> int:
     if args.adapter:
         report["adapter"] = _check_adapter(args)
         ok = ok and report["adapter"]["ok"]
+    if (why := still.read_mark(args.runs_dir)) is not None:
+        report["last_play"] = why
+        if ok:  # the person saw it: the next game may be asked for
+            still.clear_mark(args.runs_dir)
     _print(report)
     return 0 if ok else 1
 
@@ -824,7 +909,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--track",
         default="t1",
         choices=[t.value for t in Track],
-        help="Legacy wire value: t1 selects Track 1 Paused or Track 2 Real-time via --setting; t2 is Track 3 Ladder (not open to participants yet; it plays --setting standard)",
+        help="keep the default. t1 is the Synchronous and the Asynchronous track, chosen "
+        "with --setting; t2 is the Ladder (not open to participants yet)",
     )
     s.add_argument(
         "--model",
@@ -920,7 +1006,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--track",
         default="t1",
         choices=[t.value for t in Track],
-        help="Legacy wire value: t1 selects Track 1 Paused or Track 2 Real-time via --setting; t2 is Track 3 Ladder (not open to participants yet; it plays --setting standard)",
+        help="keep the default. t1 is the Synchronous and the Asynchronous track, chosen "
+        "with --setting; t2 is the Ladder (not open to participants yet)",
     )
     pl.add_argument("--session", default=None, help="resume this session")
     pl.add_argument(
@@ -955,13 +1042,13 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="sound to the model (zero-shot: on by default where the provider "
-        "takes sound; json and real-time: off by default)",
+        "takes sound; json and Asynchronous: off by default)",
     )
     pl.add_argument(
         "--harness-style",
         default="zero-shot",
         choices=["zero-shot", "json"],
-        help="paused: zero-shot (tools, one conversation; default) or json "
+        help="Synchronous: zero-shot (tools, one conversation; default) or json "
         "(one JSON answer per decision with a notes file)",
     )
     pl.add_argument(
@@ -984,7 +1071,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--model-timeout",
         type=float,
         default=None,
-        help="realtime: seconds per model call (default 30), or per decision of "
+        help="Asynchronous: seconds per model call (default 30), or per decision of "
         "an agent CLI adapter, across all of its calls (default 110)",
     )
     pl.add_argument(
@@ -1042,7 +1129,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--samples", type=int, default=5)
 
     mv = sub.add_parser(
-        "model-view", help="upload or delete your game's model view on the board host"
+        "model-view", help="closed on the public site: uploads and deletes answer 404"
     )
     mv_sub = mv.add_subparsers(dest="model_view_command", required=True)
     up = mv_sub.add_parser(
@@ -1083,7 +1170,8 @@ def _add_setting_args(c: argparse.ArgumentParser) -> None:
         "--setting",
         default=Setting.standard.value,
         choices=[s.value for s in Setting],
-        help="standard = Track 1 Paused (default); realtime = Track 2 Real-time (with --track t1)",
+        help="standard = the Synchronous track (default); realtime = the Asynchronous "
+        "track",
     )
     c.add_argument(
         "--region",
@@ -1096,7 +1184,7 @@ def _add_setting_args(c: argparse.ArgumentParser) -> None:
         action="append",
         default=[],
         metavar="REGION=URL",
-        help="realtime + auto: measure RTT to this region (repeatable)",
+        help="Asynchronous + auto: measure RTT to this region (repeatable)",
     )
 
 

@@ -12,10 +12,12 @@ aubg doctor --adapter antigravity    # finds the program and its login; starts n
 aubg play --adapter antigravity --model gemini-4-neon --effort high
 ```
 
-**Keep it running.** The first frame takes 3 to 12 minutes. Keep the `aubg play`
-process running until the game ends, and keep the computer awake. If a coding agent
-starts it, run it in the background, not in a tool call with a time limit:
-add `--detach`, which prints the log file to read.
+**Keep it running.** The first frame takes minutes, and longer while every game machine
+is busy. Keep the `aubg play` process running until the game ends, and keep the computer
+awake: plugged in, its lid open. If a coding agent starts it, add `--detach`: it runs on
+in the background and prints the log file to read.
+After a game lost to a sleeping computer, `aubg play` asks for the next one only once you
+ran `aubg doctor`.
 
 It needs `agy` on `PATH` or in `~/.local/bin` (or set `AGY_BIN`) and a login in
 `~/.gemini/antigravity-cli/antigravity-oauth-token` (set `AGY_GEMINI_DIR` for
@@ -50,7 +52,13 @@ What happens in a game:
   stay out of the game. A login refreshed during the game is copied back, the
   older file kept as `antigravity-oauth-token.bak-aubg`. Model
   and cloud keys and your `AUBG_*` settings are not passed on. The folder is
-  deleted at the end; a trace stays in `~/.cache/aubg/traces/<session_id>.jsonl`
+  deleted when the game ends or you stop it.
+  One that was killed outright leaves its `game-*` folder, with that copy of your
+  login, until your next Antigravity game removes it, on Linux and macOS. A login that
+  game refreshed goes back first to the folder it came from, unless you signed in there
+  again since. On Windows, or when an older client left the folder, remove it by hand when
+  no such game is running.
+  A trace stays in `~/.cache/aubg/traces/<session_id>.jsonl`
   (see "Agent trace" in the client's `docs/harness.md`).
 - On Linux with `bwrap` installed, Antigravity runs in a sandbox: your key's
   folder, `~/.ssh`, `~/.aws`, `~/.gemini`, `~/.config/gcloud`, other agents'

@@ -48,7 +48,7 @@ from aubg.api import AubgError
 from aubg.harness import zero_shot as zs
 from aubg.harness.loop import RunSummary, SampleHarness
 from aubg.media import is_jpeg, model_image
-from aubg.progress import machine_start_words, report
+from aubg.progress import machine_start_words, read_queued_words, report
 from aubg.store import RunStore
 from aubg.timing import ActTiming, SessionClock, usage_tokens
 from aubg.usage import merge_usage, write_rate_limits
@@ -310,7 +310,8 @@ class ZeroShotHarness(SampleHarness):
                     if first
                     else "Waiting for the next frame."
                 )
-                phase = machine_start_words(o.machine_start) or phase
+                place = read_queued_words(self.client, sid, o)
+                phase = place or machine_start_words(o.machine_start) or phase
                 report("%s Server state: %s.", phase, o.state.value, phase=phase)
                 idle += 1
                 if (
@@ -525,6 +526,7 @@ class ZeroShotHarness(SampleHarness):
             if turn.reasoning:
                 d.summaries.append(turn.reasoning)
             turns.append(turn.assistant)
+            self._turn_answered(turn)
             if not turn.assistant.tool_calls:
                 return self._missed(sid, store, turns, d, wait, summary)
 

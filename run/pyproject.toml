@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "aubg"
-version = "0.1.0.dev0"
+version = "0.1.2"
 description = "Client, sample harness and local MCP server for the AUBG agent benchmark"
 license = "MIT"
 readme = "README.md"

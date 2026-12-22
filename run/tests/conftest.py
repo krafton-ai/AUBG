@@ -143,8 +143,11 @@ def runtime_dir(tmp_path_factory, monkeypatch):
     monkeypatch.setattr(
         codex_mod, "_account_lock_path", lambda: folder / codex_mod.ACCOUNT_LOCK
     )
+    # Tests run the same inside Codex's Linux sandbox as outside it.
+    monkeypatch.setattr("aubg.cli.FIRST_PROCESS", folder / "no-first-process")
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(folder))
     monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.delenv("AUBG_AGENT_ISOLATION", raising=False)
     return folder
 
 
@@ -328,6 +331,7 @@ class FakeServer:
         sid = self._sid()
         body: dict[str, Any] = {
             "name": "tester",
+            "key_id": "gk-se-test",
             "quota": {"sessions_at_once": 1, "wall_cap_s": 21600, "games_left": 3},
             "session": self.view(sid) if sid else None,
             "server_time": "2026-11-18T00:00:00Z",

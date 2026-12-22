@@ -116,14 +116,43 @@ _FALLBACK_CODES = {
     504: "unavailable",
 }
 
-#: Printed with a ``key_invalid`` answer (aubg #323). A key is known only to the
+#: Printed with a ``key_invalid`` answer. A key is known only to the
 #: address that issued it, so a key sent to another address reads as not valid, the
 #: same words as a wrong or revoked key.
 KEY_INVALID_HINT = (
     "A key works only at the API address it was issued for. If your key came with "
-    "another address (another region's), set AUBG_BASE_URL or --base-url to that "
-    "address."
+    "another address (another region's), set AUBG_BASE_URL to that address, or give "
+    "it before the command: aubg --base-url <address> me."
 )
+
+#: Printed with a 404 when the base URL lacks the API's path.
+BASE_URL_HINT = (
+    'The base URL in use does not end in "/v0". Set AUBG_BASE_URL to the whole address '
+    "that came with your key, path included: https://<host>/api/bench/v0."
+)
+
+#: Printed when no try got past a certificate check: usually a company network that
+#: puts its own certificate in place of the server's.
+CERTIFICATE_HINT = (
+    "The server's certificate could not be checked. If your network replaces "
+    "certificates (many company networks do), set SSL_CERT_FILE to a PEM file "
+    "with the public root certificates and your company's: copy the file that "
+    "`python -m certifi` names and add your company's to the copy."
+)
+SOCKS_HINT = (
+    "your proxy setting (such as ALL_PROXY) names a SOCKS proxy, which needs one more "
+    'package: pip install "httpx[socks]" (for an Asynchronous game also '
+    '"python-socks[asyncio]")'
+)
+
+
+def new_http(**kw: Any) -> httpx.Client:
+    """An ``httpx.Client``; a SOCKS proxy without its package is a ``ValueError``
+    with the install line, not an import error from inside httpx."""
+    try:
+        return httpx.Client(**kw)
+    except ImportError:
+        raise ValueError(SOCKS_HINT) from None
 
 
 class AubgError(Exception):
@@ -138,6 +167,8 @@ class AubgError(Exception):
     """
 
     queue_wait_timeout: bool = False
+    #: One sentence on what to do next, printed with the error.
+    hint: str | None = None
 
     def __init__(
         self,
@@ -210,6 +241,10 @@ class AubgError(Exception):
         }
         if self.code == "key_invalid":
             out["hint"] = KEY_INVALID_HINT
+        if self.status == 0 and "CERTIFICATE_VERIFY_FAILED" in self.detail:
+            out["hint"] = CERTIFICATE_HINT
+        if self.hint:
+            out["hint"] = self.hint
         if self.security_event_id:
             out["security_event_id"] = self.security_event_id
             session_id = self.body.get("session_id")
@@ -402,7 +437,7 @@ class AubgClient:
         _validate_api_key(api_key)
         self._api_key = api_key
         self._owns_http = http is None
-        self._http = http if http is not None else httpx.Client()
+        self._http = http if http is not None else new_http()
         self.timeout_s = timeout_s
         self.max_retries = max(1, max_retries)
         self._sleep = sleep
@@ -616,7 +651,10 @@ class AubgClient:
                 if resp.status_code in accept:
                     return resp
                 if resp.status_code not in RETRY_STATUSES:
-                    raise AubgError.from_response(resp)
+                    refused = AubgError.from_response(resp)
+                    if refused.status == 404 and not self.base_url.endswith("/v0"):
+                        refused.hint = BASE_URL_HINT
+                    raise refused
                 last_exc = AubgError.from_response(resp)
                 if last_exc.code == MAINTENANCE:
                     raise last_exc  # no game until it ends: tries would only wait

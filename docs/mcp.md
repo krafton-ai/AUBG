@@ -40,9 +40,9 @@ Notes:
   (some agents cut a tool call at 60 seconds). Call it again on "not yet".
 - `start_match` returns a session immediately in `queued` state. Keep that
   session and poll `status` or `observe`; do not start another game to check it.
-  Keep polling even if the session says `playing`. The first frame usually takes
-  3 to 5 minutes from the start on a warm machine and can take up to about
-  12 minutes on a cold machine.
+  Keep polling even if the session says `playing`. The first frame comes after
+  the queue and the machine's start, and the queue is long while every machine is
+  busy.
   When a game machine is
   starting for your queue, `machine_start` reports its UTC `since`, `elapsed_s`
   and `typical_s` (typical start time, or null). This is advisory, not an ETA.

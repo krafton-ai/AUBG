@@ -88,10 +88,13 @@ from urllib.parse import urlsplit
 from aubg.adapters import isolation
 from aubg.adapters.agent_cli import (
     PRIVATE_READ_LIMIT,
+    has_flock,
+    hold_game,
     open_private,
     popen,
     private_root,
     require_program,
+    stopped_games,
 )
 from aubg.adapters.agent_trace import (
     AgentTrace,
@@ -174,10 +177,6 @@ HOMES_ROOT = Path("/home")
 #: any games folder, is not in that game's deny list, so one user runs one
 #: Codex game at a time. Run games side by side under separate user accounts.
 ACCOUNT_LOCK = "codex.lock"
-#: In each game's folder (Linux and macOS): held by the game until ``close``, and dropped
-#: by the kernel when the game's process dies, so a folder is finished by a
-#: later game only when its own game has stopped.
-GAME_ALIVE = "alive.lock"
 #: The login file's name in a Codex home (the main one and each game's copy).
 LOGIN_FILE = "auth.json"
 #: Beside each game's Codex home, only with login write-back on: the metadata
@@ -293,41 +292,17 @@ def _recover_left_games(root: Path, login_home: Path, writeback: bool) -> None:
     that refreshed its login writes it back, under the same rule as ``close``;
     every stopped one is removed. The start record exists only when that game had
     write-back on, so a game that opted out is never written back."""
-    left: list[tuple[int, Path, int]] = []
-    unknown = 0  # folders without the lock file (an older client's, or cut short)
-    uid = os.getuid()
+    stopped = stopped_games(root, "Codex")
+    left: list[tuple[int, Path]] = []
     try:
-        with os.scandir(root) as entries:
-            for entry in entries:
-                if not entry.name.startswith("game-"):
-                    continue
-                try:
-                    st = entry.stat(follow_symlinks=False)
-                except OSError:
-                    continue
-                if not (stat.S_ISDIR(st.st_mode) and st.st_uid == uid):
-                    continue
-                path = root / entry.name
-                held = _take_if_stopped(path)
-                if held is None:  # its game still runs, or unknown: never touched
-                    if not os.path.lexists(path / GAME_ALIVE):
-                        unknown += 1
-                    continue
-                left.append((-1, path, held))  # listed first: always released
-                mark = _stat_key(path / LOGIN_START)
-                left[-1] = (mark[0] if mark else -1, path, held)
-        if unknown:
-            print(
-                f"aubg: left {unknown} Codex game folder(s) without {GAME_ALIVE} "
-                f"alone in {root} (from an older client or cut short at the start); "
-                "remove them by hand once no older client runs",
-                file=sys.stderr,
-            )
+        for path, _held in stopped:
+            mark = _stat_key(path / LOGIN_START)
+            left.append((mark[0] if mark else -1, path))
         if not left:
             return
         left.sort(key=lambda item: item[0], reverse=True)
         main_login = login_home / LOGIN_FILE
-        starts = [(path, _read_login_start(path)) for _key, path, _held in left]
+        starts = [(path, _read_login_start(path)) for _key, path in left]
         if not any(start for _path, start in starts):
             why = "no start record (write-back was off or it is unreadable)"
         elif not writeback:
@@ -354,10 +329,10 @@ def _recover_left_games(root: Path, login_home: Path, writeback: bool) -> None:
             f"game in {root} ({why})",
             file=sys.stderr,
         )
-        for _key, path, _held in left:
+        for _key, path in left:
             shutil.rmtree(path, ignore_errors=True)
     finally:
-        for _key, _path, held in left:
+        for _path, held in stopped:
             os.close(held)
 
 
@@ -471,13 +446,13 @@ class CodexAdapter(TracedAdapter):
             root = isolation.games_root(Path(games_dir or GAMES_DIR).expanduser())
             private_root(root, tighten=games_dir is None)
             self._games_dir = root
-            if _has_flock():
+            if has_flock():
                 # Each game holds its folder's own lock while it runs, so a
                 # folder whose lock is free was left by a game that was killed.
                 _recover_left_games(root, self._login_home, login_writeback)
             self._dir = Path(tempfile.mkdtemp(prefix="game-", dir=root))
-            if _has_flock():
-                self._alive = _hold_game(self._dir)
+            if has_flock():
+                self._alive = hold_game(self._dir, "Codex")
             self._home = self._dir / "home"
             self._skill_root = self._dir / "skills"
             self._skill_file = self._skill_root / SKILL_NAME / "SKILL.md"
@@ -558,6 +533,8 @@ class CodexAdapter(TracedAdapter):
             self._pending: dict[str, Any] | None = None  # the open item/tool/call
             self._seen = 0  # harness turns already given to Codex
             self._skill_sent = False
+            #: The open turn's last ``error`` notice, for the timeout's text.
+            self._turn_error: str | None = None
             self._usage_total: dict[str, int] = {}
             self._usage_prev: dict[str, int] = {}
             self._samplings = 0  # token reports since the previous act
@@ -1140,6 +1117,7 @@ class CodexAdapter(TracedAdapter):
         thoughts: list[str] = []
         reasoning_kind = ReasoningKind.summary
         texts: list[str] = []
+        self._turn_error = None  # an error before this wait has recovered
         try:
             while True:
                 msg = self._get(deadline)
@@ -1179,6 +1157,11 @@ class CodexAdapter(TracedAdapter):
                         "total"
                     ) or {}
                     self._samplings += 1
+                elif method == "error":
+                    # Codex retries most of these by itself, so a turn that
+                    # runs out of time has only this to say why.
+                    if params.get("turnId") in (None, self._turn_id):
+                        self._turn_error = _error_text(params) or self._turn_error
                 elif method == "turn/completed":
                     turn = params.get("turn") or {}
                     self._turn_id = None
@@ -1188,7 +1171,10 @@ class CodexAdapter(TracedAdapter):
                     return self._turn([], texts, thoughts, t0, reasoning_kind)
         except TimeoutError as exc:
             self._interrupt()
-            raise AdapterError("the model did not answer in time") from exc
+            late = "the model did not answer in time"
+            if self._turn_error:
+                late += f"; Codex's last error: {self._turn_error}"
+            raise AdapterError(late) from exc
 
     def _turn(
         self,
@@ -1270,6 +1256,19 @@ class CodexAdapter(TracedAdapter):
         if self._lock is not None:
             self._lock.close()  # releases the user's Codex game lock
             self._lock = None
+
+
+def _error_text(params: dict[str, Any]) -> str | None:
+    """An ``error`` notice's own words: its message, and the details when it
+    has them."""
+    err = params.get("error")
+    if not isinstance(err, dict):
+        return None
+    said = [err.get("message"), err.get("additionalDetails")]
+    parts = [s.strip() for s in said if isinstance(s, str) and s.strip()]
+    if len(parts) == 2:
+        return f"{parts[0]} ({parts[1]})"
+    return parts[0] if parts else None
 
 
 UNNAMED_LIMIT = "unnamed"
@@ -1481,42 +1480,6 @@ def _account_lock_path() -> Path:
 
     home = Path(pwd.getpwuid(os.getuid()).pw_dir)
     return home / ".cache" / "aubg" / ACCOUNT_LOCK
-
-
-def _has_flock() -> bool:
-    """Windows has no ``fcntl``: a killed game's folder is removed by hand there."""
-    return sys.platform != "win32"
-
-
-def _hold_game(game_dir: Path) -> Any:
-    """Make and hold the game folder's ``GAME_ALIVE`` lock until ``close``. The
-    file gets its name only once it is locked: another game that starts in
-    between never finds it free."""
-    import fcntl  # noqa: PLC0415
-
-    new = game_dir / (GAME_ALIVE + ".new")
-    f = new.open("x")
-    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    new.rename(game_dir / GAME_ALIVE)
-    return f
-
-
-def _take_if_stopped(game_dir: Path) -> int | None:
-    """A descriptor holding the folder's ``GAME_ALIVE`` lock when its game has
-    stopped; None when its game still runs, or when the folder has no such
-    file (unknown, so left alone). The file is never followed as a link."""
-    import fcntl  # noqa: PLC0415
-
-    try:
-        fd = os.open(game_dir / GAME_ALIVE, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except OSError:
-        return None
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        os.close(fd)
-        return None
-    return fd
 
 
 def _take_account_lock() -> Any:

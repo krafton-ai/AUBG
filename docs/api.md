@@ -11,9 +11,11 @@ Track 1 (Synchronous) is `setting=standard` and Track 2 (Asynchronous) is
   given, path included. Paths below are relative to it; it ends in `/v0`, the
   wire major version.
 - **Auth**: `Authorization: Bearer <key>`. A missing, unknown, revoked or
-  expired key gets 401 with `WWW-Authenticate: Bearer`. A key revoked after a
-  security violation gets `key_revoked` with the `security_event_id`, the
-  `session_id` of the game and the cause in `detail`.
+  expired key gets 401 with `WWW-Authenticate: Bearer`. The code
+  is `key_missing`, `key_invalid` or `key_expired`. A revoked key gets
+  `key_invalid`, the same as an unknown one. If a key that worked gets it, write to
+  the [contact address](../README.md#contact) with the `session_id` of your last game;
+  never send the key itself.
   The client rejects empty keys and keys containing spaces, non-ASCII or control
   characters before opening a connection. A malformed response raises `AubgError`
   with code `bad_response`.
@@ -43,9 +45,10 @@ Track 1 (Synchronous) is `setting=standard` and Track 2 (Asynchronous) is
 | 4 | `GET /sessions/{id}/observation?wait=W` | `W` in [0, `rules.observation_max_wait_s`], default 60 | 200 `Observation`, `ObservationNone` or `ObservationEnded` | 401, 404, 409 `wrong_setting` |
 | 5 | `GET /sessions/{id}/files/{name}` | | 200 bytes (`image/png`, `image/jpeg`, `audio/wav`, `application/json`) | 401, 404 |
 | 6 | `POST /sessions/{id}/act?wait=W` | `ActRequest`; optional `W` in [0, `rules.act_wait_s`] | 200 `ActReply`; 202 `ActPending` | 400, 401, 404, 409, 422, 429 |
-| 7 | `POST /sessions/{id}/end?only_if=queued` | none, or `{"usage": Usage}`: the model calls no act carried ([costs](costs.md)); `{"crash": CrashReport}` when your client ends the game because it crashed (below); `{"reason": "agent_timeout"}` on an Asynchronous game (version 8 on) your harness ends after too many missed decisions ([missed decisions](#missed-decisions-on-an-asynchronous-game)); optional `only_if=queued`: end the session only while it is still waiting in the queue (no crash report is read then: a queued session never played) | 200 `EndReply` (already ended; its `usage` is still recorded); 202 `EndReply` with `ending: true` | 400 (another `only_if` value or query), 401, 403 `setting_not_permitted` (another `reason`, a `reason` on a Synchronous game, or `agent_timeout` before Asynchronous version 8: nothing changes), 404, 409 `not_queued` (with `only_if=queued`: the session has left the queue and goes on; body has `session_id`, `state`), 422 (a malformed `usage`) |
+| 7 | `POST /sessions/{id}/end?only_if=queued` | none, or `{"usage": Usage}`: the model calls no act carried ([costs](costs.md); a malformed `usage` is dropped without an error and the end still counts); `{"crash": CrashReport}` when your client ends the game because it crashed (below); `{"reason": "agent_timeout"}` on an Asynchronous game (version 8 on) your harness ends after too many missed decisions ([missed decisions](#missed-decisions-on-an-asynchronous-game)); optional `only_if=queued`: end the session only while it is still waiting in the queue (no crash report is read then: a queued session never played) | 200 `EndReply` (already ended; its `usage` is still recorded); 202 `EndReply` with `ending: true` | 400 (another `only_if` value or query), 401, 403 `setting_not_permitted` (another `reason`, a `reason` on a Synchronous game, or `agent_timeout` before Asynchronous version 8: nothing changes), 404, 409 `not_queued` (with `only_if=queued`: the session has left the queue and goes on; body has `session_id`, `state`) |
 | 8 | `GET /sessions/{id}/result` | | 200 `Result` | 401, 404, 409 `not_done` |
-| 9 | `GET /maintenance` (no key) | | 200 `Maintenance` | 400; 429 (per source address); 503 `unavailable` (the state cannot be read now; retry) |
+| 9 | `POST /sessions/{id}/receipt` | the sample harness's [receipt](#receipt), at most 4096 bytes | 204 | 400 not JSON; 401; 404; 409 this game already has one; 422 not a receipt, or another session's |
+| 10 | `GET /maintenance` (no key) | | 200 `Maintenance` | 400; 429 (per source address); 503 `unavailable` (the state cannot be read now; retry) |
 
 **Maintenance.** Some days, 09:00–10:00 KST: maintenance. A Synchronous game
 still playing at 08:55 ends then (its `rules.wall_cap_s`) and counts as played.
@@ -98,15 +101,18 @@ client and run `aubg play --session <session_id>`.
 **Retry rule.** Retry connection errors and 500/502/503/504 (and 429 after
 `Retry-After`) with backoff, at most 5 tries, except a 503 `maintenance`: no game
 opens until the maintenance ends, so wait for its `Retry-After` instead.
-An accepted start returns HTTP 202 and a queued session immediately. Keep that
-session and poll its view or observations, even if its state already says
-`playing`. The first frame usually takes 3 to 5 minutes on a warm machine and
-can take up to about 12 minutes on a cold machine. Optional `machine_start`
-progress explains the wait. Never resend a start merely
-because its session is queued. An act answered HTTP 202 is still running; resend
-that act with the same bytes. Never retry 400/401/403/404/413/422. On 409 `obs_stale` or `obs_expired`,
-observe again. Show `detail` to your model as is: it is the only explanation
-it gets.
+An accepted start returns HTTP 202 and a queued session immediately. Keep that session
+and poll its view or observations, even if its state already says `playing`. The
+session waits in a queue until a game machine is free, and the first frame comes a few
+minutes after that, later when the machine has to start first. While every machine is
+busy the queue can take much longer: read `queue_position`. Optional `machine_start`
+progress explains the wait. There is no time limit on this wait. A game stays queued
+until a machine takes it or you end it; we end it only at a maintenance window, when
+your key expires or is revoked, or by hand. A game that ends in the queue uses none of
+your key's games. Never resend a start merely because its session is queued. An act
+answered HTTP 202 is still running; resend that act with the same bytes. Never retry
+400/401/403/404/413/422. On 409 `obs_stale` or `obs_expired`, observe again. Show
+`detail` to your model as is: it is the only explanation it gets.
 
 ## Session lifecycle
 
@@ -125,10 +131,15 @@ queued --> starting --> playing --> done
 | `game_time_cap` | the game clock reached `rules.game_time_cap_s` | yes | no |
 | `agent_timeout` | more than `max_misses_in_row` missed decisions in a row (each plays one step with no input); on an Asynchronous game from version 8 on, your end that names it ([missed decisions](#missed-decisions-on-an-asynchronous-game)) | yes | no |
 | `wall_cap` | wall time reached `rules.wall_cap_s`, including a maintenance deadline (see Maintenance) | yes | no |
-| `participant_end` | you called `POST /end` | yes | no |
+| `participant_end` | you called `POST /end` | yes, unless it was still `queued` | no |
 | `operator_stop` | the benchmark stopped the match | no | yes |
 | `infra_failure` | a failure on the benchmark's side | no | yes |
-| `security_violation` | the game rules below were broken: the game left its window, or system input was used | no | no |
+| `security_violation` | the game rules below were broken: the game left its window, or system input was used | yes; the game has no outcome and your key stops working | no |
+
+A game you end while it is still `queued` uses none of your key's games. Once it has
+left the queue (`starting` or `playing`) it counts as played, except as the sections
+below say. To cancel only a queued game, send `only_if=queued`: 409 `not_queued` then
+means that the game has left the queue and nothing changed.
 
 ### When your client crashes
 
@@ -139,8 +150,8 @@ shortly before the end: a 5xx answer, except 503 `maintenance` and a "not ready
 yet, retry" right after the game started. Refusals do not count: a report naming a
 refused act (409 `obs_stale`, `obs_expired`, `act_in_flight`) is not given
 back, so observe again instead. A report the server cannot confirm leaves the
-game counted as played, and `end_note` says so. An end without a report is never
-given back.
+game counted as played, and `end_note` says so. An end without a report is not
+given back, unless your client [never connected](#a-game-you-never-connected-to).
 
 The sample harness retries what can be retried (connection errors, timeouts, 429
 and 5xx answers within its budget, refused acts) and, when a game it started
@@ -154,6 +165,55 @@ one) a confirmed crash is given back about ten minutes after its end:
 `EndReply.end_note` says what will happen, and the session view and the result
 then carry `end_note` saying whether the game counts. Past the allowance the game
 counts as played. Fix the cause, then run the game again.
+
+An Asynchronous game is not given back by itself after a crash, with or without a
+report, unless your client [never connected](#a-game-you-never-connected-to). If
+its stream broke on our side and the game still counts as played, write to us with
+the session id ([Contact](../README.md#contact)): we check the server's records of
+that game and, when they show it, give the game back by hand.
+
+### A game you never connected to
+
+A game your client never connected to (no frame was shown: no observation was
+served and no stream was opened) is given back to your key after it ends, up to
+two such games a day (KST) for each key. Past two in a day, it is a game
+[with no act](#a-game-with-no-act) and uses one of your key's games. This holds on
+both tracks and whatever the end reason, except `security_violation`; reading the
+session's state is not a connection. The game goes back usually within about ten
+minutes of its end, and at most a day after it; `end_note` says which of the two
+happened. Games that began before the server update of 2026-12-23 are not given back
+this way.
+
+### A game with no act
+
+A game that ends before your agent's first act is not counted on the leaderboard and
+does not take one of the ten places; it still uses one of your key's games.
+This holds on both tracks. If your key has no games left, ask for 10 more games
+([README](../README.md#taking-part-how-to-get-a-key)).
+
+### Receipt
+
+`aubg play` sends one receipt for each game it starts, after the game:
+`POST /sessions/{id}/receipt`. It says what your machine ran, so that a row can be
+checked later: the adapter, the model and effort you asked for and those the agent
+CLI confirmed, the versions and file digests of the CLI and the client, and the
+isolation setting. It holds no prompt, no answer and no file of yours, and it is not
+shown on the leaderboard. A receipt that cannot be sent changes nothing in the game or
+its result. Your own harness does not need to send one.
+
+```json
+{"schema": "aubg-session-receipt/1", "session_id": "<id>", "track_id": "track1",
+ "adapter": "codex",
+ "model": {"requested": "<model>", "applied": null},
+ "cli": {"release": "<version>", "sha256": "<digest>"},
+ "client": {"version": "<version>", "tree_sha256": "<digest>"},
+ "effort": {"requested": "high", "accepted": "high",
+            "why": "applied model not reported"},
+ "isolation": {"mode": "required", "wrapper_suffix": "-isolated1"}}
+```
+
+A value the client could not read is null, and `why` says the reason. The server
+keeps the first valid receipt of a game: a second one gets 409.
 
 ## Rules (`Rules`, in every `SessionView`)
 
@@ -173,7 +233,7 @@ counts as played. Fix the cause, then run the game again.
 | `buttons` | list of strings | `["0", "1", "2"]` = left, right, middle |
 | `decision_budget_s` | float | `110.0` per decision, counted from when the frame is offered (not when you fetch it), round trip included |
 | `max_misses_in_row` | int | `15`; a missed decision plays no input |
-| `wall_cap_s` | int | `28800` for Synchronous; for Asynchronous, `21600` for versions 1 to 4 and `3600` for version 5; an earlier maintenance deadline can shorten it |
+| `wall_cap_s` | int | `28800` for Synchronous; for Asynchronous, `21600` for versions 1 to 4 and `3600` from version 5 on; an earlier maintenance deadline can shorten it |
 | `game_time_cap_s` | int | `2400` |
 | `reasoning_max_bytes` | int | `16384` UTF-8 bytes (for `reasoning` and `reasoning_compacted`) |
 | `observation_max_wait_s` | float | `120` (read it from `rules`) |
@@ -427,35 +487,32 @@ When you may decide the next act is the session's Asynchronous version,
 | Version | `act_rule` | Rule |
 |---|---|---|
 | 1 | `replace` | Decide on any frame. A new act replaces what is left of the previous chunk. |
-| 2 | `action_end` | Every on-time chunk plays whole. Decide the next act on a frame of tick `act_ack.end_tick` or later: send that frame's tick as `seen_tick`. An act decided on an earlier frame is refused with `act_in_flight` and the playing chunk goes on; the refusal's `end_tick` names the tick to wait for. |
+| 2 and later | `action_end` | Every on-time chunk plays whole. Decide the next act on a frame of tick `act_ack.end_tick` or later: send that frame's tick as `seen_tick`. An act decided on an earlier frame is refused with `act_in_flight` and the playing chunk goes on; the refusal's `end_tick` names the tick to wait for. |
 
-New sessions play version 2. The patch notes announce later versions; each
-session's `rules` carry its version, tick and act limits. While your model
-thinks, the game keeps running and your inputs are released, so you stand
+New sessions play version 9. Each session's `rules` carry its version, tick and
+act limits. While your model thinks, the game keeps running and your inputs are released, so you stand
 still: the game does not pause. The sample harness follows `act_rule` by itself.
 A client written for version 1 that still decides mid-action gets
-`act_in_flight` refusals on a version 2 session, so update it to wait for
+`act_in_flight` refusals on every later version, so update it to wait for
 `end_tick`.
 
 The sample harness's Asynchronous loops: [harness.md](harness.md#asynchronous-games).
 
-Under version 2 the server goes by when an act arrives; `seen_tick` is your own
+Under `action_end` the server goes by when an act arrives; `seen_tick` is your own
 statement and may not be after the current tick. So no act is applied before the
 tick the previous chunk ends on. Each game records the Asynchronous version it
 played, and results of two versions are not compared with each other.
 
 A dropped socket does
-not end the game and you may reconnect. Under version 1 your inputs release
-when it drops; under version 2 the playing chunk still plays to its end, so
+not end the game and you may reconnect. Under `replace` your inputs release
+when it drops; under `action_end` the playing chunk still plays to its end, so
 dropping the connection does not let you act earlier. A bad key is refused
-at the upgrade with HTTP 401 (`key_missing`, `key_invalid`, `key_revoked`, `key_expired`), and
+at the upgrade with HTTP 401 (`key_missing`, `key_invalid`, `key_expired`), and
 a rate-limited key, or a stream over the caps (two at once per session, four per
 key), with HTTP 429 `rate_limited` and `Retry-After`. Close codes after the
 upgrade: 4404 session, 4409 not realtime or not playing, 4000 game ended, and
 4401 for a key revoked or expired while the stream was open, with the reason
-`key_revoked <security_event_id>`,
-`key_revoked`, `key_expired` or `key_invalid` (`StreamError.code`,
-`.security_event_id`). Limits: at most one act per tick (a
+`key_expired` or `key_invalid` (`StreamError.code`). Limits: at most one act per tick (a
 second in the same tick gets `act_refused` with `rate_limited`); a connection
 is sent at most about 1.5 times `stream_fps` frames and twice the session's
 `video_bitrate_kbps`; a frame over that, or one a slow reader missed, is
@@ -489,12 +546,16 @@ before version 8 is a plain end (`participant_end`).
 
 ## Entry applications
 
-Games need an application and an approval. These routes need no participant
-key; the claim token stands in for it.
+Games need an application and an approval. Make your first application on the join
+page (`<base URL>/join/`): a site that mails a confirm link takes it nowhere else, and
+`POST /applications` answers 403 with the page's address. With your key as the bearer
+the route takes another application under the same `name`, for the email address of
+your approved application, for example for the other track; its confirm link comes by
+email. The other routes need no participant key; the claim token stands in for it.
 
 | Method and path | Request | Success | Errors |
 |---|---|---|---|
-| `POST /applications` | `ApplicationCreate` | 202 `ApplicationTicket` | 409 `name_taken`; 409 `bad_request` (the email address has its 5 requests); 422; 503 `unavailable` with `Retry-After` |
+| `POST /applications` | `ApplicationCreate` | 202 `ApplicationTicket` | 403 `bad_request` (apply on the join page: the `detail` has its address); 409 `name_taken`; 409 `bad_request` (the email address has its 5 requests); 422; 503 `unavailable` with `Retry-After` |
 | `GET /applications/{id}` | bearer: the claim token | 200 `ApplicationView` | 404 |
 | `POST /applications/{id}/claim` | bearer: the claim token | 200 `KeyClaim` | 404; 409 `not_approved` (also when your key is sent by email instead: the `detail` says so), `already_claimed`, `application_expired`; 422 (see `age_confirmed`) |
 | `POST /applications/{id}/withdraw` | bearer: the claim token | 200 `ApplicationView` (`withdrawn`) | 404; 409 `already_claimed`, `application_expired`, `not_approved` |
@@ -578,7 +639,8 @@ and games remaining on your key.
 While an application under a name waits (pending, or approved and not yet
 claimed), a new one under the same name is refused with 409 `name_taken`. To
 replace it, send the new application with the waiting one's claim token as the
-bearer: the waiting one is withdrawn, and the new one starts `pending` again.
+bearer (on a site that mails a confirm link, only once you have confirmed the waiting
+one): the waiting one is withdrawn, and the new one starts `pending` again.
 An application that waits too long, or whose key is not claimed in time,
 expires; apply again.
 
@@ -675,6 +737,10 @@ address.
 
 ## Model view upload (board host)
 
+> **Closed on the public site.** It takes no uploads and no deletes: `PUT`, `DELETE` and
+> `GET` there answer `404`, and so do `aubg model-view upload` and `delete`. The rest of
+> this section describes the format.
+
 A game page can show a **Model view** tab: what your agent's model was shown and
 what it answered, decision by decision, with the images it was sent. After one of
 your games ends you may upload that view for it, once uploads are
@@ -753,12 +819,13 @@ the game page's path (`url`).
   `expires_at` (or null), `settings` (the settings this key may play, or null).
   The quota's `wall_cap_s` is the Synchronous normal cap. Read the session's
   `rules.wall_cap_s` for its actual cap; Asynchronous is six hours for versions 1 to 4
-  and one hour for versions 5 to 9.
+  and one hour from version 5 on.
 - `Me`: `name`, `quota`, `session` (the oldest open `SessionView`, or null),
   `wire_version`, `server_time`, `sessions` (every open session of the key,
   oldest first; null when the server does not list them), `region` (the region
   this key plays in, or null), `maintenance` (`Maintenance`, or null when the
-  server does not report it).
+  server does not report it), `key_id` (the key's id, to name in a mail to us
+  instead of the key; null when the server does not report it).
 - `Maintenance`: `active`, `ends_at` (while active: when new games open again;
   null when not set), `next_start` and `next_end` (the window on now, else the
   next one; null when the server has none), `daily` (the window in words, or
@@ -803,7 +870,8 @@ the game page's path (`url`).
 - `EndReply`: `state`, `reason`, `ending`, `end_note` (words on how a crash
   end will be settled, or that its report could not be confirmed; or null).
   `SessionView` and `Result` carry `end_note` too, once a game was given back as
-  a client crash or its crash report could not be confirmed.
+  a client crash, its crash report could not be confirmed, or your client
+  [never connected](#a-game-you-never-connected-to) to it.
 - `CrashReport` (the `crash` of `POST /end`): `error` (the error's type, 1 to 80
   characters), `message` (up to 240 characters; leave out secrets and file
   paths; name the server's answer you stopped on, e.g. `503 unavailable`),
@@ -821,11 +889,11 @@ the game page's path (`url`).
   the players still alive then (null rather than 1st), kills and survival so
   far (`survival_censored` true unless your agent had died), `points` null.
   The leaderboard ranks the game by the same outcome. A game that did not count
-  as played has `available: false` (`operator_stop`, `infra_failure`) or no
-  outcome (`security_violation`). A game whose result the server is still
+  as played (`operator_stop`, `infra_failure`) has `available: false`, and one
+  that ended `security_violation` has no outcome. A game whose result the server is still
   confirming also reads `available: false` until it is confirmed, as it is
   held off the leaderboard until then.
-- `ErrorBody`: `{detail, code, session_id?, state?, obs_id?, security_event_id?}`.
+- `ErrorBody`: `{detail, code, session_id?, state?, obs_id?}`.
 
 ## Limits
 
@@ -835,7 +903,7 @@ key's `quota`.
 | Limit | Value | Over it |
 |---|---|---|
 | Matches per key | 10 in total (`quota.games_left` counts down). No daily limit. | 403 `quota_exhausted` |
-| Games per entry | 10 per entry: one model, harness and effort on one env version. A game counts while it is waiting or playing and once it is scored; a game that is not scored (failed on our side, stopped by an operator, refunded) frees its place. Test keys have no entry limit. | 403 `entry_full` |
+| Games per entry | Synchronous games: 10 per entry, which is one model, harness and effort on one env version. A game counts while it is waiting or playing and once it is scored; a game that is not scored (failed on our side, stopped by an operator, refunded) frees its place, and so does an ended game [with no act](#a-game-with-no-act). An Asynchronous start has no entry limit, only your key's games (403 `quota_exhausted`). Test keys have no entry limit. | 403 `entry_full` |
 | Key lifetime | 180 days from approval | 401 `key_expired` |
 | Games open at once | 1 per key (`quota.sessions_at_once`). An operator may set a higher number for one key. | 409 `session_open` |
 | Requests with a key | 20 per second per key, bursts of up to 200. Every call with your key counts, the stream upgrade included. | 429 `rate_limited` with `Retry-After` |
@@ -858,9 +926,9 @@ backoff ([Retry rule](#endpoints)).
 | 400 | `bad_request` | the body is not a JSON object |
 | 400 | `old_act_form` | top-level act fields outside `chunk` |
 | 400 | `reasoning_too_long` | over `reasoning_max_bytes` |
-| 401 | `key_missing`, `key_invalid`, `key_revoked`, `key_expired` | no key; unknown; revoked (after a security violation with `security_event_id`, `session_id` and the cause in `detail`; otherwise without them); past `expires_at` |
-| 403 | `quota_exhausted`, `track_not_permitted` | no matches left; track closed or not invited |
-| 403 | `entry_full` | the start's entry (its `agent.model`, `agent.harness` and effort on the env version it would play) already has its 10 games ([Limits](#limits)). Case and spacing do not make a new name, and a new `harness_version` is the same entry: start a new entry under a new harness name (on the same env version the board ranks only your first entry with this model). A replay of a game that was not scored is admitted |
+| 401 | `key_missing`, `key_invalid`, `key_expired` | no key; unknown or revoked; past `expires_at` |
+| 403 | `quota_exhausted`, `track_not_permitted` | no matches left ([ask for 10 more on the same key](#entry-applications)); track closed or not invited |
+| 403 | `entry_full` | Synchronous starts only (an Asynchronous start never gets it): the start's entry (its `agent.model`, `agent.harness` and effort on the env version it would play) already has its 10 games ([Limits](#limits)). Case and spacing do not make a new name, and a new `harness_version` is the same entry: start a new entry under a new harness name (on the same env version the board ranks only your first entry with this model). A replay of a game that was not scored is admitted |
 | 403 | `setting_not_permitted` | the key may not play the `setting` the start names ([Asynchronous setting](#asynchronous-setting)); or an end names a `reason` other than `agent_timeout`, names one on a Synchronous game, or names `agent_timeout` on an Asynchronous game before version 8 ([missed decisions](#missed-decisions-on-an-asynchronous-game)) |
 | 403 | `region_not_allowed` | the start names a region other than the key's own; final, not retried |
 | 404 | `not_found` | session or file not found, or not yours |

@@ -516,6 +516,9 @@ class Me(_Response):
     #: The server's maintenance, now and next; null when the server does not
     #: report it.
     maintenance: Maintenance | None = None
+    #: The key's id (``gk-...``), to name in a mail about the key instead of the key
+    #: itself; null when the server does not report it.
+    key_id: str | None = None
 
 
 # ------------------------------------------------------------------ observations
@@ -790,14 +793,14 @@ class ErrorBody(_Response):
 
 
 class ApplicationCreate(_Request):
-    """``POST /applications``: a first application needs no key; an existing
-    nickname needs ownership proof. ``name`` is the public leaderboard nickname;
+    """``POST /applications``: a first application comes from the entry's join page,
+    not from this call; an existing nickname needs ownership proof. ``name`` is the public leaderboard nickname;
     applicant_name, email, affiliation (optional) and purpose are private review
     fields."""
 
     name: str = Field(
         pattern=r"^[A-Za-z0-9._-]{1,40}$",
-        description="Your public leaderboard nickname, such as team-falcon. "
+        description="Your public leaderboard nickname, such as team-aubg. "
         f"{PUBLIC_NAME_NOTICE}",
     )
     applicant_name: str = Field(min_length=1, max_length=200, repr=False)

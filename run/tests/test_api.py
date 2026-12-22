@@ -380,7 +380,7 @@ def test_key_is_redacted_from_error_text():
 
 
 def test_a_key_invalid_answer_says_a_key_works_only_at_its_own_address():
-    """aubg #323: one region's key sent to another region's address reads as not
+    """One region's key sent to another region's address reads as not
     valid, the same words as a wrong key, so the printed error names the cause."""
 
     def handle(request: httpx.Request) -> httpx.Response:

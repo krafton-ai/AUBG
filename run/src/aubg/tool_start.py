@@ -24,7 +24,8 @@ TOOL_START_WAIT_S = 45.0
 #: What the agent is told when its game machine is still starting.
 WAKING_NEXT = (
     "Nothing was created yet. Call the same start again in about 20 s: the same "
-    "client_token is kept for you. A stopped game machine takes about 12 min."
+    "client_token is kept for you. A stopped game machine takes about 12 min to "
+    "start; the game can wait in the queue after that."
 )
 
 

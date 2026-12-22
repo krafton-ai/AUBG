@@ -36,6 +36,16 @@ from aubg.adapters.base import AdapterError, ToolResult
 
 #: The MCP server the harness's tools are on.
 MCP_SERVER = "aubg"
+#: In each game's folder (Linux and macOS): held by the game until ``close``, and
+#: dropped by the kernel when the game's process dies, so a folder is finished by
+#: a later game only when its own game has stopped. It holds the agent's name:
+#: under ``AUBG_AGENT_ISOLATION=required`` all agents share one games folder, and
+#: each finishes only its own. An empty one is Codex's, the first agent to have it.
+GAME_ALIVE = "alive.lock"
+#: In each game's folder (``claude-code``, ``antigravity``): the login folder the
+#: login came from and when that login expires, nothing of the login itself, so a
+#: game killed before ``close`` can be finished.
+LOGIN_START = "login-start.json"
 
 
 def _omitted(data: str) -> str:
@@ -157,6 +167,143 @@ def private_root(root: Path, *, tighten: bool) -> None:
         st = root.stat()
         if st.st_uid == os.getuid() and st.st_mode & 0o077:
             root.chmod(0o700)
+
+
+def has_flock() -> bool:
+    """Windows has no ``fcntl``: a killed game's folder is removed by hand there."""
+    return sys.platform != "win32"
+
+
+def hold_game(game_dir: Path, agent: str) -> Any:
+    """Make and hold the game folder's ``GAME_ALIVE`` lock until ``close``. The
+    file gets its name only once it is locked and names its ``agent``: another
+    game that starts in between never finds it free or without an owner."""
+    import fcntl  # noqa: PLC0415
+
+    new = game_dir / (GAME_ALIVE + ".new")
+    f = new.open("x")
+    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    f.write(agent)
+    f.flush()
+    new.rename(game_dir / GAME_ALIVE)
+    return f
+
+
+def take_if_stopped(game_dir: Path) -> int | None:
+    """A descriptor holding the folder's ``GAME_ALIVE`` lock when its game has
+    stopped; None when its game still runs, or when the folder has no such
+    regular file (unknown, so left alone). It is never followed as a link."""
+    import fcntl  # noqa: PLC0415
+
+    try:
+        fd = os.open(
+            game_dir / GAME_ALIVE,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+        )
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def stopped_games(root: Path, agent: str) -> list[tuple[Path, int]]:
+    """The folders in ``root`` whose ``agent`` game was killed before ``close``, each with
+    the descriptor that holds its lock (the caller closes it). Only real folders
+    named ``game-*`` owned by this user, by their exact path from the listing;
+    links are never followed. A folder whose game still runs, that is another
+    agent's, or that has no ``GAME_ALIVE`` file is left alone; the last kind is
+    said on stderr."""
+    left: list[tuple[Path, int]] = []
+    unknown = 0  # folders without the lock file (an older client's, or cut short)
+    uid = os.getuid()
+    try:
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if not entry.name.startswith("game-"):
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if not (stat.S_ISDIR(st.st_mode) and st.st_uid == uid):
+                    continue
+                path = root / entry.name
+                held = take_if_stopped(path)
+                if held is not None:
+                    left.append((path, held))
+                    owner = os.pread(held, 64, 0).decode("utf-8", "replace")
+                    if (owner or "Codex") != agent:
+                        os.close(left.pop()[1])
+                elif not os.path.lexists(path / GAME_ALIVE):
+                    unknown += 1
+        if unknown:
+            print(
+                f"aubg: left {unknown} {agent} game folder(s) without {GAME_ALIVE} "
+                f"alone in {root} (from an older client or cut short at the start); "
+                "remove them by hand once no older client runs",
+                file=sys.stderr,
+            )
+    except BaseException:
+        for _path, held in left:
+            os.close(held)
+        raise
+    return left
+
+
+def note_login(game_dir: Path, login_home: Path, expires: float) -> None:
+    """Write the game's ``LOGIN_START`` record."""
+    record = {"login_home": str(login_home.resolve()), "expires": expires}
+    write_private(game_dir / LOGIN_START, json.dumps(record))
+
+
+def finish_left_games(
+    root: Path,
+    agent: str,
+    login_copy: str,
+    copy_login_back: Callable[[Path, Path, float], bool],
+) -> None:
+    """Finish this user's games of ``agent`` that were killed before ``close``.
+    A login one of them refreshed goes back to the login folder it came from,
+    which may not be the new game's, and only while that folder still has the
+    login the game began with: a later sign-in, perhaps to another account, is
+    never replaced (``copy_login_back`` with the game's folder, that login folder
+    and when the login copied in expires). The copy written last (``login_copy``,
+    its path in a game's folder) goes first. Each folder, which holds a copy of
+    the login, is removed."""
+
+    def written(left: tuple[Path, int]) -> int:
+        try:
+            return (left[0] / login_copy).lstat().st_mtime_ns
+        except OSError:
+            return 0
+
+    left = stopped_games(root, agent)
+    try:
+        left.sort(key=written, reverse=True)
+        for path, _held in left:
+            why = "no newer login in it, or its login folder has another one by now"
+            try:
+                start = json.loads((path / LOGIN_START).read_text("utf-8"))
+                home, expires = Path(start["login_home"]), float(start["expires"])
+                if copy_login_back(path, home, expires):
+                    why = f"its refreshed login was copied back to {home}"
+            except (OSError, ValueError, TypeError, KeyError) as e:
+                why = f"its login was not copied back: {type(e).__name__}"
+            shutil.rmtree(path, ignore_errors=True)
+            print(
+                f"aubg: removed the {agent} game folder {path}, left by a stopped "
+                f"game ({why})",
+                file=sys.stderr,
+            )
+    finally:
+        for _path, held in left:
+            os.close(held)
 
 
 def require_program(binary: str, name: str, env: str) -> None:

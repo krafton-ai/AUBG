@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import signal
+import subprocess
 import sys
 from pathlib import Path
 
@@ -449,6 +451,7 @@ def test_doctor_with_key(monkeypatch, client, capsys):
     assert code == 0
     assert report["me"]["wire_compatible"] is True
     assert report["me"]["games_left"] == 3
+    assert report["me"]["key_id"] == "gk-se-test"
     assert "clock_skew_s" in report["me"]
 
 
@@ -591,7 +594,7 @@ def test_doctor_shows_why_a_key_was_revoked(monkeypatch, make_client, capsys):
 
 
 def test_a_key_invalid_refusal_prints_the_address_hint(make_client, tmp_path, capsys):
-    # aubg #323: a key works only at the address that issued it.
+    # A key works only at the address that issued it.
     body = {"code": "key_invalid", "detail": "the participant key is not valid"}
     client = make_client(_Refusing(body))
     code = main(["--runs-dir", str(tmp_path), "me"], client_factory=lambda args: client)
@@ -679,7 +682,8 @@ def test_play_says_to_keep_the_process_running(client, capsys, tmp_path):
     args = ["--runs-dir", str(tmp_path), "play", "--adapter", "scripted"]
     assert main(args, client_factory=lambda _: client) == 0
     err = capsys.readouterr().err
-    assert "takes 3 to 12 minutes. Keep this process running" in err
+    assert "The first frame takes minutes, and longer while every" in err
+    assert "your place in the queue is shown here. Keep this process running" in err
     assert "keep the computer awake" in err and "aubg play --detach" in err
 
 
@@ -720,6 +724,55 @@ def test_play_detach_starts_its_own_session_with_a_log(
         assert Path(out["log"]).parent == tmp_path / "play-logs"
     else:
         assert code == exits and "no Codex login" in got.err and not got.out
+
+
+def test_play_detach_keeps_stdout_one_json_object_when_the_process_ends_early(
+    monkeypatch, capsys, tmp_path
+):
+    error = json.dumps({"error": {"code": "not_found"}}, indent=2)
+
+    class Proc:
+        pid = 4321
+
+        def __init__(self, argv, **kwargs):
+            kwargs["stdout"].write(f"aubg: a note\n{error}\n".encode())
+
+        def wait(self, timeout):
+            return 1
+
+    monkeypatch.setattr(cli.subprocess, "Popen", Proc)
+    monkeypatch.delenv(cli.DETACHED_ENV, raising=False)
+    args = ["--runs-dir", str(tmp_path), "play", "--adapter", "scripted", "--detach"]
+    assert main(args, client_factory=lambda _: None) == 1
+    got = capsys.readouterr()
+    first, said = got.err.split("\n", 1)
+    (log,) = (tmp_path / "play-logs").iterdir()
+    assert first.startswith("aubg: started in the background (pid ")
+    assert first.endswith(f"log: {log}")
+    assert said == "aubg: a note\n" and got.out == error + "\n"
+
+
+def test_play_detach_runs_the_real_client(tmp_path):
+    # No stand-in: with no server address the detached client itself ends, saying why.
+    kept = {k: v for k, v in os.environ.items() if not k.startswith("AUBG_")}
+    # A longer watch than the client's 5 s: a cold start on a busy machine takes long.
+    run = (
+        "import sys; from aubg import cli; cli.DETACH_WATCH_S = 50.0;"
+        " sys.exit(cli.main(sys.argv[1:]))"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", run, "--runs-dir", str(tmp_path)]
+        + ["play", "--adapter", "scripted", "--detach"],
+        env={**kept, "HOME": str(tmp_path), "USERPROFILE": str(tmp_path)},
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    (log,) = (tmp_path / "play-logs").iterdir()
+    assert done.returncode == 1 and not done.stdout
+    assert "AUBG_BASE_URL" in log.read_text() and "AUBG_BASE_URL" in done.stderr
 
 
 def test_the_detached_process_plays_the_game_itself(

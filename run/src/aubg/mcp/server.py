@@ -69,8 +69,10 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
     "start_match": (
         "Start a match (or rejoin the one this key already has open). Returns "
         "session_id, state, queue_position and optional machine_start progress. "
-        "Starts queue immediately; poll status or observe on that session while "
-        "a machine starts (a cold start can take about 12 minutes). Pass the "
+        "Starts queue immediately; poll status or observe on that session until "
+        "the first frame. queue_position is its place in the queue, which can be long "
+        "while every machine is busy; a machine's own cold start can take about "
+        "12 minutes. Pass the "
         "same client_token again to get the same session back."
     ),
     "status": (
@@ -635,7 +637,7 @@ def build_server(ctx: ToolContext) -> Any:
         track: Annotated[
             Literal["t1", "t2"],
             Field(
-                description="Legacy wire value: t1 is Track 1 Paused here; t2 is Track 3 Ladder (not open to participants yet; it plays setting=standard). Track 2 Real-time uses the streaming client with setting=realtime."
+                description="Keep the default. t1 is the Synchronous track here; t2 is the Ladder (not open to participants yet). The Asynchronous track is not played over MCP: use `aubg play --setting realtime`."
             ),
         ] = "t1",
         model: Annotated[

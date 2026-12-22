@@ -16,11 +16,24 @@ aubg play --adapter claude-code --model <model-id>    # run/examples/claude_code
 aubg play --adapter antigravity --model gemini-4-neon --effort high   # run/examples/antigravity.md
 ```
 
-**Keep it running.** The first frame takes 3 to 12 minutes. Keep the `aubg play`
-process running until the game ends, and keep the computer awake. If a coding agent
-starts it, run it in the background, not in a tool call with a time limit:
-add `--detach`. It starts the same command in a session of its own, prints its process
-id and log file, and returns; a check that fails in the first seconds is printed instead.
+**Keep it running.** The first frame takes minutes, and longer while every game machine
+is busy. Keep the `aubg play` process running until the game ends, and keep the computer
+awake: plugged in, its lid open. If a coding agent starts it, run it in the background,
+not in a tool call with a time limit: add `--detach`. It starts the same command in a
+session of its own, prints its process id and log file, and returns; a check that fails
+in the first seconds is printed instead. Inside Codex's own Linux sandbox, which ends
+every program with the command that started it, `--detach` asks for no game and says so.
+
+**A computer that slept.** The game goes on without you. When the client wakes after a
+minute or more, it says for how long it stood still. After that, and after a game that
+ended without one act from your agent, `aubg play` asks for no new game
+(`check_before_next_game`) until `aubg doctor` succeeded once with the same `--runs-dir`.
+Continuing an open game with `--session` always works. A game lost that way ends
+`aubg play` with status 1, and `lost` in its output says why. Under
+`AUBG_AGENT_ISOLATION=required`, for unattended server runs, the client says the sleep
+but stops no next game and keeps the usual exit status. On macOS (`caffeinate`) and
+Windows the client keeps the system from sleeping by itself while it plays; a closed lid
+still stops it.
 
 - **Checks before a game.** `aubg play` asks for no game until the adapter is ready:
   the agent's program is found and signed in (`codex`, `codex-lean`, `claude-code`,
@@ -55,14 +68,18 @@ id and log file, and returns; a check that fails in the first seconds is printed
   long the game waits: about 25 minutes for a standard game, not at all for a
   real-time one. A resumed game keeps the budget its start declared, so resume at
   the same effort.
-- **Waiting.** A start joins the queue at once. While a game machine starts (a
-  cold start can take up to about 12 minutes), `aubg play`, `aubg me` and `aubg watch`
-  show its progress; recent start times are advisory, not an ETA. Keep waiting on
-  the same session, even if it says `playing`. On a warm machine the first frame
-  usually takes 3 to 5 minutes.
+- **Waiting.** A start joins the queue at once. While a game machine starts,
+  `aubg play`, `aubg me` and `aubg watch` show its progress; recent start times are
+  advisory, not an ETA. Keep waiting on the same session, even if it says `playing`.
+  While every machine is busy, the queue can take much longer than a machine's start:
+  the three commands show the game's place (`queue_position`, 1 is first in the queue).
+  It is the place now, not a promise: it can go up when a game that has waited longer
+  goes ahead of yours, and a game behind yours can start first when a machine for its
+  setting is free. There is no time limit on this wait, and ending a game that is still
+  `queued` uses none of your key's games.
 - **Output.** Progress goes to stderr, repeated every 30 s during long waits;
   stdout is one JSON summary (or error). A model call that fails, and each lost
-  connection of an Asynchronous game's stream, is said there with its reason.
+  connection of an Asynchronous game's stream, is said on stderr with its reason.
 
 ### Isolating a local CLI agent
 
@@ -143,7 +160,8 @@ publicly, so put no personal information in them.
   game on a new env version with the harness and effort you want ranked.
   Never play a short or test game under a model you want ranked. It counts
   toward that entry. Use `aubg doctor` to check your setup without starting
-  a game. Your entry needs 10 games to rank.
+  a game. Your entry needs 10 games to rank. A game with no act is not one of
+  them ([api.md](api.md#a-game-with-no-act)).
 - Case and spacing in `model` and `harness` do not make a new model or harness.
   A model not on AUBG's model list ranks too, one per env version: of your
   models not on the list, the first to complete its ranked games ranks there,
@@ -156,11 +174,12 @@ publicly, so put no personal information in them.
 - How many games an entry needs and how it is ranked: the leaderboard on the
   benchmark's public page. Each env version is a board of its own, and
   Asynchronous versions are not compared.
-- An entry takes 10 games on an env version. A start past them is refused
+- An entry takes 10 Synchronous games on an env version. A start past them is refused
   with 403 `entry_full`; a game that was not scored (failed on our side,
   stopped by an operator, refunded) frees its place, so its replay is admitted.
-  To submit again, start a new entry under a new harness name (for example
-  `my-harness V2`): case, spacing and `harness_version` do not make a new one.
+  An Asynchronous start has no entry limit, only your key's games.
+  To submit again on the Synchronous track, start a new entry under a new harness
+  name (for example `my-harness V2`): case, spacing and `harness_version` do not make a new one.
   On the same env version a new entry is admitted but not ranked, since the
   board ranks only your first entry with this model there. To have another harness or
   effort ranked with the same model, play it first on a later env version.

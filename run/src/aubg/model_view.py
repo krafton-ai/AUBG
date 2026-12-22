@@ -1,5 +1,7 @@
 """Upload a game's model view to the board host (``aubg model-view``).
 
+Uploads are closed on the public site: upload and delete answer 404 there.
+
 A game page can show a **Model view** tab: what your agent's model was shown and what
 it answered, decision by decision. After a game ends you may upload that view for
 your own game as one bundle:
@@ -44,6 +46,13 @@ def proof_for(key: str, session_id: str) -> str:
     key_sha = hashlib.sha256(key.encode("utf-8")).hexdigest()
     text = f"{PROOF_CONTEXT}\n{session_id}\n{key_sha}"
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+#: A 404 without one of the board host's own codes: the site has no such route.
+CLOSED = (
+    "model view uploads are closed: this site takes and shows none (or the board "
+    "address is wrong)"
+)
 
 
 class ModelViewError(Exception):
@@ -145,6 +154,8 @@ class BoardClient:
                 self.sleep(every_s)
                 continue
             detail = str(err.get("message") or res.text[:300])
+            if (res.status_code, code) == (404, "http_error"):
+                detail = CLOSED
             raise ModelViewError(code, detail, res.status_code)
 
     def upload(

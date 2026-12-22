@@ -24,6 +24,7 @@ from typing import Any
 import httpx
 
 from aubg import __version__
+from aubg.api import new_http
 from aubg.wire.models import Region
 
 ENV_URLS = "AUBG_PING_URLS"
@@ -85,7 +86,7 @@ def measure(
     reuse it and measure about one network round trip each.
     """
     own = http is None
-    client = http or httpx.Client(headers={"User-Agent": f"aubg/{__version__}"})
+    client = http or new_http(headers={"User-Agent": f"aubg/{__version__}"})
     out: dict[str, dict[str, Any]] = {}
     try:
         for name, url in urls.items():

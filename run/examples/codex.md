@@ -15,10 +15,14 @@ aubg doctor --adapter codex          # finds Codex and its login; starts no game
 aubg play --adapter codex --model <model-id> --effort high
 ```
 
-**Keep it running.** The first frame takes 3 to 12 minutes. Keep the `aubg play`
-process running until the game ends, and keep the computer awake. If a coding agent
-starts it, run it in the background, not in a tool call with a time limit:
-add `--detach`, which prints the log file to read.
+**Keep it running.** The first frame takes minutes, and longer while every game machine
+is busy. Keep the `aubg play` process running until the game ends, and keep the computer
+awake: plugged in, its lid open. If a coding agent starts it, add `--detach`: it runs on
+in the background and prints the log file to read.
+Codex's own Linux sandbox ends every program with the command that started it, so there
+`--detach` asks for no game: start it in your own terminal, or without the sandbox.
+After a game lost to a sleeping computer, `aubg play` asks for the next one only once you
+ran `aubg doctor`.
 
 It needs the Codex CLI with `codex app-server` on `PATH` (or set `CODEX_BIN`) and
 a login stored in a file in `$CODEX_HOME` (or `~/.codex`). A login that Codex keeps in

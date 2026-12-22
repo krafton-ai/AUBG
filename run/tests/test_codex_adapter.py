@@ -1417,7 +1417,7 @@ def test_only_the_newest_killed_game_may_write_back(tmp_path, monkeypatch):
         json.dumps({"main": [0, 0, 0], "game": [0, 0, 0]})
     )
     os.utime(stale / codex_mod.LOGIN_START, ns=(1, 1))
-    (stale / codex_mod.GAME_ALIVE).touch()  # its game has stopped: lock free
+    (stale / agent_cli.GAME_ALIVE).touch()  # its game has stopped: lock free
     newer = json.dumps({"newest": 1})
     _refresh(second._home / codex_mod.LOGIN_FILE, newer)
     _next_game(tmp_path).close()
@@ -1484,15 +1484,16 @@ def test_a_game_folder_is_never_seen_with_a_free_lock(tmp_path, monkeypatch):
     seen: list[bool] = []
 
     def flock(f, how):
-        seen.append((tmp_path / codex_mod.GAME_ALIVE).exists())
+        seen.append((tmp_path / agent_cli.GAME_ALIVE).exists())
         return real(f, how)
 
     monkeypatch.setattr(fcntl, "flock", flock)
-    held = codex_mod._hold_game(tmp_path)
+    held = agent_cli.hold_game(tmp_path, "Codex")
     assert seen == [False]
-    assert codex_mod._take_if_stopped(tmp_path) is None
+    assert agent_cli.take_if_stopped(tmp_path) is None
+    assert (tmp_path / agent_cli.GAME_ALIVE).read_text() == "Codex"
     held.close()
-    fd = codex_mod._take_if_stopped(tmp_path)
+    fd = agent_cli.take_if_stopped(tmp_path)
     assert fd is not None
     os.close(fd)
 
@@ -1928,3 +1929,46 @@ def test_a_reader_that_fails_still_ends_the_wait(tmp_path, monkeypatch):
         with pytest.raises(UnicodeDecodeError):
             adapter._read()
         assert adapter._inbox.get_nowait() is None
+
+
+def _late(adapter, monkeypatch, *notices) -> str:
+    """The error of an open turn that gets *notices* and never answers."""
+    monkeypatch.setattr(adapter, "_interrupt", lambda: None)
+    adapter._turn_id = "turn-2"
+    for turn, message, details in notices:
+        error = {"message": message, "additionalDetails": details}
+        params = {"error": error, "willRetry": True, "turnId": turn}
+        adapter._inbox.put({"method": "error", "params": params})
+    with pytest.raises(AdapterError) as err:
+        adapter._until_call_or_end(0.05)
+    return str(err.value)
+
+
+def test_a_timeout_names_codexs_own_last_error(tmp_path, monkeypatch):
+    with contextlib.closing(_adapter(tmp_path)) as adapter:
+        said = _late(
+            adapter,
+            monkeypatch,
+            ("turn-2", "Reconnecting... 1/5", "stream disconnected"),
+            ("turn-2", "Reconnecting... 2/5", "connection refused"),
+        )
+    assert said == (
+        "the model did not answer in time; Codex's last error: "
+        "Reconnecting... 2/5 (connection refused)"
+    )
+
+
+def test_a_timeout_leaves_out_an_error_codex_recovered_from(tmp_path, monkeypatch):
+    """One Codex turn spans many decisions; an error before this wait is over."""
+    with contextlib.closing(_adapter(tmp_path)) as adapter:
+        said = _late(adapter, monkeypatch, ("turn-2", "Reconnecting... 2/5", None))
+        assert said.endswith("; Codex's last error: Reconnecting... 2/5")
+        assert _late(adapter, monkeypatch) == "the model did not answer in time"
+
+
+def test_a_timeout_leaves_out_another_turns_error(tmp_path, monkeypatch):
+    with contextlib.closing(_adapter(tmp_path)) as adapter:
+        said = _late(adapter, monkeypatch, ("turn-1", "overloaded", None))
+        assert said == "the model did not answer in time"
+        said = _late(adapter, monkeypatch, ("turn-2", "overloaded", None))
+        assert said.endswith("; Codex's last error: overloaded")

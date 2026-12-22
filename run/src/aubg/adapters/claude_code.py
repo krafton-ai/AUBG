@@ -77,7 +77,11 @@ from aubg.adapters.agent_cli import (
     TraceLog,
     bwrap,
     existing,
+    finish_left_games,
+    has_flock,
+    hold_game,
     install_root,
+    note_login,
     popen,
     private_root,
     read_private,
@@ -211,6 +215,37 @@ def _is_subscription(sign_in: dict[str, Any]) -> bool:
     return not isinstance(scopes, list) or SUBSCRIPTION_SCOPE in scopes
 
 
+def _login_back(
+    home: Path, login_home: Path, at_start: float, *, unchanged: bool = False
+) -> bool:
+    """A sign-in Claude Code refreshed during the game (``home``) replaces the
+    one in the login folder; the rest of that file is kept, and the older file is
+    kept beside it as ``.credentials.json.bak-aubg``. ``at_start``: when the
+    sign-in copied into the game expires. ``unchanged``: only while the login
+    folder still has that sign-in. True when it was replaced."""
+    main_login = login_home / LOGIN_FILE
+    # One read of each file: Claude Code may refresh its sign-in while this
+    # runs, and the sign-in copied back must be the one compared.
+    refreshed = _sign_in(home / LOGIN_FILE, home)
+    try:
+        data = json.loads(main_login.read_text("utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    now = _expires_at(data.get(LOGIN_KEY))
+    if unchanged and not 0 < now == at_start:
+        return False
+    if refreshed is None or _expires_at(refreshed) <= max(at_start, now):
+        return False
+    if main_login.exists():
+        shutil.copyfile(main_login, main_login.with_name(LOGIN_FILE + ".bak-aubg"))
+        main_login.with_name(LOGIN_FILE + ".bak-aubg").chmod(0o600)
+    data[LOGIN_KEY] = refreshed
+    write_private(main_login, json.dumps(data))
+    return True
+
+
 class ClaudeCodeAdapter(TracedAdapter):
     name = "claude-code"
     provider = "anthropic"
@@ -264,7 +299,22 @@ class ClaudeCodeAdapter(TracedAdapter):
         root = isolation.games_root(Path(games_dir or GAMES_DIR).expanduser())
         private_root(root, tighten=games_dir is None)
         self._games_dir = root
+        self._alive: Any = None  # the game folder's GAME_ALIVE lock (not Windows)
+        if has_flock():
+            # After the checks above: a folder left by a killed game never signs
+            # in a user who signed out.
+            finish_left_games(
+                root,
+                self.name,
+                f"home/{LOGIN_FILE}",
+                lambda game, login_home, at_start: _login_back(
+                    game / "home", login_home, at_start, unchanged=True
+                ),
+            )
+            sign_in = _sign_in(self._login_home / LOGIN_FILE) or sign_in
         self._dir = Path(tempfile.mkdtemp(prefix="game-", dir=root))
+        if has_flock():
+            self._alive = hold_game(self._dir, self.name)
         #: The game's Claude Code folder (``CLAUDE_CONFIG_DIR``).
         self._home = self._dir / "home"
         self._skill_root = self._home / "skills"
@@ -283,6 +333,7 @@ class ClaudeCodeAdapter(TracedAdapter):
             d.mkdir(mode=0o700, parents=True, exist_ok=True)
         write_private(self._home / LOGIN_FILE, json.dumps({LOGIN_KEY: sign_in}))
         self._login_at_start = _expires(self._home / LOGIN_FILE, self._home)
+        self._note_login(self._login_at_start)
         self._sandbox = sandbox_default() if sandbox is None else sandbox
         self._web_search = web_search and not isolation.required()
         self._timeout_scale = timeout_scale
@@ -933,6 +984,9 @@ class ClaudeCodeAdapter(TracedAdapter):
             self._agent_box.close()
         self.agent_trace.keep_harness_log(self._home)
         shutil.rmtree(self._dir, ignore_errors=True)
+        if self._alive is not None:
+            self._alive.close()
+            self._alive = None
 
     def _sync_login(self) -> None:
         """Before Claude Code starts and at each decision: a newer subscription
@@ -951,33 +1005,18 @@ class ClaudeCodeAdapter(TracedAdapter):
                 and _is_subscription(newer)
                 and _expires_at(newer) > _expires(game_login, self._home)
             ):
+                self._note_login(_expires_at(newer))
                 write_private(game_login, json.dumps({LOGIN_KEY: newer}))
-            else:
-                self._copy_login_back()
+            elif self._copy_login_back():
+                self._note_login(_expires(game_login, self._home))
         except OSError:
             pass
 
-    def _copy_login_back(self) -> None:
-        """A sign-in Claude Code refreshed during the game replaces the one in
-        the login folder; the rest of that file is kept, and the older file is
-        kept beside it as ``.credentials.json.bak-aubg``."""
-        game_login = self._home / LOGIN_FILE
-        main_login = self._login_home / LOGIN_FILE
-        # One read of each file: Claude Code may refresh its sign-in while this
-        # runs, and the sign-in copied back must be the one compared.
-        refreshed = _sign_in(game_login, self._home)
-        try:
-            data = json.loads(main_login.read_text("utf-8"))
-        except (OSError, ValueError):
-            data = {}
-        if not isinstance(data, dict):
-            data = {}
-        if refreshed is None or _expires_at(refreshed) <= max(
-            self._login_at_start, _expires_at(data.get(LOGIN_KEY))
-        ):
-            return
-        if main_login.exists():
-            shutil.copyfile(main_login, main_login.with_name(LOGIN_FILE + ".bak-aubg"))
-            main_login.with_name(LOGIN_FILE + ".bak-aubg").chmod(0o600)
-        data[LOGIN_KEY] = refreshed
-        write_private(main_login, json.dumps(data))
+    def _note_login(self, expires: float) -> None:
+        """Record the sign-in the login folder and the game now share: if this
+        game is killed, the next one copies a later refresh back over it."""
+        note_login(self._dir, self._login_home, expires)
+
+    def _copy_login_back(self) -> bool:
+        """See :func:`_login_back`."""
+        return _login_back(self._home, self._login_home, self._login_at_start)

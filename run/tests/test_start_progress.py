@@ -62,9 +62,7 @@ def test_mcp_start_status_and_observe_keep_the_same_session(
 
 
 @pytest.mark.parametrize("style", ["json", "zero-shot"])
-def test_paused_play_reports_machine_start_without_extra_api_poll(
-    client, monkeypatch, tmp_path, style
-):
+def test_paused_play_reports_machine_start(client, monkeypatch, tmp_path, style):
     observe = client.observe
     first = True
 

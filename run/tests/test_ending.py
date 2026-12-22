@@ -521,8 +521,10 @@ def test_an_act_answered_503_after_the_wall_cap_reads_the_end(
     server, make_client, tmp_path, capsys, style
 ):
     capped = CappedServer(server)
-    assert cli_play_style(make_client(capped, max_retries=2), tmp_path, style) == 0
+    # A game without one act is no played game: exit 1, and the output says why.
+    assert cli_play_style(make_client(capped, max_retries=2), tmp_path, style) == 1
     summary = json.loads(capsys.readouterr().out)
+    assert "ended (wall_cap) without one act" in summary["lost"]
     assert summary["result"]["state"] == "done"
     assert summary["result"]["reason"] == "wall_cap"
     assert summary["acts"] == 0

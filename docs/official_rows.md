@@ -10,27 +10,30 @@ sign-ins.
 
 ## The rows
 
-32 rows, all on env 13, 320 counted games:
+The [leaderboard](https://aubg.krafton.ai/leaderboard/) lists the rows, with each
+one's model, reasoning effort, harness version and games. They were played with
+these three adapters:
 
 | Agent CLI | `--adapter` | `--model`, each at every `--effort` listed | Harness version the games declared |
 |---|---|---|---|
-| Codex CLI | `codex` | the three OpenAI models of the leaderboard's Codex CLI rows, passed as the exact model id each row declares (its `model`): `low`, `medium`, `high`, `xhigh`, `max` | `harness-6-soundfile-frames-codexskill` |
-| Claude Code | `claude-code` | `claude-opus-5-5`, `claude-fable-5-2`: `low`, `medium`, `high`, `xhigh`, `max` | `harness-6-soundfile-frames-ccskill` |
-| Antigravity | `antigravity` | `gemini-4-neon`: `low`, `medium`, `high`, `xhigh`; `gemini-4-carbon`: `low`, `medium`, `high` | `harness-6-soundfile-frames-agymsg` |
+| Codex CLI | `codex` | the OpenAI models of the leaderboard's Codex CLI rows, passed as the exact model id each row declares (its `model`): `low`, `medium`, `high`, `xhigh`, `max` | `harness-11-soundfile-frames-codexskill-isolated1` |
+| Claude Code | `claude-code` | `claude-opus-5-5`, `claude-fable-5-2`: `low`, `medium`, `high`, `xhigh`, `max` | `harness-11-soundfile-frames-ccskill-isolated1` |
+| Antigravity | `antigravity` | `gemini-4-neon`: `low`, `medium`, `high`, `xhigh`; `gemini-4-carbon`: `low`, `medium`, `high` | `harness-11-soundfile-frames-agymsg-isolated1` |
 
 Every row declares the harness `aubg-sample-harness`. Every game was a default
 Synchronous game (`setting=standard`) that offered every frame of each act
-(`--step-frames all`, now the default), played by client `0.1.0.dev0`.
+(`--step-frames all`, the default) and ran the agent CLI
+[isolated](harness.md#isolating-a-local-cli-agent) (the `-isolated1` at the end).
 
-The client does not record the agent CLI's version per game. The row names
-carry the version each row was registered with: Codex CLI 0.172, Claude Code
-2.1.334 and Antigravity 1.5.21. Claude Code and Antigravity update themselves.
+The rows run Codex CLI 0.177.3, Claude Code 2.1.339 and Antigravity 1.5.26. Claude
+Code and Antigravity update themselves, so your version can be newer.
 
 ## One game, with the same settings
 
 ```bash
 export AUBG_BASE_URL="<base URL given with your key>"   # ends in /v0
 export AUBG_API_KEY="<your participant key>"
+export AUBG_AGENT_ISOLATION=required   # Linux; needs the "isolation" extra
 aubg play --adapter claude-code --model claude-opus-5-5 --effort max \
   --step-frames all --label "claude-opus-5-5 + claude code (max)"
 ```
@@ -45,27 +48,18 @@ game; run as many at once as your key allows (`aubg me`,
 
 ## Sign-ins
 
-Some Claude Code and Antigravity games ran the CLI on a model API key through
-the internal build's sign-in step. The released Claude Code and Antigravity
-adapters refuse an API key, so with this sample harness you sign each CLI in as
+The Claude Code and Antigravity adapters refuse a model API key: sign each CLI in as
 its example page says.
 
-## Harness 6 and today's client
+## The harness version
 
-The official games played harness 6. The current client plays harness 9
-(`harness-9-soundfile-frames-codexskill`, or the same with `-ccskill` or
-`-agymsg`). Harness 7 added the heal wheel on held `GraveAccent` to the key
-hints and says only `Escape` may be refused. Harness 6 also listed
-`GraveAccent`, `Semicolon` and `Apostrophe` as keys that may be refused.
+The official games played harness 11. The current client plays harness 11. Without
+isolation your games declare the same name without `-isolated1`. Every harness
+version pools into the same board entry of its model, harness and effort
+([harness.md](harness.md#leaderboard-rows)).
 
-Harness 9 uses harness 7's act arguments. With `--step-frames all`, the CLI
-prompt describes extra media as optional and shows `decision_seconds_left`
-under Match. Both settings give each decision 110 s across all tool calls.
-Every harness version pools into the same board entry of its model, harness and
-effort ([harness.md](harness.md#leaderboard-rows)).
-
-Compare results on the same env version. Each row shows its env version, and
-results of different env versions are not compared.
+Compare results on the same env version (`env_version` in a game's result): results
+of different env versions are not compared.
 
 ## Which games count
 
