@@ -83,7 +83,7 @@ import shutil
 import signal
 import stat
 import subprocess
-import tempfile
+import sys
 import threading
 import time
 from collections import deque
@@ -91,26 +91,32 @@ from datetime import datetime
 from pathlib import Path
 from typing import IO, Any
 
-from aubg import __version__
 from aubg.adapters import isolation
 from aubg.adapters.agent_cli import (
     MCP_SERVER,
+    SHOWN_VERSION,
     McpBridge,
     McpConn,
     TraceLog,
     bwrap,
+    check_command,
     existing,
     finish_left_games,
-    has_flock,
-    hold_game,
+    inside,
     install_root,
+    new_game,
     note_login,
     popen,
+    private_dirs,
     private_root,
+    read_at,
     read_private,
+    remove_game,
     require_program,
     sandbox_default,
     scrubbed_env,
+    secret_files,
+    stop_program,
     write_private,
 )
 from aubg.adapters.agent_trace import (
@@ -130,6 +136,7 @@ from aubg.adapters.base import (
     ToolCall,
     ToolResultsTurn,
     UserTurn,
+    usage_limit,
 )
 from aubg.progress import report
 from aubg.wire.models import ReasoningKind, Usage
@@ -356,6 +363,8 @@ class _Said:
 
 class AntigravityAdapter(TracedAdapter):
     name = "antigravity"
+    #: Only a used-up quota: a short 429 is not told apart from another failed turn.
+    limits_seen = ("ended",)
     provider = "google"
     accepts_audio = False
     harness_wrapper = WRAPPER
@@ -402,6 +411,13 @@ class AntigravityAdapter(TracedAdapter):
             raise AdapterError(
                 f"no Antigravity login in {login_file}: run `agy` once and sign in "
                 "with Google"
+                + (
+                    ". On Windows `agy` keeps the sign-in in the Credential Manager, "
+                    "which a game cannot use: client/run/examples/antigravity.md says "
+                    "how to keep it in this file"
+                    if sys.platform == "win32"
+                    else ""
+                )
             )
         method = login.get("auth_method")
         if method != SUBSCRIPTION_LOGIN:
@@ -413,25 +429,22 @@ class AntigravityAdapter(TracedAdapter):
         root = isolation.games_root(Path(games_dir or GAMES_DIR).expanduser())
         private_root(root, tighten=games_dir is None)
         self._games_dir = root
-        self._alive: Any = None  # the game folder's GAME_ALIVE lock (not Windows)
-        if has_flock():
-            # After the checks above: a folder left by a killed game never signs
-            # in a user who signed out.
-            finish_left_games(
-                root,
-                self.name,
-                f"home/.gemini/{APP_DIR}/{LOGIN_FILE}",
-                lambda game, login_home, at_start: _login_back(
-                    game / "home",
-                    game / "home" / ".gemini" / APP_DIR,
-                    login_home,
-                    at_start,
-                    unchanged=True,
-                ),
-            )
-        self._dir = Path(tempfile.mkdtemp(prefix="game-", dir=root))
-        if has_flock():
-            self._alive = hold_game(self._dir, self.name)
+        self._alive: Any = None  # the game folder's GAME_ALIVE lock
+        # After the checks above: a folder left by a killed game never signs
+        # in a user who signed out.
+        finish_left_games(
+            root,
+            self.name,
+            f"home/.gemini/{APP_DIR}/{LOGIN_FILE}",
+            lambda game, login_home, at_start: _login_back(
+                game / "home",
+                game / "home" / ".gemini" / APP_DIR,
+                login_home,
+                at_start,
+                unchanged=True,
+            ),
+        )
+        self._dir, self._alive = new_game(root, self.name)
         #: The game's home (``HOME``) and Antigravity folder (``--gemini-dir``).
         self._home = self._dir / "home"
         self._gemini = self._home / ".gemini"
@@ -442,8 +455,7 @@ class AntigravityAdapter(TracedAdapter):
         #: The folder the agent works in: writes are allowed only here, and the
         #: zero-shot harness puts each act's sound here.
         self.workdir = self._dir / "work"
-        for d in (self._app, self._ctl, self.workdir):
-            d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        private_dirs(self._home, self._app, self._ctl, self.workdir)
         write_private(self._app / LOGIN_FILE, login_file.read_text("utf-8"))
         self._login_at_start = _login_expiry(_login(self._app / LOGIN_FILE, self._home))
         note_login(self._dir, self._login_home, self._login_at_start)
@@ -466,6 +478,7 @@ class AntigravityAdapter(TracedAdapter):
             login_files=[
                 self._app / LOGIN_FILE,
                 self._login_home / APP_DIR / LOGIN_FILE,
+                *secret_files(self._socket_path),
             ],
             keep_log=keep_harness_log,
         )
@@ -599,6 +612,8 @@ class AntigravityAdapter(TracedAdapter):
         home, the login kept in its file."""
         env = scrubbed_env(ENV_DROP, ENV_DROP_EXACT)
         env["HOME"] = str(self._home)
+        if sys.platform == "win32":  # what a program there reads for ``~``
+            env["USERPROFILE"] = str(self._home)
         env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
         env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
         return env
@@ -655,7 +670,7 @@ class AntigravityAdapter(TracedAdapter):
                     "fs": {"readTextFile": False, "writeTextFile": False},
                     "terminal": False,
                 },
-                "clientInfo": {"name": "aubg", "version": __version__},
+                "clientInfo": {"name": "aubg", "version": SHOWN_VERSION},
             },
             timeout=60,
         )
@@ -931,6 +946,9 @@ class AntigravityAdapter(TracedAdapter):
 
     def _stop(self) -> None:
         """Stop agy's process group (agy and the tool relay it started)."""
+        if self._proc is not None and sys.platform == "win32":
+            stop_program(self._proc)
+            self._proc = None
         if self._proc is not None:
             try:
                 if self._proc.stdin is not None:
@@ -994,8 +1012,7 @@ class AntigravityAdapter(TracedAdapter):
             path = raw_input.get("Path") if isinstance(raw_input, dict) else None
             if not isinstance(path, str):
                 return False
-            target = Path(os.path.normpath(self.workdir / path))
-            return target.is_relative_to(self.workdir)
+            return inside(self.workdir, path)
         return True
 
     def _permission(self, rid: Any, params: dict[str, Any]) -> None:
@@ -1096,14 +1113,15 @@ class AntigravityAdapter(TracedAdapter):
             self._turns_unreported += 1
         quota = self._quota_refused()
         if quota is not None:
-            raise self._fail(quota)
+            self._fatal = quota
+            raise quota
         if "error" in msg:
             err = msg["error"] or {}
             raise AdapterError(
                 f"agy turn failed: {str(err.get('message') or err)[:400]}"
             )
 
-    def _quota_refused(self) -> str | None:
+    def _quota_refused(self) -> AdapterFatal | None:
         """The usage-limit error when Antigravity's own log says, since the last
         turn's end (or since this game's agy started), that the model request
         was refused for quota.
@@ -1118,9 +1136,15 @@ class AntigravityAdapter(TracedAdapter):
             # agy (sandboxed) owns this folder: no link is followed, and a
             # FIFO or device is never read (nor blocks the open).
             try:
-                fd = os.open(
-                    path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-                )
+                if sys.platform == "win32":
+                    from aubg.adapters import windows  # noqa: PLC0415
+
+                    if windows.is_link(path):
+                        continue
+                    flags = os.O_BINARY
+                else:
+                    flags = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+                fd = os.open(path, os.O_RDONLY | flags)
             except OSError:
                 continue
             try:
@@ -1132,7 +1156,7 @@ class AntigravityAdapter(TracedAdapter):
                 if size < start:
                     start = 0  # a new file of the same name
                 start = max(start, size - APP_LOG_SCAN)
-                text = os.pread(fd, size - start, start)
+                text = read_at(fd, size - start, start)
             except OSError:
                 continue
             finally:
@@ -1147,17 +1171,9 @@ class AntigravityAdapter(TracedAdapter):
             return None
         reset = QUOTA_RESET.search(found)
         when = (
-            f"; resets in {reset.group(1).decode().lower()}"
-            if reset and reset.group(1)
-            else ""
+            f"in {reset.group(1).decode().lower()}" if reset and reset.group(1) else ""
         )
-        # "hit your ... limit", as the other agents' usage-limit errors say;
-        # an operator's tooling may match these exact words.
-        return (
-            f"agy hit your usage limit (HTTP 429 RESOURCE_EXHAUSTED: quota reached{when}); "
-            "no turn can play until the quota resets or another sign-in is used; "
-            "ending the game as failed"
-        )
+        return usage_limit("agy", "HTTP 429 RESOURCE_EXHAUSTED", when)
 
     # ----------------------------------------------------------- tool bridge
 
@@ -1255,6 +1271,7 @@ class AntigravityAdapter(TracedAdapter):
         checked when the adapter was made)."""
         if not isolation.required():
             require_program(self._agy, "Antigravity", "AGY_BIN")
+            check_command(self._agy, self.command()[1:], "Antigravity", "AGY_BIN")
 
     def converse(self, inp: ConverseInput) -> ModelTurn:
         t0 = time.monotonic()
@@ -1393,10 +1410,8 @@ class AntigravityAdapter(TracedAdapter):
         if hasattr(self, "_agent_box"):
             self._agent_box.close()
         self.agent_trace.keep_harness_log(self._home, SESSION_LOG)
-        shutil.rmtree(self._dir, ignore_errors=True)
-        if self._alive is not None:
-            self._alive.close()
-            self._alive = None
+        remove_game(self._dir, self._alive)
+        self._alive = None
 
     def _copy_login_back(self) -> None:
         """See :func:`_login_back`."""

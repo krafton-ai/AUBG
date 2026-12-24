@@ -10,12 +10,17 @@ task card.
 your Claude Code login. It plays on a Claude subscription only: no API key is
 used or passed on.
 
+Install from the folder of README.md (see its "Quick start"). Sign in once with your Claude
+subscription. `aubg doctor` finds the program and its login and starts no game.
+
 ```bash
-pip install -e "run[media]"          # beside README.md; see its "Quick start"
-CLAUDE_CONFIG_DIR=~/.claude claude auth login   # once: a Claude subscription sign-in
-aubg doctor --adapter claude-code    # finds the program and its login; starts no game
+pip install -e "run[media]"
+CLAUDE_CONFIG_DIR=~/.claude claude auth login
+aubg doctor --adapter claude-code
 aubg play --adapter claude-code --model <model-id> --effort high
 ```
+
+It plays on Linux, macOS and Windows ([what differs on Windows](#on-windows)).
 
 **Keep it running.** The first frame takes minutes, and longer while every game machine
 is busy. Keep the `aubg play` process running until the game ends, and keep the computer
@@ -50,10 +55,10 @@ that file (macOS), the adapter finds no login. `--effort` is one of `low`,
   Model and cloud keys and your `AUBG_*` settings are not passed on. The folder
   is deleted when the game ends or you stop it.
   One that was killed outright leaves its `game-*` folder, with that copy of your
-  sign-in, until your next Claude Code game removes it, on Linux and macOS. A sign-in that
+  sign-in, until your next Claude Code game removes it. A sign-in that
   game refreshed goes back first to the folder it came from, unless you signed in there
-  again since. On Windows, or when an older client left the folder, remove it by hand when
-  no such game is running.
+  again since. A folder that an older client left, remove by hand when no such game is
+  running.
   A trace stays in `~/.cache/aubg/traces/<session_id>.jsonl`
   (see "Agent trace" in the client's `docs/harness.md`).
 - On Linux with `bwrap` installed, Claude Code runs in a sandbox: your key's
@@ -65,12 +70,28 @@ that file (macOS), the adapter finds no login. `--effort` is one of `low`,
 These games rank on their own harness row. Each act reports token usage with
 `billing: "subscription"`.
 
+### On Windows
+
+- **Install [Git for Windows](https://git-scm.com/downloads/win).** Claude Code's Bash tool
+  runs in its `bash.exe`. Without it Claude Code gives the model a PowerShell tool instead,
+  which is another set of tools than on Linux and macOS, so the adapter asks for no game and
+  says so. If Git is in an unusual folder, set `CLAUDE_CODE_GIT_BASH_PATH` to its `bash.exe`.
+- **The game's folder** is `%USERPROFILE%\.cache\aubg\claude-code\game-*`. Only you, the
+  system and the computer's administrators can open it. The adapter reads these rights back
+  before it copies your sign-in there, and starts no game if anyone else could open it.
+- **The game tools** are reached through a port that only this computer can connect to, with
+  a new secret for each game. The secret is in the game's folder.
+- **No sandbox.** Another program that runs as you is not stopped, as on macOS: it can read
+  the game's folder and your own sign-in. A command the model runs can do the same.
+- When the game ends, all programs the agent started end too, also when the client is killed.
+  If you do not play again after a killed game, delete its `game-*` folder by hand.
+
 ## Let Claude Code drive the MCP server
 
-1. Install the client with the MCP extra:
+1. Install the client with the MCP extra, in the folder of README.md (see its "Quick start"):
 
    ```bash
-   pip install -e "run[mcp,media]"    # beside README.md; see its "Quick start"
+   pip install -e "run[mcp,media]"
    ```
 
 2. Register the local MCP server:

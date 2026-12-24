@@ -15,7 +15,9 @@ holds; no API key is passed). Codex stays the agent it is:
 * Codex's basic tools stay on: shell commands in the work folder (no network:
   the ``workspace-write`` sandbox, or the permission profile under
   ``read_deny``), viewing images and web search. Tools that reach the machine's screen or
-  browser, apps, plugins, MCP servers and sub-agent features are turned off.
+  browser, apps, plugins and MCP servers are turned off. Codex 0.177.3 still offers
+  most models its sub-agent tools: the model's entry in its catalog
+  (``multi_agent_version``) decides, not the ``multi_agent`` feature turned off here.
   The zero-shot harness puts each act's sound in the work folder as a WAV file
   (``sound/<first>-<last>.wav``) and names it in the act result.
 * On Linux with ``bwrap`` installed, the app server runs in a sandbox of its own
@@ -76,10 +78,10 @@ import shutil
 import stat
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from collections import Counter
+from datetime import UTC, datetime
 from ipaddress import IPv4Address
 from pathlib import Path
 from typing import Any
@@ -88,12 +90,14 @@ from urllib.parse import urlsplit
 from aubg.adapters import isolation
 from aubg.adapters.agent_cli import (
     PRIVATE_READ_LIMIT,
-    has_flock,
-    hold_game,
+    new_game,
     open_private,
     popen,
+    private_dirs,
     private_root,
+    remove_game,
     require_program,
+    stop_program,
     stopped_games,
 )
 from aubg.adapters.agent_trace import (
@@ -113,6 +117,10 @@ from aubg.adapters.base import (
     ToolCall,
     ToolResultsTurn,
     UserTurn,
+    call_missed,
+    first_call_refused,
+    refused_at_first,
+    usage_limit,
 )
 from aubg.adapters.isolation_proxy import BRIDGE_AUTHORITY
 from aubg.wire.models import ReasoningKind, Usage
@@ -121,6 +129,10 @@ from aubg.wire.models import ReasoningKind, Usage
 #: Codex's own instructions come first and the harness's prompt is a skill.
 WRAPPER = "codexskill"
 SKILL_NAME = "aubg-match"
+#: Codex's words for a ``turn/steer`` into a turn it has ended.
+NO_TURN = "no active turn to steer"
+#: How long the end of such a turn may still take to arrive.
+TURN_END_S = 5.0
 SKILL_DESCRIPTION = (
     "Play one AUBG battle-royale match: how the match runs, the act and frames "
     "tools, and the controls."
@@ -199,6 +211,8 @@ LOGIN_ENV = ("CODEX_API_KEY", "CODEX_ACCESS_TOKEN")
 GAMES_DIR = Path("~/.cache/aubg/codex").expanduser()
 RATE_LIMITS_READ = "account/rateLimits/read"
 RATE_LIMITS_UPDATED = "account/rateLimits/updated"
+#: Codex's notice that the provider answers with another model than the one asked for.
+MODEL_REROUTED = "model/rerouted"
 _IMAGE_DATA = re.compile(r"data:(image/[a-z+]+);base64,([A-Za-z0-9+/=]+)")
 
 
@@ -293,9 +307,10 @@ def _recover_left_games(root: Path, login_home: Path, writeback: bool) -> None:
     every stopped one is removed. The start record exists only when that game had
     write-back on, so a game that opted out is never written back."""
     stopped = stopped_games(root, "Codex")
+    locks = dict(stopped)
     left: list[tuple[int, Path]] = []
     try:
-        for path, _held in stopped:
+        for path in locks:
             mark = _stat_key(path / LOGIN_START)
             left.append((mark[0] if mark else -1, path))
         if not left:
@@ -324,15 +339,14 @@ def _recover_left_games(root: Path, login_home: Path, writeback: bool) -> None:
                 break
             except OSError as e:  # e.g. a link the agent left: never followed
                 why = f"its login was not copied back ({e.strerror or e})"
+        gone = [remove_game(p, os.fdopen(locks.pop(p), "rb")) for _key, p in left]
         print(
-            f"aubg: removed {len(left)} Codex game folder(s) left by a stopped "
+            f"aubg: removed {sum(gone)} Codex game folder(s) left by a stopped "
             f"game in {root} ({why})",
             file=sys.stderr,
         )
-        for _key, path in left:
-            shutil.rmtree(path, ignore_errors=True)
     finally:
-        for _path, held in stopped:
+        for held in locks.values():
             os.close(held)
 
 
@@ -382,6 +396,7 @@ def _copy_private(
 
 class CodexAdapter(TracedAdapter):
     name = "codex"
+    limits_seen = ("ended", "lost", "delayed")
     _lean_route: isolation.LeanRoute | None = None
     provider = "openai"
     accepts_audio = False
@@ -432,7 +447,7 @@ class CodexAdapter(TracedAdapter):
         self._lock: Any = (
             _take_account_lock() if _on_linux() and not isolation.required() else None
         )
-        self._alive: Any = None  # the game folder's GAME_ALIVE lock (not Windows)
+        self._alive: Any = None  # the game folder's GAME_ALIVE lock
         try:
             self.model = model
             if isolation.required():
@@ -446,21 +461,17 @@ class CodexAdapter(TracedAdapter):
             root = isolation.games_root(Path(games_dir or GAMES_DIR).expanduser())
             private_root(root, tighten=games_dir is None)
             self._games_dir = root
-            if has_flock():
-                # Each game holds its folder's own lock while it runs, so a
-                # folder whose lock is free was left by a game that was killed.
-                _recover_left_games(root, self._login_home, login_writeback)
-            self._dir = Path(tempfile.mkdtemp(prefix="game-", dir=root))
-            if has_flock():
-                self._alive = hold_game(self._dir, "Codex")
+            # Each game holds its folder's own lock while it runs, so a
+            # folder whose lock is free was left by a game that was killed.
+            _recover_left_games(root, self._login_home, login_writeback)
+            self._dir, self._alive = new_game(root, "Codex")
             self._home = self._dir / "home"
             self._skill_root = self._dir / "skills"
             self._skill_file = self._skill_root / SKILL_NAME / "SKILL.md"
             #: The folder the agent works in: commands may write only here, and the
             #: zero-shot harness puts each act's sound here.
             self.workdir = self._dir / "work"
-            for d in (self._home, self.workdir):
-                d.mkdir(mode=0o700, parents=True, exist_ok=True)
+            private_dirs(self._home, self.workdir)
             login = self._login_home / LOGIN_FILE
             if self._lean_route is None and login.exists():
                 _copy_private(login, self._home / LOGIN_FILE)
@@ -535,6 +546,12 @@ class CodexAdapter(TracedAdapter):
             self._skill_sent = False
             #: The open turn's last ``error`` notice, for the timeout's text.
             self._turn_error: str | None = None
+            #: Requests a limit refused, those Codex tried again by itself included.
+            self.limit_refusals = 0
+            #: Decisions saved that a fault outside the model would have cost.
+            self.recovered = {"turn_reopened": 0}
+            #: Every change of the model that Codex reported in this game.
+            self.model_rerouted: list[dict[str, Any]] = []
             self._usage_total: dict[str, int] = {}
             self._usage_prev: dict[str, int] = {}
             self._samplings = 0  # token reports since the previous act
@@ -549,9 +566,7 @@ class CodexAdapter(TracedAdapter):
             if getattr(self, "_dir", None) is not None:
                 if hasattr(self, "_agent_box"):
                     self._agent_box.close()
-                shutil.rmtree(self._dir, ignore_errors=True)
-            if self._alive is not None:
-                self._alive.close()
+                remove_game(self._dir, self._alive)
             if self._lock is not None:
                 self._lock.close()
             raise
@@ -831,6 +846,8 @@ class CodexAdapter(TracedAdapter):
                 self._note_limits(snaps, start=False)
             else:
                 self._trace("<", msg)
+            if msg.get("method") == MODEL_REROUTED:
+                self.model_rerouted.append(_rerouted(msg.get("params"), self.model))
             self._inbox.put(msg)
             self.agent_trace.observe(msg)
 
@@ -950,8 +967,11 @@ class CodexAdapter(TracedAdapter):
 
     def _start_thread(self, inp: ConverseInput) -> None:
         self._skill_file.parent.mkdir(parents=True, exist_ok=True)
+        # The model reads these bytes: the same line ends on every system.
         self._skill_file.write_text(
-            skill_text(inp.system, self.skill_description(inp)), encoding="utf-8"
+            skill_text(inp.system, self.skill_description(inp)),
+            encoding="utf-8",
+            newline="\n",
         )
         self._call(
             "skills/extraRoots/set", {"extraRoots": [str(self._skill_root)]}, timeout=60
@@ -1011,15 +1031,21 @@ class CodexAdapter(TracedAdapter):
                 items.append({"type": "image", "url": _data_url(img)})
         return items
 
-    def _answer(self, results: ToolResultsTurn) -> None:
+    def _answer(self, results: ToolResultsTurn) -> list[dict[str, Any]]:
         """Answer the open tool call. Its images go into the running turn as user
-        input first (``turn/steer``), and the tool output says so."""
+        input first (``turn/steer``), and the tool output says so. When Codex has
+        ended the turn meanwhile, nothing waits for the answer: the same input is
+        returned, and a new turn starts with it."""
         req = self._pending
         assert req is not None
         call_id = req["params"]["callId"]
         found = [r for r in results.results if r.call_id == call_id] or results.results
         r = found[0]
         text = r.text
+        if not r.images and self._turn_has_ended():
+            self._pending = None
+            self._read_off_ended_turn()
+            return [{"type": "text", "text": f"The {r.name} result: {r.text}"}]
         if r.images and self._turn_id:
             steer: list[dict[str, Any]] = [
                 {"type": "text", "text": f"Images for the {r.name} result: {r.text}"}
@@ -1027,15 +1053,22 @@ class CodexAdapter(TracedAdapter):
             for img in r.images:
                 steer.append({"type": "text", "text": img.label})
                 steer.append({"type": "image", "url": _data_url(img)})
-            self._call(
-                "turn/steer",
-                {
-                    "threadId": self._thread_id,
-                    "expectedTurnId": self._turn_id,
-                    "input": steer,
-                },
-                timeout=60,
-            )
+            try:
+                self._call(
+                    "turn/steer",
+                    {
+                        "threadId": self._thread_id,
+                        "expectedTurnId": self._turn_id,
+                        "input": steer,
+                    },
+                    timeout=60,
+                )
+            except AdapterError as err:
+                if isinstance(err, AdapterFatal) or NO_TURN not in str(err):
+                    raise
+                self._pending = None
+                self._read_off_ended_turn()
+                return steer
             text += " (Its images follow as a user message.)"
         self._send(
             {
@@ -1047,6 +1080,45 @@ class CodexAdapter(TracedAdapter):
             }
         )
         self._pending = None
+        return []
+
+    def _turn_has_ended(self) -> bool:
+        """Whether the open turn's end is already here, unread: a result without
+        pictures asks Codex nothing that would say so (``turn/steer``)."""
+        with self._inbox.mutex:
+            waiting = [m for m in self._inbox.queue if m is not None]
+        return self._turn_id is not None and any(
+            m.get("method") == "turn/completed"
+            and ((m.get("params") or {}).get("turn") or {}).get("id")
+            in (None, self._turn_id)
+            for m in waiting
+        )
+
+    def _read_off_ended_turn(self) -> None:
+        """Take the open turn as over: read its end, keep its token reports for the
+        next act, and end the game when the turn ended on the usage limit."""
+        ended, self._turn_id = self._turn_id, None
+        deadline = time.monotonic() + TURN_END_S * self._timeout_scale
+        kept: list[dict[str, Any]] = []
+        try:
+            while True:
+                msg = self._get(deadline)
+                if msg.get("method") == "turn/completed":
+                    turn = (msg.get("params") or {}).get("turn") or {}
+                    if turn.get("id") in (None, ended):
+                        err = turn.get("error")
+                        limited = self._usage_limited(err)
+                        if limited is not None:
+                            raise limited
+                        self.limit_refusals += _limit_refused(err)
+                        return
+                elif "id" not in msg:  # nothing waits for a request's answer now
+                    kept.append(msg)
+        except TimeoutError:
+            pass  # a later end names its own turn, and the next one ignores it
+        finally:
+            for m in reversed(kept):
+                self._inbox.queue.appendleft(m)
 
     def _interrupt(self) -> None:
         if self._thread_id and self._turn_id:
@@ -1081,14 +1153,15 @@ class CodexAdapter(TracedAdapter):
         self._seen = len(inp.turns)
         results = [t for t in new if isinstance(t, ToolResultsTurn)]
         users = [t for t in new if isinstance(t, UserTurn)]
+        unread: list[dict[str, Any]] = []
         if self._pending is not None and results:
-            self._answer(results[-1])
-        if users:
+            unread = self._answer(results[-1])
+        if users or unread:
             if self._turn_id is not None:
                 self._interrupt()  # the harness moved on (a missed decision)
             params: dict[str, Any] = {
                 "threadId": self._thread_id,
-                "input": self._user_input(users),
+                "input": unread + self._user_input(users),
                 "summary": self._summary,
             }
             if self._effort:
@@ -1105,6 +1178,7 @@ class CodexAdapter(TracedAdapter):
                 self._turn_start_refused = True
                 raise
             self._turns_acknowledged += 1
+            self.recovered["turn_reopened"] += bool(unread)
             if "effort" in params:
                 self._accepted_efforts[params["effort"]] += 1
         if self._turn_id is None:
@@ -1118,6 +1192,7 @@ class CodexAdapter(TracedAdapter):
         reasoning_kind = ReasoningKind.summary
         texts: list[str] = []
         self._turn_error = None  # an error before this wait has recovered
+        limited: AdapterFatal | None = None
         try:
             while True:
                 msg = self._get(deadline)
@@ -1162,19 +1237,46 @@ class CodexAdapter(TracedAdapter):
                     # runs out of time has only this to say why.
                     if params.get("turnId") in (None, self._turn_id):
                         self._turn_error = _error_text(params) or self._turn_error
+                        limited = self._usage_limited(params.get("error"))
+                        self.limit_refusals += _limit_refused(params.get("error"))
                 elif method == "turn/completed":
                     turn = params.get("turn") or {}
+                    if turn.get("id") not in (None, self._turn_id):
+                        continue  # the late end of an earlier turn
                     self._turn_id = None
                     if turn.get("status") == "failed":
-                        err = (turn.get("error") or {}).get("message")
-                        raise AdapterError(f"codex turn failed: {err}")
+                        limited = self._usage_limited(turn.get("error")) or limited
+                        if limited is not None:
+                            raise limited
+                        err = turn.get("error") or {}
+                        if not self._usage_total and _first_refused(err):
+                            raise refused_at_first(
+                                "codex", self.model, str(err.get("message"))[:400]
+                            )
+                        raise call_missed(
+                            f"codex turn failed: {err.get('message')}",
+                            limited=_limit_refused(err),
+                        )
                     return self._turn([], texts, thoughts, t0, reasoning_kind)
         except TimeoutError as exc:
             self._interrupt()
+            if limited is not None:
+                raise limited from exc
             late = "the model did not answer in time"
             if self._turn_error:
                 late += f"; Codex's last error: {self._turn_error}"
             raise AdapterError(late) from exc
+
+    def _usage_limited(self, err: Any) -> AdapterFatal | None:
+        """The end of the game when ``err`` says that the account's usage limit is
+        reached (as Antigravity's log does), else None."""
+        if not isinstance(err, dict):
+            return None
+        how = _usage_limit_code(err)
+        if how is None:
+            return None
+        again = TRY_AGAIN_AT.search(str(err.get("message") or ""))
+        return usage_limit("codex", how, again.group(1).strip() if again else "")
 
     def _turn(
         self,
@@ -1220,11 +1322,7 @@ class CodexAdapter(TracedAdapter):
         remove the game's folders (the work folder's sound files are in the run
         folder)."""
         if self._proc is not None:
-            self._proc.terminate()
-            try:
-                self._proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
+            stop_program(self._proc)
             self._proc = None
         game_login = self._home / LOGIN_FILE
         main_login = self._login_home / LOGIN_FILE
@@ -1249,13 +1347,95 @@ class CodexAdapter(TracedAdapter):
         if hasattr(self, "_agent_box"):
             self._agent_box.close()
         self.agent_trace.keep_harness_log(self._home)
-        shutil.rmtree(self._dir, ignore_errors=True)
-        if self._alive is not None:
-            self._alive.close()
-            self._alive = None
+        remove_game(self._dir, self._alive)
+        self._alive = None
         if self._lock is not None:
             self._lock.close()  # releases the user's Codex game lock
             self._lock = None
+
+
+#: Codex's own error codes for an account whose allowance is used up. A short rate
+#: limit (``rateLimitExceeded``) or an overloaded server is not one: it passes.
+USAGE_LIMIT_CODES = frozenset(
+    {
+        "usageLimitExceeded",
+        "apiKeySpendLimitExceeded",
+        "projectSpendLimitExceeded",
+        "organizationSpendLimitExceeded",
+    }
+)
+#: The same said in words beside an HTTP 429, when Codex gives no such code.
+QUOTA_WORDS = re.compile(
+    r"hit your usage limit|usage_limit_reached|insufficient_quota"
+    r"|exceeded your current quota|quota exceeded",
+    re.IGNORECASE,
+)
+#: When the words say the limit resets: "try again at Dec 25th, 2026 4:59 PM."
+TRY_AGAIN_AT = re.compile(r"try again (at [A-Za-z0-9:, ]{1,40}|in [a-z0-9 ]{1,40})")
+
+
+def _http_status(info: Any) -> Any:
+    """The status in ``codexErrorInfo``, such as
+    ``{"responseTooManyFailedAttempts": {"httpStatusCode": 429}}``; None without one."""
+    for detail in info.values() if isinstance(info, dict) else ():
+        if isinstance(detail, dict):
+            return detail.get("httpStatusCode")
+    return None
+
+
+def _first_refused(err: dict[str, Any]) -> bool:
+    """Whether the login or the model is refused, so that no later turn can play."""
+    info = err.get("codexErrorInfo")
+    return info in ("modelNotFound", "unauthorized") or first_call_refused(
+        _http_status(info), str(err.get("message") or "")
+    )
+
+
+def _rerouted(params: Any, asked: str) -> dict[str, Any]:
+    """One ``model/rerouted`` notice for the game's record: when, the model asked for,
+    the model given and Codex's reason; None for what the notice does not say."""
+    said = params if isinstance(params, dict) else {}
+
+    def word(key: str) -> str | None:
+        value = said.get(key)
+        return value[:100] if isinstance(value, str) and value else None
+
+    return {
+        "t_utc": datetime.now(UTC).isoformat(timespec="seconds"),
+        "asked": word("fromModel") or asked,
+        "given": word("toModel"),
+        "reason": word("reason"),
+    }
+
+
+def _limit_refused(err: Any) -> bool:
+    """Whether a limit refused the request, a short one included."""
+    if not isinstance(err, dict):
+        return False
+    info = err.get("codexErrorInfo")
+    return (
+        info == "rateLimitExceeded"
+        or _http_status(info) == 429
+        or _usage_limit_code(err) is not None
+    )
+
+
+def _usage_limit_code(err: dict[str, Any]) -> str | None:
+    """How ``err`` (a turn's or a notice's error) says the usage limit was
+    reached: Codex's code, "HTTP 429", or None when it says no such thing."""
+    info = err.get("codexErrorInfo")
+    if isinstance(info, str) and info in USAGE_LIMIT_CODES:
+        return info
+    said = " ".join(
+        s
+        for s in (err.get("message"), err.get("additionalDetails"))
+        if isinstance(s, str)
+    )
+    if not QUOTA_WORDS.search(said):
+        return None
+    return (
+        "HTTP 429" if _http_status(info) == 429 or re.search(r"\b429\b", said) else None
+    )
 
 
 def _error_text(params: dict[str, Any]) -> str | None:
@@ -1422,7 +1602,7 @@ class CodexLeanAdapter(CodexAdapter):
             'model_provider="lean"',
             "-c",
             f"model_context_window={self._context_window}",
-            # compaction at 95% of the window, as the set's probe had it
+            # compaction at 95% of the window
             "-c",
             f"model_auto_compact_token_limit={int(self._context_window * 0.95)}",
         ]

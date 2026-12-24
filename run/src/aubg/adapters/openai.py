@@ -14,6 +14,7 @@ import time
 from typing import Any
 
 from aubg.adapters.base import (
+    KEY_CHECK_S,
     AdapterError,
     AssistantTurn,
     ConverseInput,
@@ -24,6 +25,8 @@ from aubg.adapters.base import (
     ToolCall,
     Turn,
     UserTurn,
+    call_failed,
+    check_key,
     count_images,
     decision_from_answer,
     extract_json_object,
@@ -36,6 +39,7 @@ from aubg.wire.models import ReasoningKind, Usage
 
 class OpenAIAdapter:
     name = "openai"
+    limits_seen = ("ended", "lost")  # the SDK retries a short 429 unsaid
     provider = "openai"
     #: Sound input through the Responses API is not used here.
     accepts_audio = False
@@ -60,14 +64,40 @@ class OpenAIAdapter:
                 import openai
             except ImportError as exc:
                 raise AdapterError(install_hint("openai")) from exc
-            client = openai.OpenAI(api_key=api_key or os.environ.get("OPENAI_API_KEY"))
+            try:
+                client = openai.OpenAI(
+                    api_key=api_key or os.environ.get("OPENAI_API_KEY")
+                )
+            except openai.OpenAIError as exc:
+                raise AdapterError("no model key: set OPENAI_API_KEY") from exc
         self._client = client
+        self._answered = False  # whether the provider answered a model call yet
+
+    def preflight(self) -> None:
+        """Before a game is requested: refuse a key the provider refuses."""
+        check_key(
+            lambda: self._client.with_options(max_retries=0).models.list(
+                timeout=KEY_CHECK_S
+            ),
+            "OPENAI_API_KEY",
+        )
 
     @property
     def effort(self) -> str | None:
         """The reasoning effort sent with every request (None: none is sent); the
         harness declares it as the game's reasoning budget."""
         return self._effort
+
+    def _failed(self, exc: Exception) -> AdapterError:
+        # OPENAI_BASE_URL can point the library at another provider.
+        url = getattr(self._client, "base_url", None)
+        host = getattr(url, "host", None) or "api.openai.com"
+        return call_failed(
+            exc,
+            model=self.model,
+            answered=self._answered,
+            quota_code=host == "api.openai.com" or host.endswith(".api.openai.com"),
+        )
 
     def decide(self, inp: DecisionInput) -> Decision:
         content: list[dict[str, Any]] = [{"type": "input_text", "text": inp.text}]
@@ -100,8 +130,9 @@ class OpenAIAdapter:
         try:
             resp = self._client.responses.create(**kwargs)
         except Exception as exc:  # the SDK raises many error types
-            raise AdapterError(f"model call failed: {exc}") from exc
+            raise self._failed(exc) from exc
         wall = time.monotonic() - t0
+        self._answered = True
 
         summaries: list[str] = []
         for item in getattr(resp, "output", None) or []:
@@ -197,8 +228,9 @@ class OpenAIAdapter:
         try:
             resp = self._client.responses.create(**kwargs)
         except Exception as exc:  # the SDK raises many error types
-            raise AdapterError(f"model call failed: {exc}") from exc
+            raise self._failed(exc) from exc
         wall = time.monotonic() - t0
+        self._answered = True
 
         summaries: list[str] = []
         calls: list[ToolCall] = []

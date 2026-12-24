@@ -39,12 +39,173 @@ from aubg.wire.models import ReasoningKind, Rules, Usage
 class AdapterError(RuntimeError):
     """The model call failed or its answer could not be used."""
 
+    #: Whether a limit of the provider's refused the call: a 429, or a used-up quota.
+    limited = False
+
 
 class AdapterFatal(AdapterError):
     """The agent cannot play on in this game: its CLI exited with no restart
     left, or its setup cannot play (a failure no later turn recovers from). The
     harness, paused or real-time, ends the game as failed instead of sending
-    turns that can only fail."""
+    turns that can only fail; a resumed game stays open while no act of this command
+    was accepted."""
+
+
+#: How the adapters close the words of an :class:`AdapterFatal`. The harness takes them
+#: off when it leaves the game open (``SampleHarness._stays_open``).
+ENDS_GAME = "; ending the game as failed"
+
+
+def usage_limit(agent: str, how: str, resets: str = "") -> AdapterFatal:
+    """The end of a game whose agent used up its account's limit: every later turn
+    would be refused the same way, so the game ends instead of missing decisions
+    until its act timeout. Fixed words and the reset time, never the agent's own
+    line: no account or token can reach it."""
+    # "hit your ... limit", as the agents' own usage-limit errors say; a script
+    # around the client may match these exact words.
+    when = f"; resets {resets}" if resets else ""
+    err = AdapterFatal(
+        f"{agent} hit your usage limit ({how}: quota reached{when}); "
+        "no turn can play until the quota resets or another sign-in is used" + ENDS_GAME
+    )
+    err.limited = True
+    return err
+
+
+#: How long the free look at the model key may take before a game is requested.
+KEY_CHECK_S = 10.0
+
+
+#: The providers' words for a key that is itself wrong: OpenAI, Anthropic, Gemini. A
+#: 401 or 403 in other words can be a good key that may not list models.
+BAD_KEY = re.compile(
+    r"invalid_api_key|incorrect api key|invalid x-api-key|invalid bearer token"
+    r"|api key not valid|api_key_invalid",
+    re.IGNORECASE,
+)
+#: ... and for a model that is not there, or not for this account.
+BAD_MODEL = re.compile(
+    r"model_not_found|model is not supported when using"
+    r"|issue with the selected model",
+    re.IGNORECASE,
+)
+
+
+def key_refused(exc: Exception) -> bool:
+    """Whether an SDK error says that the key itself is wrong."""
+    status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    return status in (400, 401, 403) and BAD_KEY.search(str(exc)) is not None
+
+
+def first_call_refused(status: Any, said: str) -> bool:
+    """Whether a refusal of a game's first model call would meet every later one: the
+    key or the login (401, 403), or the model (404) is refused."""
+    return (
+        status in (401, 403, 404)
+        or BAD_KEY.search(said) is not None
+        or BAD_MODEL.search(said) is not None
+    )
+
+
+def refused_at_first(who: str, model: str, why: str) -> AdapterFatal:
+    """The end of the game when its first model call is refused for good."""
+    return AdapterFatal(
+        f"{who} refused the first call to model {model!r}: {why}. Check the key or "
+        "login, the model's name and that your account may use it"
+    )
+
+
+def check_key(list_models: Callable[[], Any], variable: str) -> None:
+    """Ask the provider for its model list, a free call, and raise ``AdapterError``
+    when it says that the key is wrong. Any other failure passes, since a good key may
+    be one that cannot list models: the first model call decides."""
+    try:
+        list_models()
+    except Exception as exc:  # the SDKs raise many error types
+        if key_refused(exc):
+            raise AdapterError(
+                f"the model provider refused your key ({variable}): {exc}"
+            ) from exc
+
+
+#: Anthropic's words for an account with nothing left: no credit, or its own spend
+#: limit reached. It answers both with a plain 400.
+NOTHING_LEFT = re.compile(
+    r"credit balance is too low|reached your specified (?:\w+ )?API usage limits",
+    re.IGNORECASE,
+)
+
+
+#: OpenAI's codes for the same, all in a 429: no credit, or a limit that somebody set. A
+#: rate limit has other codes (``rate_limit_exceeded``, ``slow_down``).
+QUOTA_CODE = re.compile(
+    r"insufficient_quota|credit_balance_exhausted|organization_usage_limit_exceeded"
+    r"|(?:organization|project|api_key)_spend_limit_exceeded"
+)
+
+
+def passes_by_itself(refusal: Any) -> bool:
+    """Whether a 402 (``refusal``: the response) is over in a moment. OpenRouter holds
+    back an account's requests while the cost of the last ones is still being settled.
+    That is a 402 as well, but it names this limit, and it says when to try again."""
+    if (getattr(refusal, "headers", None) or {}).get("Retry-After"):
+        return True
+    try:
+        metadata = refusal.json()["error"]["metadata"]
+        return (
+            metadata.get("limit_source") == "openrouter_in_flight_budget"
+            or metadata.get("reason") == "in_flight_budget_exhausted"
+        )
+    except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
+        return False  # no response, or an answer in another form
+
+
+def quota_used_up(
+    status: Any, said: str, refusal: Any = None, *, quota_code: bool = False
+) -> bool:
+    """Whether a provider's API says that the account has nothing left: a 402 that does
+    not pass by itself, a 429 with one of OpenAI's codes for it (``insufficient_quota``,
+    ``credit_balance_exhausted``, ``organization_usage_limit_exceeded`` and
+    ``organization_``, ``project_`` or ``api_key_spend_limit_exceeded``) or a 400 in
+    Anthropic's words. ``quota_code``: whether that 429 can be believed. Alibaba (Qwen)
+    gives ``insufficient_quota`` and OpenAI's words for the tokens of one minute, so an
+    address that is not OpenAI's own says nothing by it. Any other 429 is a rate limit,
+    which passes. Gemini says a used-up day in the same words as a used-up minute, so
+    there it is a missed call."""
+    return (
+        (status == 402 and not passes_by_itself(refusal))
+        or (status == 429 and quota_code and QUOTA_CODE.search(said) is not None)
+        or (status == 400 and NOTHING_LEFT.search(said) is not None)
+    )
+
+
+#: A refusal with one of these that does not end the game is a limit that passes.
+LIMITED = (402, 429)
+
+
+def call_failed(
+    exc: Exception, *, model: str, answered: bool, quota_code: bool = False
+) -> AdapterError:
+    """The error for a failed model call. A key or a model the provider refuses before
+    it ``answered`` any call will not start to work, so the game ends; later the same
+    status may pass, and the call is only missed. ``quota_code``: see
+    :func:`quota_used_up`."""
+    status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    refusal = getattr(exc, "response", None)
+    # The newer openai libraries keep the provider's code and type out of the text.
+    said = f"{exc} {getattr(exc, 'code', '')} {getattr(exc, 'type', '')}"
+    if quota_used_up(status, said, refusal, quota_code=quota_code):
+        return usage_limit("the model provider", f"HTTP {status}")
+    if not answered and first_call_refused(status, said):
+        return refused_at_first("the model provider", model, str(exc))
+    return call_missed(f"model call failed: {exc}", limited=status in LIMITED)
+
+
+def call_missed(text: str, *, limited: bool) -> AdapterError:
+    """The error for a call that may pass later; ``limited``: a rate limit refused it."""
+    err = AdapterError(text)
+    err.limited = limited
+    return err
 
 
 @dataclass(frozen=True)
@@ -89,7 +250,9 @@ class Adapter(Protocol):
     file when the provider takes no sound) and ``effort`` (the reasoning effort
     the adapter sends the model; the game start declares it as the reasoning
     budget when it is one of the wire's budgets). An adapter that sends no effort
-    has no ``effort``."""
+    has no ``effort``. ``limits_seen`` names the outcomes of a provider limit
+    the adapter can see (:mod:`aubg.harness.limits`); the others are recorded
+    as not known."""
 
     name: str
     provider: str

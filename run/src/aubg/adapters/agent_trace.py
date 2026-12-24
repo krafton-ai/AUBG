@@ -581,7 +581,7 @@ class AgentTrace:
                 self._fd = os.open(
                     self.root / f"{session_id}.jsonl",
                     os.O_RDWR | os.O_CREAT | os.O_APPEND
-                    | getattr(os, "O_NOFOLLOW", 0),
+                    | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0),
                     0o600,
                 )  # fmt: skip
                 held, self._pending = self._pending, []
@@ -958,8 +958,8 @@ class ClaudeCodeReader(_ToolAgentReader):
 
     def __call__(self, msg: dict[str, Any]) -> list[Record]:
         kind = msg.get("type")
-        message = msg.get("message") or {}
-        content = message.get("content")
+        message = msg.get("message")  # a refused tool call's notice has a text here
+        content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, list):
             return []
         out: list[Record] = []

@@ -179,9 +179,11 @@ def note_end(
     *,
     resumed: bool,
     still_s: float,
+    agent_failed: bool = False,
 ) -> str | None:
     """Why an ended game counts as lost on this side, or None. A resumed game may hold
-    acts of an earlier command, so its count here says nothing."""
+    acts of an earlier command, so its count here says nothing. ``agent_failed``: the
+    client ended the game itself, because the agent could not play on."""
     if _unattended():
         return None
     if still_s and reason == EndReason.agent_timeout:
@@ -190,7 +192,10 @@ def note_end(
             f"game {session_id} ended because no answer came: this computer slept, or "
             f"this program was paused, for about {minutes(still_s)}"
         )
-    if acts or resumed or reason is None or reason in _NOT_THE_PLAYER:
+    if acts or resumed or reason is None:
+        return None
+    ours = agent_failed and reason == EndReason.participant_end
+    if reason in _NOT_THE_PLAYER and not ours:
         return None
     why = f"game {session_id} ended ({reason.value}) without one act from your agent"
     _mark(root, why)

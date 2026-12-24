@@ -57,15 +57,17 @@ the act that follows it.
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
-import tempfile
+import sys
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from pathlib import Path
 from typing import IO, Any
 
@@ -76,18 +78,23 @@ from aubg.adapters.agent_cli import (
     McpConn,
     TraceLog,
     bwrap,
+    check_command,
     existing,
     finish_left_games,
-    has_flock,
-    hold_game,
     install_root,
+    new_game,
     note_login,
     popen,
+    private_dirs,
     private_root,
     read_private,
+    remove_game,
     require_program,
+    rule_path,
     sandbox_default,
     scrubbed_env,
+    secret_files,
+    stop_program,
     write_private,
 )
 from aubg.adapters.agent_cli import redact_images as redact_images
@@ -108,7 +115,12 @@ from aubg.adapters.base import (
     ToolResult,
     ToolResultsTurn,
     UserTurn,
+    call_missed,
+    first_call_refused,
+    refused_at_first,
+    usage_limit,
 )
+from aubg.progress import report
 from aubg.wire.models import ReasoningKind, Usage
 
 #: The name this adapter adds to the harness version (``harness-N-...-ccskill``):
@@ -161,10 +173,28 @@ TOOL_TIMEOUT_MS = 6 * 3600 * 1000
 #: Seconds to wait, after a tool call, for the rest of the sampling that made it
 #: (its reasoning and its final token count) before handing the call over.
 CALL_GRACE_S = 2.0
+#: How Claude Code says that the account's allowance is used up: "You've hit your weekly
+#: limit · resets Dec 25, 5pm (<time zone>)". A short 429 or an overloaded server reads
+#: otherwise ("API Error: ..."), and so does the fast mode's own limit; those pass.
+USAGE_LIMIT = re.compile(
+    r"You.ve hit your (?!fast )[\w' -]{0,40}limit\b(?: · resets ([^()\n]{1,40}))?"
+)
 #: The login file in a Claude Code folder, and the key of the Claude sign-in in
 #: it (other keys, such as MCP servers' logins, are never copied).
 LOGIN_FILE = ".credentials.json"
 LOGIN_KEY = "claudeAiOauth"
+#: Claude Code's words for a refused sign-in, when it gives no HTTP status.
+SIGN_IN_REFUSED = re.compile(
+    r"API Error: 401|authentication_error|failed to authenticate|run /login"
+    r"|OAuth token",
+    re.IGNORECASE,
+)
+#: How long a refused model call waits for the newer sign-in before it is made again.
+#: The game that renewed it passes it on within ``LOGIN_LOOK_S``; a program that copies
+#: it between login folders may take some seconds more.
+SIGN_IN_WAIT_S = 20.0
+#: How often a game that waits for Claude Code looks whether it renewed the sign-in.
+LOGIN_LOOK_S = 0.5
 #: The scope of a sign-in that may call the model on the subscription (an
 #: Anthropic Console sign-in has none: it makes an API key instead).
 SUBSCRIPTION_SCOPE = "user:inference"
@@ -176,6 +206,37 @@ _INTERRUPTED = "The decision moved on; a new message follows."
 _NO_FRAME_YET = (
     "No decision frame has been shown yet; the first one comes in the next message."
 )
+
+
+#: Without it Claude Code gives the model a PowerShell tool in place of Bash.
+NO_GIT_BASH = (
+    "Claude Code on Windows needs Git for Windows for its Bash tool, or the game would "
+    "be played with other tools: install it from https://git-scm.com/downloads/win, or "
+    "set CLAUDE_CODE_GIT_BASH_PATH to its bash.exe"
+)
+
+
+def git_bash() -> str | None:
+    """The ``bash.exe`` of Git for Windows, or None."""
+    named = os.environ.get("CLAUDE_CODE_GIT_BASH_PATH")
+    if named:
+        return named if os.path.isfile(named) else None
+    places: list[Path] = []
+    git = shutil.which("git")
+    if git:  # <Git>/cmd/git.exe, or in <Git>/bin or <Git>/mingw64/bin
+        places += list(Path(git).resolve().parents)[1:3]
+    for name, below in (
+        ("ProgramFiles", "Git"),
+        ("ProgramFiles(x86)", "Git"),
+        ("LOCALAPPDATA", "Programs/Git"),
+    ):
+        if os.environ.get(name):
+            places.append(Path(os.environ[name]) / below)
+    # Never another bash.exe: the one in System32 is WSL's, a different machine.
+    return next(
+        (str(p / "bin" / "bash.exe") for p in places if (p / "bin/bash.exe").is_file()),
+        None,
+    )
 
 
 def skill_text(system: str, description: str = SKILL_DESCRIPTION) -> str:
@@ -215,6 +276,13 @@ def _is_subscription(sign_in: dict[str, Any]) -> bool:
     return not isinstance(scopes, list) or SUBSCRIPTION_SCOPE in scopes
 
 
+def _sign_in_refused(status: Any, said: str) -> bool:
+    """Whether a turn ended because Claude Code's sign-in was refused."""
+    return status == 401 or (
+        status is None and SIGN_IN_REFUSED.search(said) is not None
+    )
+
+
 def _login_back(
     home: Path, login_home: Path, at_start: float, *, unchanged: bool = False
 ) -> bool:
@@ -248,6 +316,7 @@ def _login_back(
 
 class ClaudeCodeAdapter(TracedAdapter):
     name = "claude-code"
+    limits_seen = ("ended", "lost", "delayed")
     provider = "anthropic"
     accepts_audio = False
     harness_wrapper = WRAPPER
@@ -299,22 +368,19 @@ class ClaudeCodeAdapter(TracedAdapter):
         root = isolation.games_root(Path(games_dir or GAMES_DIR).expanduser())
         private_root(root, tighten=games_dir is None)
         self._games_dir = root
-        self._alive: Any = None  # the game folder's GAME_ALIVE lock (not Windows)
-        if has_flock():
-            # After the checks above: a folder left by a killed game never signs
-            # in a user who signed out.
-            finish_left_games(
-                root,
-                self.name,
-                f"home/{LOGIN_FILE}",
-                lambda game, login_home, at_start: _login_back(
-                    game / "home", login_home, at_start, unchanged=True
-                ),
-            )
-            sign_in = _sign_in(self._login_home / LOGIN_FILE) or sign_in
-        self._dir = Path(tempfile.mkdtemp(prefix="game-", dir=root))
-        if has_flock():
-            self._alive = hold_game(self._dir, self.name)
+        self._alive: Any = None  # the game folder's GAME_ALIVE lock
+        # After the checks above: a folder left by a killed game never signs
+        # in a user who signed out.
+        finish_left_games(
+            root,
+            self.name,
+            f"home/{LOGIN_FILE}",
+            lambda game, login_home, at_start: _login_back(
+                game / "home", login_home, at_start, unchanged=True
+            ),
+        )
+        sign_in = _sign_in(self._login_home / LOGIN_FILE) or sign_in
+        self._dir, self._alive = new_game(root, self.name)
         #: The game's Claude Code folder (``CLAUDE_CONFIG_DIR``).
         self._home = self._dir / "home"
         self._skill_root = self._home / "skills"
@@ -329,8 +395,7 @@ class ClaudeCodeAdapter(TracedAdapter):
         #: The folder the agent works in: Write and Edit work only here, and the
         #: zero-shot harness puts each act's sound here.
         self.workdir = self._dir / "work"
-        for d in (self._home, self._ctl, self.workdir):
-            d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        private_dirs(self._home, self._ctl, self.workdir)
         write_private(self._home / LOGIN_FILE, json.dumps({LOGIN_KEY: sign_in}))
         self._login_at_start = _expires(self._home / LOGIN_FILE, self._home)
         self._note_login(self._login_at_start)
@@ -344,7 +409,11 @@ class ClaudeCodeAdapter(TracedAdapter):
             effort=effort,
             reader=ClaudeCodeReader(f"mcp__{MCP_SERVER}__"),
             on=trace,
-            login_files=[self._home / LOGIN_FILE, self._login_home / LOGIN_FILE],
+            login_files=[
+                self._home / LOGIN_FILE,
+                self._login_home / LOGIN_FILE,
+                *secret_files(self._socket_path),
+            ],
             keep_log=keep_harness_log,
         )
         #: Claude Code's stderr goes to the trace log only when one was asked
@@ -366,18 +435,27 @@ class ClaudeCodeAdapter(TracedAdapter):
         self._held: deque[tuple[str, Any] | None] = deque()
         self._next_id = 0
         self._seen = 0  # harness turns already given to Claude Code
+        self._login_seen = 0  # when the game's sign-in was last seen written
         self._skill_sent = False
         self._init_checked = False
         self._reported_model: str | None = None
         #: A failure no later turn can recover from (raised on every call).
         self._fatal: AdapterError | None = None
+        #: Requests a limit refused and Claude Code tried again by itself.
+        self.limit_refusals = 0
+        #: Decisions saved that a fault outside the model would have cost.
+        self.recovered = {"sign_in_renewed": 0}
+        self._asked: dict[str, Any] = {}  # the open turn's input, as a user message
+        self._asked_with = 0.0  # when the sign-in it was asked with expires
+        self._asked_again = False  # this decision's one repeat is used
+        self._limit_rejected = False  # Claude Code's last word on the account's limit
         self._turn_open = False
         #: The tool call the harness holds: (connection, request id, call id).
         self._pending: tuple[McpConn, Any, str] | None = None
         #: Each model sampling's token counts by message id (the most seen), and
-        #: what earlier acts already reported of them.
+        #: the samplings already reported.
         self._samplings: dict[str, dict[str, int]] = {}
-        self._reported: dict[str, dict[str, int]] = {}
+        self._reported: set[str] = set()
         self._streaming: str | None = None  # the sampling being streamed
         self._stopped: set[str] = set()  # samplings that ended
         self._tool_message: dict[str, str] = {}  # tool_use id -> message id
@@ -410,7 +488,7 @@ class ClaudeCodeAdapter(TracedAdapter):
         streams each thinking block empty (checked with Claude Code 2.1.341), so
         an act kept no reasoning unless the model also wrote the act's own
         ``reasoning`` argument."""
-        work = str(self.workdir)
+        work = rule_path(self.workdir)
         allow = [
             "Bash",
             "Read",
@@ -527,11 +605,17 @@ class ClaudeCodeAdapter(TracedAdapter):
         env = scrubbed_env(ENV_DROP)
         env["CLAUDE_CONFIG_DIR"] = str(self._home)
         env["MCP_TOOL_TIMEOUT"] = str(TOOL_TIMEOUT_MS)
+        if sys.platform == "win32":  # the same Bash tool as on Linux and macOS
+            env["CLAUDE_CODE_USE_POWERSHELL_TOOL"] = "0"
+            env["CLAUDE_CODE_GIT_BASH_PATH"] = git_bash() or ""
         return env
 
     def _start(self, inp: ConverseInput) -> None:
         self._skill_file.parent.mkdir(parents=True, exist_ok=True)
-        self._skill_file.write_text(skill_text(inp.system), encoding="utf-8")
+        # The model reads these bytes: the same line ends on every system.
+        self._skill_file.write_text(
+            skill_text(inp.system), encoding="utf-8", newline="\n"
+        )
         self._settings.write_text(json.dumps(self.settings(), indent=1), "utf-8")
         # The user settings file of the game's Claude Code folder: empty, and
         # read-only in the sandbox, so the agent cannot add settings of its own.
@@ -591,17 +675,21 @@ class ClaudeCodeAdapter(TracedAdapter):
         if self._held:
             item = self._held.popleft()
         else:
-            left = deadline - time.monotonic()
-            if left <= 0:
-                raise TimeoutError
-            try:
-                item = self._inbox.get(timeout=left)
-            except queue.Empty as exc:
-                raise TimeoutError from exc
+            item = self._wait(deadline)
         if item is None:
             self._held.appendleft(None)  # every later read fails the same way
             raise self._exited()
         return item
+
+    def _wait(self, deadline: float) -> tuple[str, Any] | None:
+        """The next message, looking for a renewed sign-in meanwhile."""
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError
+            self._pass_login_on()
+            with contextlib.suppress(queue.Empty):
+                return self._inbox.get(timeout=min(left, LOGIN_LOOK_S))
 
     def _exited(self) -> AdapterFatal:
         """claude's exit ends the game: this adapter never starts claude again
@@ -640,6 +728,8 @@ class ClaudeCodeAdapter(TracedAdapter):
         r: ToolResult = found[0]
         self._bridge.answer(conn, rid, r)
         self._pending = None
+        said = UserTurn(f"The {r.name} result: {r.text}", r.images)
+        self._asked = self._user_message([said])
 
     # ------------------------------------------------------------ events
 
@@ -668,6 +758,20 @@ class ClaudeCodeAdapter(TracedAdapter):
             )
             if status != "connected":
                 self._fatal = AdapterFatal(f"the {MCP_SERVER} tool server is {status}")
+        if sys.platform == "win32" and self._fatal is None:
+            # The tools are part of what is measured: never play without Bash or with
+            # one that is not the game's. A version may name fewer at its start.
+            tools = msg.get("tools")
+            has = {str(t) for t in tools} if isinstance(tools, list) else set()
+            has = {t for t in has if not t.startswith("mcp__")}
+            game = set(self.tools_on())
+            if "Bash" not in has or has - game:
+                self._fatal = AdapterFatal(
+                    f"claude offers the tools {', '.join(sorted(has)) or '(none)'} here, "
+                    f"not this game's {', '.join(sorted(game))}. " + NO_GIT_BASH
+                )
+            elif has != game:
+                report("claude does not name these tools: %s", ", ".join(game - has))
         if self._fatal is not None:
             # The game cannot be played this way: stop Claude Code before the
             # model is asked anything. It is not started again in a game, so
@@ -698,6 +802,11 @@ class ClaudeCodeAdapter(TracedAdapter):
         kind = msg.get("type")
         if kind == "system" and msg.get("subtype") == "init":
             self._check_init(msg)
+        elif kind == "system" and msg.get("subtype") == "api_retry":
+            self.limit_refusals += msg.get("error_status") == 429
+        elif kind == "rate_limit_event":
+            info = msg.get("rate_limit_info") or {}
+            self._limit_rejected = info.get("status") == "rejected"
         elif kind == "stream_event":
             ev = msg.get("event") or {}
             if ev.get("type") == "message_start":
@@ -725,14 +834,53 @@ class ClaudeCodeAdapter(TracedAdapter):
         if not msg.get("is_error"):
             return None
         why = msg.get("result") or msg.get("subtype") or "error"
-        return AdapterError(f"claude turn failed: {str(why)[:400]}")
+        said = USAGE_LIMIT.search(str(why))
+        status = msg.get("api_error_status")
+        if said or (status == 429 and self._limit_rejected):
+            resets = said.group(1) if said else None
+            self._fatal = usage_limit("claude", "HTTP 429", (resets or "").strip())
+            return self._fatal
+        # No sampling has ended: the login or the model never worked in this game.
+        if not self._stopped and (
+            first_call_refused(status, str(why)) or _sign_in_refused(status, str(why))
+        ):
+            self._fatal = refused_at_first("claude", self.model, str(why)[:400])
+            return self._fatal
+        return call_missed(
+            f"claude turn failed: {str(why)[:400]}", limited=status == 429
+        )
+
+    def _ask_again(self, msg: dict[str, Any], deadline: float) -> bool:
+        """After a turn that ended on a refused sign-in, wait shortly for a newer one
+        and give the same input once more; False when the turn ended otherwise or
+        this decision was already repeated. Games and other sessions share one
+        sign-in: when one of them renews it, a request with the old one is refused."""
+        why = str(msg.get("result") or "")
+        status = msg.get("api_error_status")
+        refused = msg.get("is_error") and _sign_in_refused(status, why)
+        if not refused or self._asked_again:
+            return False
+        self._asked_again = True
+        until = min(deadline, time.monotonic() + SIGN_IN_WAIT_S)
+        while True:
+            self._sync_login()
+            if _expires(self._home / LOGIN_FILE, self._home) > self._asked_with:
+                break
+            if time.monotonic() >= until:
+                break
+            time.sleep(0.25)
+        self._send(self._asked)
+        self._turn_open = True
+        return True
 
     def _invoke_skill(self, deadline: float) -> None:
         """The first message: ``/aubg-match``, which puts the harness's prompt
         into the conversation; wait for the model's answer to it."""
-        self._send(
-            {"type": "user", "message": {"role": "user", "content": f"/{SKILL_NAME}"}}
-        )
+        self._asked = {
+            "type": "user",
+            "message": {"role": "user", "content": f"/{SKILL_NAME}"},
+        }
+        self._send(self._asked)
         self._turn_open = True
         thoughts: list[str] = []
         texts: list[str] = []
@@ -748,6 +896,9 @@ class ClaudeCodeAdapter(TracedAdapter):
                 self._event(item, thoughts, texts)
                 if item.get("type") == "result":
                     self._turn_open = False
+                    if self._ask_again(item, deadline):
+                        thoughts, texts = [], []  # the refusal's own words
+                        continue
                     err = self._result_error(item)
                     if err is not None:
                         raise err
@@ -813,6 +964,9 @@ class ClaudeCodeAdapter(TracedAdapter):
         checked when the adapter was made)."""
         if not isolation.required():
             require_program(self._claude, "Claude Code", "CLAUDE_BIN")
+            check_command(self._claude, self.command()[1:], "Claude Code", "CLAUDE_BIN")
+            if sys.platform == "win32" and git_bash() is None:
+                raise AdapterError(NO_GIT_BASH)
 
     def converse(self, inp: ConverseInput) -> ModelTurn:
         t0 = time.monotonic()
@@ -820,6 +974,8 @@ class ClaudeCodeAdapter(TracedAdapter):
         if self._fatal is not None:
             raise self._fatal
         self._sync_login()
+        self._asked_with = _expires(self._home / LOGIN_FILE, self._home)
+        self._asked_again = False
         if self._proc is None:
             self._start(inp)
         new = inp.turns[self._seen :]
@@ -833,11 +989,14 @@ class ClaudeCodeAdapter(TracedAdapter):
         if users:
             if self._turn_open:
                 self._interrupt()  # the harness moved on (a missed decision)
-            self._send(self._user_message(users))
+            self._asked = self._user_message(users)
+            self._send(self._asked)
             self._turn_open = True
         if not self._turn_open:
             raise AdapterError("no open turn and no new message")
-        return self._until_call_or_end(t0, deadline)
+        out = self._until_call_or_end(t0, deadline)
+        self.recovered["sign_in_renewed"] += self._asked_again
+        return out
 
     def _until_call_or_end(self, t0: float, deadline: float) -> ModelTurn:
         thoughts: list[str] = []
@@ -855,6 +1014,9 @@ class ClaudeCodeAdapter(TracedAdapter):
                 self._event(item, thoughts, texts)
                 if item.get("type") == "result":
                     self._turn_open = False
+                    if self._ask_again(item, deadline):
+                        thoughts, texts = [], []  # the refusal's own words
+                        continue
                     err = self._result_error(item)
                     if err is not None:
                         raise err
@@ -911,40 +1073,10 @@ class ClaudeCodeAdapter(TracedAdapter):
         thoughts: list[str],
         t0: float,
     ) -> ModelTurn:
-        # Each act carries the samplings since the previous act, and what an
-        # earlier sampling said after that act (its final output count):
-        # every token counts once.
-        delta = dict.fromkeys(
-            (
-                "input_tokens",
-                "cache_read_input_tokens",
-                "cache_creation_input_tokens",
-                "output_tokens",
-            ),
-            0,
-        )
-        calls_n = 0
-        for mid, seen in self._samplings.items():
-            before = self._reported.get(mid)
-            if before is None:
-                calls_n += 1
-                before = {}
-            for key in delta:
-                delta[key] += max(0, seen.get(key, 0) - before.get(key, 0))
-            self._reported[mid] = dict(seen)
-        read = delta["cache_read_input_tokens"]
-        written = delta["cache_creation_input_tokens"]
-        usage = Usage(
-            provider=self.provider,
-            model=self.model,
-            calls=calls_n,
-            input_tokens=delta["input_tokens"] + read + written,
-            cached_input_tokens=read,
-            cache_write_input_tokens=written,
-            output_tokens=delta["output_tokens"],
-            model_wall_s=round(time.monotonic() - t0, 3),
-            billing="subscription",
-        )
+        # A sampling that still writes after its act was handed over (a second
+        # call in the same answer) has not said its output yet.
+        writing = self._streaming if self._turn_open else None
+        usage = self._take_usage({writing} - self._stopped, time.monotonic() - t0)
         return ModelTurn(
             assistant=AssistantTurn("\n".join(texts), calls, raw=None),
             # Claude Code asks for the model's thinking as summarized updates,
@@ -954,10 +1086,54 @@ class ClaudeCodeAdapter(TracedAdapter):
             usage=usage,
         )
 
+    def _take_usage(self, not_yet: set[str | None], wall_s: float) -> Usage:
+        """The samplings since the previous act, each reported once and whole: a
+        call and its tokens are never on two acts. One of ``not_yet`` waits for a
+        later act or the end; an act that carries none says ``calls: 0``."""
+        total: Counter[str] = Counter()
+        calls = 0
+        for mid, seen in self._samplings.items():
+            if mid not in self._reported and mid not in not_yet:
+                self._reported.add(mid)
+                total.update(seen)
+                calls += 1
+        read = total["cache_read_input_tokens"]
+        written = total["cache_creation_input_tokens"]
+        return Usage(
+            provider=self.provider,
+            model=self.model,
+            calls=calls,
+            input_tokens=total["input_tokens"] + read + written,
+            cached_input_tokens=read,
+            cache_write_input_tokens=written,
+            output_tokens=total["output_tokens"],
+            model_wall_s=round(wall_s, 3),
+            billing="subscription",
+        )
+
+    def unreported_usage(self) -> Usage | None:
+        """For the game's end: the samplings no act carried, with what Claude Code
+        has said of them by now. Nothing more is asked of it."""
+        try:
+            while True:
+                item = self._inbox.get_nowait()
+                if item is None:
+                    self._held.append(None)  # it exited: every later read says so
+                    break
+                if item[0] == "out":
+                    self._event(item[1], [], [])
+        except (queue.Empty, AdapterError):
+            pass
+        usage = self._take_usage(set(), 0.0)
+        return usage if usage.calls else None
+
     def close(self) -> None:
         """Stop Claude Code, copy a refreshed login back, close the trace and
         remove the game's folders (the work folder's sound files are in the run
         folder)."""
+        if self._proc is not None and sys.platform == "win32":
+            stop_program(self._proc)
+            self._proc = None
         if self._proc is not None:
             try:
                 if self._proc.stdin is not None:
@@ -983,10 +1159,8 @@ class ClaudeCodeAdapter(TracedAdapter):
         if hasattr(self, "_agent_box"):
             self._agent_box.close()
         self.agent_trace.keep_harness_log(self._home)
-        shutil.rmtree(self._dir, ignore_errors=True)
-        if self._alive is not None:
-            self._alive.close()
-            self._alive = None
+        remove_game(self._dir, self._alive)
+        self._alive = None
 
     def _sync_login(self) -> None:
         """Before Claude Code starts and at each decision: a newer subscription
@@ -1009,6 +1183,23 @@ class ClaudeCodeAdapter(TracedAdapter):
                 write_private(game_login, json.dumps({LOGIN_KEY: newer}))
             elif self._copy_login_back():
                 self._note_login(_expires(game_login, self._home))
+        except OSError:
+            pass
+
+    def _pass_login_on(self) -> None:
+        """While Claude Code works: a sign-in it has just renewed goes to the login
+        folder now, not at the next decision. The renewal may have ended the one that
+        other games and sessions still use, and they wait for this one."""
+        try:
+            written = (self._home / LOGIN_FILE).lstat().st_mtime_ns
+            if (
+                written == self._login_seen
+                or _sign_in(self._home / LOGIN_FILE, self._home) is None
+            ):
+                return
+            if self._copy_login_back():
+                self._note_login(_expires(self._home / LOGIN_FILE, self._home))
+            self._login_seen = written  # a copy that failed is tried again
         except OSError:
             pass
 

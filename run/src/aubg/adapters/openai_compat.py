@@ -18,6 +18,7 @@ from typing import Any
 import httpx
 
 from aubg.adapters.base import (
+    LIMITED,
     AdapterError,
     AssistantTurn,
     ConverseInput,
@@ -28,16 +29,22 @@ from aubg.adapters.base import (
     ToolCall,
     Turn,
     UserTurn,
+    call_missed,
     count_images,
     decision_from_answer,
     extract_json_object,
+    first_call_refused,
     parse_arguments,
+    quota_used_up,
+    refused_at_first,
+    usage_limit,
 )
 from aubg.wire.models import ReasoningKind, Usage
 
 
 class OpenAICompatAdapter:
     name = "openai-compat"
+    limits_seen = ("ended", "lost", "delayed")
     #: Sound goes as an ``input_audio`` part; a model without sound input may
     #: be refused by its endpoint (send_audio=False turns it off).
     accepts_audio = True
@@ -64,6 +71,21 @@ class OpenAICompatAdapter:
         self._max_tokens = max_tokens
         self._http = http or httpx.Client()
         self._self_hosted = self_hosted
+        self._answered = False  # whether the endpoint answered a model call yet
+
+    def _refused(self, resp: httpx.Response) -> AdapterError:
+        status = resp.status_code
+        # No 429 ends the game here: its words do not say whether the limit passes.
+        if quota_used_up(status, resp.text, resp, quota_code=False):
+            return usage_limit("the model endpoint", f"HTTP {status}")
+        text = f"model endpoint answered {status}"
+        if not self._answered and first_call_refused(status, resp.text):
+            return refused_at_first(
+                "the model endpoint",
+                self.model,
+                f"HTTP {status} (OPENAI_COMPAT_API_KEY)",
+            )
+        return call_missed(text, limited=status in LIMITED)
 
     def _messages(self, inp: DecisionInput) -> list[dict[str, Any]]:
         content: list[dict[str, Any]] = [{"type": "text", "text": inp.text}]
@@ -103,7 +125,8 @@ class OpenAICompatAdapter:
             raise AdapterError(f"model call failed: {exc}") from exc
         wall = time.monotonic() - t0
         if resp.status_code != 200:
-            raise AdapterError(f"model endpoint answered {resp.status_code}")
+            raise self._refused(resp)
+        self._answered = True
         data = resp.json()
         try:
             msg = data["choices"][0]["message"]
@@ -225,7 +248,8 @@ class OpenAICompatAdapter:
             raise AdapterError(f"model call failed: {exc}") from exc
         wall = time.monotonic() - t0
         if resp.status_code != 200:
-            raise AdapterError(f"model endpoint answered {resp.status_code}")
+            raise self._refused(resp)
+        self._answered = True
         data = resp.json()
         try:
             choice = data["choices"][0]

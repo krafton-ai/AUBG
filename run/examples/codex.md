@@ -6,12 +6,15 @@ Codex adapter; the second lets Codex drive the MCP server with a task card.
 ## Play the sample harness through Codex
 
 `aubg play --adapter codex` plays the zero-shot harness with the model of your
-Codex login (a ChatGPT sign-in works; no API key is used or passed on):
+Codex login (a ChatGPT sign-in works; no API key is used or passed on).
+
+Install from the folder of README.md (see its "Quick start"). `codex login` is needed once, if
+you have not signed in. `aubg doctor` finds Codex and its login and starts no game.
 
 ```bash
-pip install -e "run[media]"          # beside README.md; see its "Quick start"
-codex login                          # once, if you have not signed in
-aubg doctor --adapter codex          # finds Codex and its login; starts no game
+pip install -e "run[media]"
+codex login
+aubg doctor --adapter codex
 aubg play --adapter codex --model <model-id> --effort high
 ```
 
@@ -37,7 +40,10 @@ What happens in a game:
   as images.
 - Codex's basic tools stay on: shell commands in the game's work folder (no
   network), viewing images and web search (`--no-web-search` turns web search
-  off). Its screen, browser, app, plugin, MCP and sub-agent features are off.
+  off). Its screen, browser, app, plugin and MCP features are off. Codex still
+  offers most models its own sub-agent tools (seen with 0.177.3), although the
+  client asks for them to be off; no text of the game asks for one.
+  On Windows, Codex lets its commands read files but not write them.
   Each act's sound is a WAV file in the work folder, named in the act result;
   what the agent does with it is its own.
 - Each game gets its own Codex home under `~/.cache/aubg/codex` with your login
@@ -45,10 +51,11 @@ What happens in a game:
   game. A login Codex refreshed during the game is copied back only if your main
   login did not change meanwhile. The folder is deleted when the game ends or you
   stop it. One that was killed outright (`kill -9`, a crash) leaves its `game-*` folder,
-  with that copy of your login, until your next Codex game removes it, on Linux and
-  macOS. Remove a leftover `game-*` folder by hand, when no Codex game is running, on
-  Windows and when an older client left it (before 2026-12-09 on Linux, before
-  2026-12-22 on macOS). A trace stays in
+  with that copy of your login, until your next Codex game removes it. Remove a leftover
+  `game-*` folder by hand, when no Codex game is running, when an older client left it
+  (before 2026-12-09 on Linux, before 2026-12-22 on macOS, before 0.1.3 on Windows).
+  On Windows, as elsewhere, other users of the computer cannot open the folder; its
+  administrators and other programs that run as you can. A trace stays in
   `~/.cache/aubg/traces/<session_id>.jsonl` (see "Agent trace" in
   the client's `docs/harness.md`).
 - On Linux with `bwrap`, the app server runs in a sandbox: your key's folder,
@@ -73,10 +80,10 @@ These games rank on their own harness row. Codex reports its token usage with
 
 ## Let Codex drive the MCP server
 
-1. Install the client with the MCP extra:
+1. Install the client with the MCP extra, in the folder of README.md (see its "Quick start"):
 
    ```bash
-   pip install -e "run[mcp,media]"    # beside README.md; see its "Quick start"
+   pip install -e "run[mcp,media]"
    ```
 
 2. Add the server to `~/.codex/config.toml`:
@@ -109,7 +116,7 @@ network access to the API host.
 When session rules advertise PCM, the new-chunk file condition is explicit:
 
 ```sh
-aubg play --adapter codex --setting realtime --send-audio --label pcm-check
+aubg play --adapter codex --model <model-id> --setting realtime --send-audio --label pcm-check
 ```
 
 Codex still runs through app-server with the AUBG skill and dynamic tools. The

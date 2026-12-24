@@ -14,6 +14,8 @@ Layout::
         acts.jsonl             one line per act sent (request, reply summary);
                                realtime adds one line per ack or refusal
         latency.json           realtime: the server's latest latency stats
+        stream.json            realtime: the losses of the stream, and how long the
+                               agent was without it (:mod:`aubg.stream_record`)
         timing.json            the anchor of the per-act ``timing`` stamps
         usage.jsonl            one line per act with model usage
         last_reply.json        the latest act reply
@@ -24,14 +26,18 @@ Layout::
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
+import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from aubg.progress import report
 from aubg.wire.models import ActReply
 
 DEFAULT_ROOT = "aubg-runs"
@@ -42,6 +48,11 @@ _IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png")
 #: How long a start answered "your game machine is starting" keeps its client token
 #: for the next start (the server keeps the waking machine for it about 15 min).
 PENDING_START_S = 15 * 60.0
+#: Windows refuses to replace a file while another program (``aubg watch``, a virus
+#: scanner) reads it. The replace is tried again for a fifth of a second; then the
+#: file is written in place, which a reader allows.
+REPLACE_TRIES = 11
+REPLACE_WAIT_S = 0.02
 
 
 def runs_root(root: str | Path | None = None) -> Path:
@@ -58,6 +69,30 @@ def local_name(ref: str, fallback: str = "file") -> str:
     return name[:120] or fallback
 
 
+def check_writable(
+    root: str | Path | None, so_far: str = "no game was asked for"
+) -> None:
+    """Raise ``OSError`` when the runs folder cannot be written: asked before a game
+    is requested or resumed, since a started game counts even when nothing can be kept
+    of it. ``so_far`` says in the error what became of the game."""
+    base = runs_root(root)
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryFile(dir=base):
+            pass
+    except OSError as err:
+        raise OSError(
+            f"cannot write to {base} ({err.strerror or err}); {so_far}. "
+            "Use a folder you can write to: --runs-dir DIR or AUBG_RUNS_DIR"
+        ) from err
+
+
+def _beside(p: Path) -> tuple[Path, Path]:
+    """Where the content of ``p`` waits until ``p`` holds it, and where it stays when
+    Windows refuses ``p``."""
+    return p.with_name(f".{p.name}.tmp"), p.with_name(f"{p.stem}-new{p.suffix}")
+
+
 class RunStore:
     def __init__(self, session_id: str, root: str | Path | None = None) -> None:
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", session_id):
@@ -65,6 +100,7 @@ class RunStore:
         self.root = runs_root(root)
         self.session_id = session_id
         self.dir = self.root / session_id
+        self._refused: set[Path] = set()
 
     # ------------------------------------------------------------------ paths
 
@@ -85,12 +121,57 @@ class RunStore:
         return p
 
     def write_atomic(self, name: str, data: bytes) -> Path:
-        """Write a file so a concurrent reader (``aubg watch``) never sees half."""
+        """Write a file so a concurrent reader (``aubg watch``) never sees half. Only
+        on Windows, under a reader that hardly lets go of it, it can. Where Windows
+        refuses that too, the content stays under the returned other name."""
         p = self.path(name)
-        tmp = p.with_name(f".{p.name}.tmp")
+        tmp = _beside(p)[0]
         tmp.write_bytes(data)
-        os.replace(tmp, p)
+        for left in reversed(range(REPLACE_TRIES)):
+            try:
+                os.replace(tmp, p)
+                return self._written(p)
+            except PermissionError:
+                if sys.platform != "win32":
+                    raise
+                if left:
+                    time.sleep(REPLACE_WAIT_S)
+        try:
+            p.write_bytes(data)
+            whole = p.read_bytes() == data
+        except PermissionError:
+            whole = False
+        if not whole:
+            return self._keep_beside(p, tmp)
+        with contextlib.suppress(PermissionError):
+            tmp.unlink(missing_ok=True)
+        return self._written(p)
+
+    def _written(self, p: Path) -> Path:
+        """``p`` holds its newest content: a copy kept beside it is out of date."""
+        if sys.platform == "win32":
+            self._refused.discard(p)
+            with contextlib.suppress(PermissionError):
+                _beside(p)[1].unlink(missing_ok=True)
         return p
+
+    def _keep_beside(self, p: Path, tmp: Path) -> Path:
+        """Another program holds ``p`` closed to every write: no reason to lose the
+        content or to end the game. Said once, until ``p`` is written again."""
+        kept = _beside(p)[1]
+        try:
+            os.replace(tmp, kept)
+        except PermissionError:
+            kept = tmp
+        if p not in self._refused:
+            self._refused.add(p)
+            report(
+                "Windows does not let this program write %s: another program holds it. "
+                "Its new content is in %s.",
+                p,
+                kept,
+            )
+        return kept
 
     def write_json(self, name: str, obj: Any) -> Path:
         text = json.dumps(obj, indent=2, ensure_ascii=False) + "\n"
@@ -114,10 +195,25 @@ class RunStore:
         return self.write_json("last_reply.json", reply.model_dump(mode="json"))
 
     def load_last_reply(self) -> ActReply | None:
+        """The newest whole one: on Windows a stop in the middle of a write in place
+        leaves half a file, with the whole content beside it. An older one is not
+        opened, since another program may still hold it."""
         p = self.dir / "last_reply.json"
-        if not p.exists():
-            return None
-        return ActReply.model_validate_json(p.read_text("utf-8"))
+        found: list[tuple[float, Path]] = []
+        for f in (p, *_beside(p)):
+            with contextlib.suppress(FileNotFoundError):
+                found.append((f.stat().st_mtime, f))
+        broken: ValueError | None = None
+        for _, f in sorted(found, key=lambda one: one[0], reverse=True):
+            try:
+                return ActReply.model_validate_json(f.read_bytes())
+            except FileNotFoundError:
+                continue
+            except ValueError as err:
+                broken = broken or err
+        if broken is not None:
+            raise broken
+        return None
 
     def read_jsonl(self, name: str) -> list[dict[str, Any]]:
         p = self.dir / name

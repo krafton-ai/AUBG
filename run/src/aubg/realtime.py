@@ -19,6 +19,7 @@ import asyncio
 import dataclasses
 import json
 import logging
+import math
 import re
 import sys
 import time
@@ -33,11 +34,12 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 
 from aubg import __version__
-from aubg.api import _redact, _validate_api_key
+from aubg.api import _redact, _refuse_clear_text, _validate_api_key
 from aubg.extra import install_hint
 from aubg.progress import report
 from aubg.realtime_audio import AudioWindow, PcmBuffer
 from aubg.store import RunStore
+from aubg.stream_record import StreamRecord
 from aubg.video import VideoDecodeError, VideoDecoder
 from aubg.wire.models import (
     MediaRules,
@@ -74,6 +76,11 @@ FATAL_CLOSE_CODES = {
 }
 #: Largest message accepted (a 1024x576 key frame fits with room to spare).
 MAX_MESSAGE_BYTES = 8 * 1024 * 1024
+#: The longest a client goes on without one connection, when the server has not said
+#: how long the game may last (``rules.wall_cap_s``, the same number today).
+LONGEST_GAME_S = 3600.0
+#: The longest pause between two tries.
+MAX_PAUSE_S = 10.0
 
 
 class RealtimeUnavailable(ImportError):
@@ -173,7 +180,7 @@ def stream_url(base_url: str, session_id: str, stream_path: str = "stream") -> s
 
     The host is the ASCII name httpx sends the API's HTTP requests to (IDNA 2008),
     so the stream, which carries the key, goes to the same host; any userinfo in
-    the base is dropped."""
+    the base is dropped. Plain http (or ws) is accepted only to this machine."""
     parts = urlsplit(base_url.rstrip("/"))
     scheme = {"http": "ws", "https": "wss"}.get(parts.scheme, parts.scheme)
     if scheme not in ("ws", "wss"):
@@ -187,6 +194,7 @@ def stream_url(base_url: str, session_id: str, stream_path: str = "stream") -> s
         raise ValueError(
             f"base URL needs a host (no IPv6 zone) and a nonzero port: {base_url!r}"
         )
+    _refuse_clear_text(scheme, host)
     netloc = f"[{host}]" if ":" in host else host
     if url.port is not None:
         netloc += f":{url.port}"
@@ -299,7 +307,12 @@ async def websockets_connector(url: str, headers: dict[str, str]) -> Connection:
     handshake is redirected to another origin. A ``wss`` stream trusts the same
     certificates as the API's HTTP requests (httpx's), not the system store that
     websockets reads by default: some Python installs have an empty one, and the
-    game was then asked for and never seen."""
+    game was then asked for and never seen.
+
+    An answer that says nothing about the game or the key is an :class:`OSError`,
+    which :meth:`RealtimeClient.run` tries again: 429, any 5xx (a restart, a gateway
+    in front of the server, a server that is busy) and a connection dropped during
+    the handshake. Any other refusal is final, a :class:`StreamError`."""
     api_key = next(
         (
             value.removeprefix("Bearer ")
@@ -312,7 +325,15 @@ async def websockets_connector(url: str, headers: dict[str, str]) -> Connection:
         _validate_api_key(api_key)
     secrets = (api_key,) if api_key else ()
     connect = _require_websockets()
-    from websockets.exceptions import InvalidStatus
+    # The proxy's two came with websockets 15; the realtime extra asks for 17 or later.
+    from websockets.exceptions import (
+        InvalidHandshake,
+        InvalidMessage,
+        InvalidProxyMessage,
+        InvalidProxyStatus,
+        InvalidStatus,
+        ProxyError,
+    )
 
     tls = {"ssl": httpx.create_ssl_context()} if urlsplit(url).scheme == "wss" else {}
     try:
@@ -331,10 +352,9 @@ async def websockets_connector(url: str, headers: dict[str, str]) -> Connection:
         )
     except InvalidStatus as exc:
         status = exc.response.status_code
-        if status in (429, 503):
-            # Busy or over a stream cap: worth another try after the backoff.
+        if status == 429 or status >= 500:
             raise ConnectionRefusedError(
-                f"the server is busy ({status}); retrying"
+                f"the server is busy or restarting ({status}); retrying"
             ) from None
         code = {401: "key_invalid", 404: "not_found", 409: "wrong_setting"}.get(
             status, f"http_{status}"
@@ -361,6 +381,25 @@ async def websockets_connector(url: str, headers: dict[str, str]) -> Connection:
                     if isinstance(body.get(k), str) and body[k]
                 }
         raise StreamError(code, detail, **ids) from None
+    except (InvalidMessage, InvalidProxyMessage) as exc:
+        # Accepted and then dropped, or cut in the middle of the answer.
+        raise ConnectionResetError(
+            f"the connection was dropped during the handshake ({type(exc).__name__})"
+        ) from None
+    except InvalidProxyStatus as exc:
+        status = exc.response.status_code
+        said = f"your proxy did not open the connection ({status})"
+        if status == 429 or status >= 500:
+            raise ConnectionRefusedError(f"{said}; retrying") from None
+        raise StreamError(f"proxy_{status}", said) from None
+    except ProxyError as exc:  # a SOCKS proxy: the reason is in the error's cause
+        raise ConnectionRefusedError(
+            f"your proxy did not open the connection ({exc.__cause__ or exc}); retrying"
+        ) from None
+    except InvalidHandshake as exc:  # an answer that no later try makes a stream
+        raise StreamError(
+            "handshake_failed", f"the answer is not a stream's: {exc}"
+        ) from None
 
 
 def _close_reason(exc: BaseException) -> str:
@@ -411,6 +450,12 @@ class RealtimeClient:
     Run :meth:`run` as a task; from other coroutines call :meth:`wait_frame`,
     :meth:`send_act`, :meth:`wait_ack` and :meth:`end`. ``connect`` and ``sleep``
     are injectable for tests.
+
+    A lost stream is opened again until the server says that the game is over or
+    refuses the key: the match goes on without its agent, so there is no number of
+    tries after which stopping is right. ``max_reconnects`` sets one, counted from
+    the last connection that delivered the stream. :attr:`record` says what the
+    agent missed (:mod:`aubg.stream_record`).
     """
 
     _timing: _StreamTiming | None = None
@@ -437,7 +482,7 @@ class RealtimeClient:
         connect: Connector | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
-        max_reconnects: int = 10,
+        max_reconnects: float = math.inf,
         reconnect_backoff_s: float = 0.5,
         frame_save_interval_s: float = 0.25,
         video_decoder: VideoDecoder | None = None,
@@ -482,6 +527,11 @@ class RealtimeClient:
         self.pings_answered = 0
         self.frames_received = 0
         self.reconnects = 0
+        self.record = StreamRecord(session_id, store, clock=clock)
+        #: When the stream was last there (at first, when :meth:`run` began).
+        self._last_there = 0.0
+        #: Tries in a row that brought no stream.
+        self._failures = 0
         self.ignored_messages = 0
 
         self._ws: Connection | None = None
@@ -517,52 +567,80 @@ class RealtimeClient:
 
         Returns the ``ended`` message (None when closed locally). Raises
         :class:`StreamError` on an unrecoverable close (bad key, unknown
-        session, not a playing realtime session) or after too many reconnects.
+        session, not a playing realtime session), or when no connection came for as
+        long as a game can last.
         """
-        failures = 0
+        self._failures = 0
+        self._last_there = self._clock()
+        self.record.begin()
+        state, code = "failed", "crashed"
         try:
             while not self._closing and self.ended is None:
                 self._check_origin()  # before the key goes into a handshake
+                began = self.record.now()
                 try:
                     ws = await self._connect(self.url, dict(self._headers))
                 except StreamError:
                     raise
                 except (OSError, asyncio.TimeoutError) as exc:
-                    failures = await self._backoff(failures, exc)
+                    self.record.failed_try(self._why(exc), since=began)
+                    self._failures = await self._backoff(self._failures, exc)
                     continue
                 self._ws = ws
                 self._ws_index = self._sockets
                 self._sockets += 1
                 self._connected.set()
                 try:
-                    if await self._read(ws):
-                        failures = 0
+                    await self._read(ws)
                 except StreamError:
                     raise
                 except Exception as exc:  # classified below; others propagate
                     if not (_is_closed(exc) or isinstance(exc, OSError)):
                         raise
-                    code = _close_code(exc)
-                    if code == CLOSE_ENDED or self.ended is not None:
+                    closed = _close_code(exc)
+                    if closed == CLOSE_ENDED or self.ended is not None:
+                        state = "ended"
                         break
-                    if code == CLOSE_KEY:
+                    if closed == CLOSE_KEY:
                         raise _key_closed(exc, self.session_id) from exc
-                    if code in FATAL_CLOSE_CODES:
+                    if (
+                        closed == CLOSE_WRONG_SETTING
+                        and _close_reason(exc) == "not_playing"
+                    ):
+                        if self.hello is not None:  # it played: the game is over
+                            state = "ended"
+                            break
                         raise StreamError(
-                            FATAL_CLOSE_CODES[code],
-                            f"the server closed the stream ({code})",
-                            code,
+                            "not_playing", "the game is not playing", closed
+                        ) from exc
+                    if closed in FATAL_CLOSE_CODES:
+                        raise StreamError(
+                            FATAL_CLOSE_CODES[closed],
+                            f"the server closed the stream ({closed})",
+                            closed,
                         ) from exc
                     if self._closing:
                         break
-                    failures = await self._backoff(failures, exc)
+                    if self._failures == 0:  # it had delivered the stream
+                        self._last_there = self._clock()
+                    self.record.lost(self._why(exc))
+                    self._failures = await self._backoff(self._failures, exc)
                 finally:
                     await _quiet_close(ws)
                     self._connected.clear()
                     self._ws = None
                     self._ws_index = None
+            if self.ended is not None:
+                state = "ended"
+            elif state != "ended":
+                state = "closed"
+            code = None
             return self.ended
+        except asyncio.CancelledError:
+            state, code = "closed", None
+            raise
         except StreamError as exc:
+            code = _redact(exc.code, self._secrets)
             raise StreamError(
                 _redact(exc.code, self._secrets),
                 _redact(exc.detail, self._secrets),
@@ -575,6 +653,7 @@ class RealtimeClient:
             self._frame_event.set()
             for ev in self._ack_events.values():
                 ev.set()
+            self.record.finish(state, code)
 
     def _check_origin(self) -> None:
         """Raise :class:`aubg.api.ForeignOriginError` unless :attr:`url` still has
@@ -590,23 +669,37 @@ class RealtimeClient:
         if now != self._origin:
             raise ForeignOriginError(_origin_text(now), _origin_text(self._origin))
 
+    def _why(self, exc: BaseException) -> str:
+        return _redact(str(exc) or type(exc).__name__, self._secrets)
+
     async def _backoff(self, failures: int, exc: BaseException) -> int:
+        """Pause before the next try, longer each time; raise when to stop.
+
+        The limit in time is the longest a game can last
+        (``rules.wall_cap_s``): with no connection for that long, the game that
+        this client had is over, whatever the server would say."""
         failures += 1
-        why = _redact(str(exc) or type(exc).__name__, self._secrets)
+        limited = self.max_reconnects < math.inf
+        of = f" of {self.max_reconnects + 1:.0f}" if limited else ""
         report(
-            "The game's stream is not connected (try %d of %d): %s",
+            "The game's stream is not connected (try %d%s): %s",
             failures,
-            self.max_reconnects + 1,
-            why,
+            of,
+            self._why(exc),
         )
-        if failures > self.max_reconnects:
+        away = self._clock() - self._last_there
+        longest = self.hello.rules.wall_cap_s if self.hello else LONGEST_GAME_S
+        if failures > self.max_reconnects or away >= longest:
             raise StreamError(
-                "connection_error", f"stream lost {failures} times in a row: {exc}"
+                "connection_error",
+                f"stream lost {failures} times in a row, for {away:.0f} s: {exc}",
             ) from exc
         self.reconnects += 1
         if self._pcm is not None:
             self._pcm.mark_discontinuity()
-        await self._sleep(min(self.reconnect_backoff_s * 2 ** (failures - 1), 10.0))
+        # The power is bounded: 2.0 ** 1024 is an OverflowError.
+        pause = self.reconnect_backoff_s * 2 ** min(failures - 1, 16)
+        await self._sleep(min(pause, MAX_PAUSE_S))
         return failures
 
     async def _read(self, ws: Connection) -> bool:
@@ -614,6 +707,7 @@ class RealtimeClient:
         got_hello = False
         while True:
             msg = await ws.recv()
+            self.record.heard()
             arrived = self._clock() if self._timing is not None else None
             if isinstance(msg, bytes | bytearray | memoryview):
                 if arrived is None:
@@ -627,10 +721,15 @@ class RealtimeClient:
                 self.ignored_messages += 1  # newer server, unknown message
                 continue
             if isinstance(parsed, StreamPing):
+                # The answer first: the server measures the time to it.
                 await self._send_text(StreamPong(id=parsed.id).model_dump_json())
                 self.pings_answered += 1
+                self.record.ping(parsed.t_server_ms)
             elif isinstance(parsed, StreamHello):
                 got_hello = True
+                # It works again: a later loss is counted from here.
+                self._failures = 0
+                self.record.connected()
                 if self._video_decoder is not None:
                     self._video_decoder.reset()
                     if self._timing is not None:
@@ -694,6 +793,7 @@ class RealtimeClient:
         if kind != MEDIA_VIDEO:  # pragma: no cover - unpack_media checks kinds
             return
         now = self._clock()
+        self.record.picture()
         self.frames_received += 1
         codec = self.codec
         if self._video_decoder is not None:

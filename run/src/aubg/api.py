@@ -14,9 +14,11 @@ Retry rules (wire 0.1):
   neither ``maintenance`` nor ``waking``, or a connection error on its ``GET``s
   (observe, the session view) is retried for up to :data:`QUEUED_OUTAGE_BUDGET_S` from the first failure, and
   those tries do not count toward ``max_retries``: a server restart must not end a
-  session that has not started. A session that has started keeps the
-  ``max_retries`` budget, and so does a session after
-  :meth:`AubgClient.leave_queue_wait` (a crash end's own requests);
+  session that has not started. The same goes for the ``observe`` calls of a game
+  that starts, until its first frame: some networks cut a call that stays silent for
+  half a minute. A session that has started keeps the ``max_retries`` budget, and so
+  does a session after :meth:`AubgClient.leave_queue_wait` (a crash end's own
+  requests);
 * a 202 to an act is answered by resending the byte-identical body; the server
   applies an act once per (obs_id, body), so this never acts twice;
 * 400/401/403/404/409/422 are never retried; they raise :class:`AubgError`
@@ -97,6 +99,13 @@ START_WAKE_BUDGET_S = 20 * 60.0
 #: while the session waits its turn; after it the error is raised as before, named
 #: as a queue-wait timeout.
 QUEUED_OUTAGE_BUDGET_S = 30 * 60.0
+#: The longest wait the harness asks for in one call before the first frame. The
+#: server is silent until it answers, a start takes minutes, and some networks cut a
+#: connection that is silent for 30 to 60 s.
+FIRST_FRAME_WAIT_S = 25.0
+#: A connection that breaks this long after the request was cut while the server was
+#: silent; one that breaks sooner failed for another reason.
+SILENT_CUT_S = 10.0
 #: The answers a queued session waits out (with connection errors): the gateway or
 #: the server behind it is not answering.
 GATEWAY_STATUSES = frozenset({502, 503, 504})
@@ -286,6 +295,28 @@ def _origin(url: str) -> tuple[str, str, int | None]:
     return u.scheme, host, port
 
 
+def _is_loopback_host(host: str) -> bool:
+    """Whether *host* (a wire host from :func:`_origin`) is this machine:
+    ``localhost`` or a loopback address (all of 127.0.0.0/8, or ``::1``)."""
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _refuse_clear_text(scheme: str, host: str) -> None:
+    """Raise ValueError for a base URL that would send the key over a network in
+    clear text: plain ``http`` or ``ws`` to a host that is not this machine."""
+    if scheme in ("http", "ws") and not _is_loopback_host(host):
+        raise ValueError(
+            "base_url must use https unless its host is this machine "
+            "(localhost, 127.0.0.0/8 or ::1): use https://<host>/v0 "
+            "(set AUBG_BASE_URL)"
+        )
+
+
 def _origin_text(origin: tuple[str, str, int | None]) -> str:
     scheme, host, port = origin
     host = f"[{host}]" if ":" in host else host
@@ -373,13 +404,31 @@ def _path_shape(url: str, base_url: str) -> str:
     return "/" + "/".join(p if p in _PATH_WORDS else "{id}" for p in parts)
 
 
-def _queue_wait_timeout(exc: Exception | None, budget_s: float) -> AubgError:
-    """The error a queued session's request ends with once its outage budget runs
-    out: the last answer, named as a queue-wait timeout."""
-    note = (
-        f"queue-wait timeout: the server did not answer for {budget_s / 60:g} min "
-        "while the game waited in the queue"
+def _cut_words(exc: Exception | None, held_s: float) -> str:
+    """What to say about a call that was cut after a long wait, or "". An answer cut
+    in the middle was not silent, so it gets no such words."""
+    if held_s < SILENT_CUT_S or not isinstance(
+        exc, (httpx.ReadError, httpx.RemoteProtocolError)
+    ):
+        return ""
+    if "complete message body" in str(exc):
+        return ""
+    return (
+        f"the connection was cut after {held_s:.0f} s; some networks (company "
+        "proxies, routers) cut silent connections"
     )
+
+
+def _queue_wait_timeout(
+    exc: Exception | None, budget_s: float, queued: bool, cut: str
+) -> AubgError:
+    """The error the request of a session that has not started ends with once its
+    outage budget runs out: the last answer, named as a queue-wait timeout."""
+    where = "waited in the queue" if queued else "was starting"
+    note = (
+        f"{'queue' if queued else 'start'}-wait timeout: the server did not answer "
+        f"for {budget_s / 60:g} min while the game {where}"
+    ) + (f" ({cut})" if cut else "")
     if isinstance(exc, AubgError):
         err = AubgError(
             exc.status, exc.code, f"{exc.detail} ({note})", exc.body, exc.retry_after
@@ -434,6 +483,7 @@ class AubgClient:
                 "base_url must be an http(s) URL with a host (no IPv6 zone) and "
                 "a nonzero port, such as https://<host>/v0 (set AUBG_BASE_URL)"
             )
+        _refuse_clear_text(scheme, host)
         _validate_api_key(api_key)
         self._api_key = api_key
         self._owns_http = http is None
@@ -446,6 +496,8 @@ class AubgClient:
         self.queued_outage_s = max(0.0, queued_outage_s)
         #: Sessions whose last state seen here is ``queued`` (module docstring).
         self._queued: set[str] = set()
+        #: Sessions seen starting here whose first frame has not come yet.
+        self._starting: set[str] = set()
         # Sessions that never wait out an outage again (leave_queue_wait).
         self._queue_wait_left: set[str] = set()
         self.server_wire_version: str | None = None
@@ -561,6 +613,7 @@ class AubgClient:
         accept: tuple[int, ...] = (200,),
         wake_budget_s: float = START_WAKE_BUDGET_S,
         outage_budget_s: float = 0.0,
+        queued: bool = True,
     ) -> httpx.Response:
         """Send with transport retries. Returns a response whose status is in
         ``accept``; raises :class:`AubgError` otherwise, with the key left out of
@@ -577,6 +630,7 @@ class AubgClient:
                 accept=accept,
                 wake_budget_s=wake_budget_s,
                 outage_budget_s=outage_budget_s,
+                queued=queued,
             )
         except AubgError as err:
             raise self._scrub(err) from err.__cause__
@@ -592,6 +646,7 @@ class AubgClient:
         accept: tuple[int, ...],
         wake_budget_s: float,
         outage_budget_s: float = 0.0,
+        queued: bool = True,
     ) -> httpx.Response:
         self.check_origin(url)  # before the key goes into any header
         timeout = timeout_s if timeout_s is not None else self.timeout_s
@@ -601,8 +656,10 @@ class AubgClient:
         waking_since: float | None = None
         outage_since: float | None = None
         queue_timeout = False
+        cut = ""  # set when the network cut the last try
         while True:
             tries += 1
+            sent = self._clock()
             if starting:
                 if waking_since is None:
                     report(
@@ -658,6 +715,7 @@ class AubgClient:
                 last_exc = AubgError.from_response(resp)
                 if last_exc.code == MAINTENANCE:
                     raise last_exc  # no game until it ends: tries would only wait
+            cut = _cut_words(last_exc, self._clock() - sent)
             waking = (
                 starting and isinstance(last_exc, AubgError) and is_waking(last_exc)
             )
@@ -680,16 +738,20 @@ class AubgClient:
                 counted += 1
                 if counted >= self.max_retries:
                     break
-            delay = self._retry_delay(tries - 1, resp)
+            # A cut call waited already: ask again soon, or the first frame waits.
+            delay = self._retry_delay(0 if outage and cut else tries - 1, resp)
             if outage and outage_since is not None:
                 report(
-                    "The server is not answering (%s) while the game waits in the "
-                    "queue (%d of %d min); retrying in %g s.",
-                    _failure_words(last_exc),
+                    "The server is not answering (%s) while the game %s "
+                    "(%d of %d min); retrying in %g s.",
+                    cut or _failure_words(last_exc),
+                    "waits in the queue" if queued else "starts",
                     (self._clock() - outage_since) // 60,
                     outage_budget_s // 60,
                     delay,
-                    phase="Waiting in the queue.",
+                    phase="Waiting in the queue."
+                    if queued
+                    else "Waiting for the first frame.",
                 )
             if starting:
                 detail = (
@@ -722,36 +784,53 @@ class AubgClient:
             self._note_retry(method, url, last_exc, tries, delay, starting)
             self._sleep(delay)
         if queue_timeout:
-            raise _queue_wait_timeout(last_exc, outage_budget_s)
+            raise _queue_wait_timeout(last_exc, outage_budget_s, queued, cut)
         if isinstance(last_exc, AubgError):
             raise last_exc
-        raise AubgError(0, "connection_error", str(last_exc or "request failed"))
+        detail = str(last_exc or "request failed")
+        raise AubgError(0, "connection_error", f"{detail} ({cut})" if cut else detail)
 
     def _note_state(self, session_id: str, state: SessionState | None) -> None:
-        """Remember whether *session_id* is still queued (module docstring)."""
-        if state == SessionState.queued and session_id not in self._queue_wait_left:
+        """Remember whether *session_id* is still queued or starting (module
+        docstring). A game may say ``playing`` before its first frame: only a frame
+        (*state* None) or the game's end takes it out of the starting ones."""
+        left = session_id in self._queue_wait_left
+        if state == SessionState.queued and not left:
             self._queued.add(session_id)
         else:
             self._queued.discard(session_id)
+        if state in (SessionState.queued, SessionState.starting) and not left:
+            self._starting.add(session_id)
+        elif state != SessionState.playing:
+            self._starting.discard(session_id)
 
     def leave_queue_wait(self, session_id: str) -> None:
         """Stop waiting out outages for *session_id* for good, even while it is
-        queued: its later requests keep the ordinary ``max_retries`` budget, and a
+        queued or starting: its later requests keep the ordinary ``max_retries`` budget, and a
         later ``queued`` answer does not bring the wait back. A crash end calls
         this first, so a run that already failed never waits for the server."""
         self._queue_wait_left.add(session_id)
         self._queued.discard(session_id)
+        self._starting.discard(session_id)
 
-    def _queued_get(self, session_id: str, path: str, **kw: Any) -> httpx.Response:
+    def _queued_get(
+        self, session_id: str, path: str, *, frame: bool = False, **kw: Any
+    ) -> httpx.Response:
         """A ``GET`` about *session_id*: with the queued outage budget while it is
-        queued. After a queue-wait timeout the session is no longer treated as
-        queued, so the crash path's own requests keep the ordinary budget."""
-        budget = self.queued_outage_s if session_id in self._queued else 0.0
+        queued and, for a call that waits for a *frame*, until the first one. After
+        a queue-wait timeout the session is no longer treated so, and the crash
+        path's own requests keep the ordinary budget."""
+        queued = session_id in self._queued
+        waits = queued or (frame and session_id in self._starting)
+        budget = self.queued_outage_s if waits else 0.0
         try:
-            return self._send("GET", self.url(path), outage_budget_s=budget, **kw)
+            return self._send(
+                "GET", self.url(path), outage_budget_s=budget, queued=queued, **kw
+            )
         except AubgError as err:
             if err.queue_wait_timeout:
                 self._queued.discard(session_id)
+                self._starting.discard(session_id)
             raise
 
     @staticmethod
@@ -918,6 +997,7 @@ class AubgClient:
         resp = self._queued_get(
             session_id,
             f"sessions/{session_id}/observation",
+            frame=True,
             params={"wait": _fmt_wait(wait)},
             timeout_s=max(self.timeout_s, wait + 30.0),
         )

@@ -26,13 +26,20 @@ socket reconnects within the session (:mod:`aubg.realtime`).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
 from aubg.act import ActValidationError, prepare_act, truncate_utf8
-from aubg.adapters.base import Adapter, Decision, DecisionInput, ImageInput
+from aubg.adapters.base import (
+    Adapter,
+    AdapterFatal,
+    Decision,
+    DecisionInput,
+    ImageInput,
+)
 from aubg.api import AubgClient, AubgError
 from aubg.harness.daemon import in_daemon
 from aubg.harness.loop import HarnessConfig, RunSummary, SampleHarness
@@ -331,6 +338,10 @@ class RealtimeHarness(SampleHarness):
             return self._finish(store, summary)
         rules = view.rules
         if view.setting != Setting.realtime or rules.realtime is None:
+            if self._not_played_on(0):  # a game of the other setting: not ours to end
+                summary.gave_up = "this session is not realtime"
+                summary.errors.append(summary.gave_up)
+                return self._finish(store, summary)
             # A server that ignores ``setting`` started a paused game: end it, so it
             # does not stay open on the key with nobody playing it.
             ended = await self._end_quietly(sid)
@@ -353,6 +364,12 @@ class RealtimeHarness(SampleHarness):
         reader = asyncio.create_task(rtc.run())
         await self._play(rtc, rules, store, notes, summary)
         self._ending_refused(rtc)  # the reader may have closed with the refusal
+        if summary.gave_up is not None:  # nobody plays on here: do not wait for the end
+            await rtc.close()
+            with contextlib.suppress(StreamError):
+                await reader
+            summary.stream = rtc.record.as_dict()
+            return self._finish(store, summary)
 
         report("Waiting for the game to end.", phase="Waiting for the game to end.")
         if self._ending or not await rtc.wait_done(timeout_s=60.0):
@@ -363,18 +380,21 @@ class RealtimeHarness(SampleHarness):
             if err.code == "not_playing":
                 self._ending = True
             elif err.code == "video_decode_failed":
-                ended = await self._end_quietly(sid)
-                detail = err.detail + (
-                    "; the game was ended"
-                    if ended
-                    else f"; end the game with: aubg end {sid}"
-                )
+                if self._not_played_on(self._accepted(rtc)):
+                    after = "; the game stays open"
+                elif await self._end_quietly(sid):
+                    after = "; the game was ended"
+                else:
+                    after = f"; end the game with: aubg end {sid}"
+                detail = err.detail + after
                 store.write_json(
                     "video_error.json", {"code": err.code, "detail": detail}
                 )
                 raise AubgError(0, err.code, detail) from err
             else:
-                summary.errors.append(f"{err.code}: {err.detail}")
+                summary.gave_up = f"{err.code}: {err.detail}"
+                summary.errors.append(summary.gave_up)
+        summary.stream = rtc.record.as_dict()
         # Retain a final refusal even without an ended message.
         self._ending_refused(rtc)
         self._summarize_receipts(rtc, summary)
@@ -488,7 +508,23 @@ class RealtimeHarness(SampleHarness):
             )
             self.trace.request(inp, frame_tick=frame.tick)
             observed = rtc._begin_call(frame)
-            decision = await in_daemon(self._decide, inp)
+            try:
+                decision = await in_daemon(self._decide, inp)
+            except AdapterFatal as err:
+                # As in the tools style: no later call can succeed.
+                if await self._left_open(rtc, err, summary):
+                    return
+                summary.errors.append(str(err))
+                summary.agent_failed = True
+                report("%s.", err, phase="Waiting for the game to end.")
+                if not (rtc.done or rtc.ended or self._ending_refused(rtc)):
+                    try:
+                        await rtc.end()
+                    except StreamError:
+                        # Refused: it ended by itself meanwhile, its result says how.
+                        await self._end_quietly(rtc.session_id)
+                    self._end_requested = True
+                return
             if observed is not None and decision is not None:
                 observed.response = rtc._clock()
             timing.model_end = self.clock()
@@ -603,6 +639,21 @@ class RealtimeHarness(SampleHarness):
                 self._end_requested = True
                 return
 
+    async def _left_open(
+        self, rtc: RealtimeClient, err: AdapterFatal, summary: RunSummary
+    ) -> bool:
+        """:meth:`_stays_open` for a game that is not over yet."""
+        if rtc.done or rtc.ended or self._ending_refused(rtc):
+            return False
+        return await in_daemon(
+            self._stays_open, rtc.session_id, err, summary, self._accepted(rtc)
+        )
+
+    @staticmethod
+    def _accepted(rtc: RealtimeClient) -> int:
+        """The acts of this command the server has accepted."""
+        return sum(isinstance(ack, StreamActAck) for ack in rtc.acks.values())
+
     def _ending_refused(self, rtc: RealtimeClient) -> bool:
         if not self._ending and any(
             isinstance(ack, StreamActRefused) and ack.code == "not_playing"
@@ -660,6 +711,7 @@ class RealtimeHarness(SampleHarness):
         if total is not None:
             store.write_json("usage_total.json", total.model_dump(exclude_none=True))
         write_rate_limits(store, self.adapter)
+        self.say_model_notes(summary)
         return summary
 
 
@@ -678,4 +730,8 @@ def run_realtime_session(
     harness = RealtimeHarness(
         client, adapter, config, clock=clock, sleep=sleep, connect=connect
     )
-    return asyncio.run(harness.run_async())
+    try:
+        return asyncio.run(harness.run_async())
+    finally:
+        with contextlib.suppress(OSError):
+            harness.keep_rerouted()

@@ -5,15 +5,33 @@ server: it reads the agent's JSON-RPC lines on stdin and writes the answers on
 stdout. The adapter process listens on the socket and serves the protocol
 there, so the harness's tool calls reach the harness. Standard library only: it
 runs as a plain script (``python -I mcp_relay.py <socket>``), without importing
-the client package.
+the client package. On Windows, where Python has no Unix socket, it is started as
+``python -I mcp_relay.py --port-file <file>``: the file holds the adapter's port on this
+computer and the game's secret, which goes first. Neither is on the command line.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import socket
 import sys
 import threading
+
+PORT_FILE = "--port-file"
+
+
+def _connect(argv: list[str]) -> socket.socket:
+    if argv[0] != PORT_FILE:
+        conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        conn.connect(argv[0])
+        return conn
+    with open(argv[1], encoding="utf-8") as f:
+        where = json.load(f)
+    conn = socket.create_connection(("127.0.0.1", int(where["port"])), timeout=10)
+    conn.settimeout(None)
+    conn.sendall(where["secret"].encode() + b"\n")
+    return conn
 
 
 def _to_stdout(conn: socket.socket) -> None:
@@ -32,14 +50,13 @@ def _to_stdout(conn: socket.socket) -> None:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 1:
-        sys.stderr.write("usage: mcp_relay.py <socket path>\n")
+    if len(argv) != (2 if argv[:1] == [PORT_FILE] else 1):
+        sys.stderr.write("usage: mcp_relay.py [--port-file] <path>\n")
         return 2
-    conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        conn.connect(argv[0])
+        conn = _connect(argv)
     except OSError as exc:
-        sys.stderr.write(f"mcp_relay: cannot reach {argv[0]}: {exc}\n")
+        sys.stderr.write(f"mcp_relay: cannot reach {argv[-1]}: {exc}\n")
         return 1
     reader = threading.Thread(target=_to_stdout, args=(conn,), daemon=True)
     reader.start()

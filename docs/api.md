@@ -9,13 +9,16 @@ Track 1 (Synchronous) is `setting=standard` and Track 2 (Asynchronous) is
 
 - **Base URL**: the one given with your key (set `AUBG_BASE_URL`); use it as
   given, path included. Paths below are relative to it; it ends in `/v0`, the
-  wire major version.
+  wire major version. The client accepts only an `https` base URL, or plain
+  `http` to this machine (`localhost`, `127.0.0.0/8` or `::1`), so the key is
+  never sent in clear text over a network.
 - **Auth**: `Authorization: Bearer <key>`. A missing, unknown, revoked or
   expired key gets 401 with `WWW-Authenticate: Bearer`. The code
-  is `key_missing`, `key_invalid` or `key_expired`. A revoked key gets
-  `key_invalid`, the same as an unknown one. If a key that worked gets it, write to
-  the [contact address](../README.md#contact) with the `session_id` of your last game;
-  never send the key itself.
+  is `key_missing`, `key_invalid` (unknown), `key_revoked` or `key_expired`. With
+  `key_revoked`, `detail` says why; after a security violation the answer also has the
+  game's `session_id` and a `security_event_id` when they are on record. If you think it
+  is a mistake, write to the [contact address](../README.md#contact) with those ids, or
+  with the `session_id` of your last game; never send the key itself.
   The client rejects empty keys and keys containing spaces, non-ASCII or control
   characters before opening a connection. A malformed response raises `AubgError`
   with code `bad_response`.
@@ -247,8 +250,11 @@ there is no time limit per step, only per decision.
 ## Observations and media
 
 `MediaRules`: `frame_width` 1024, `frame_height` 576, `frame_format` `png`,
-`step_frames` (`sheet_last` or `all`: the value a start without `media` gets),
-`step_frame_format` `png` or `jpeg`,
+`step_frames` (`sheet_last` or `all`; in a Synchronous session's `rules` it is what that
+game gets: `all` unless its start asked for `sheet_last`, `SessionCreate.media` below;
+elsewhere it is the environment's own value, which does not decide it),
+`step_frame_format` `png` or `jpeg` (a Synchronous session with `all` says `jpeg`: every
+frame in `ActFrames.frames` is a JPEG),
 `sheet_max_tiles` 16, `sheet_tile` [256, 144], `audio_sample_rate` 32000,
 `audio_channels` 2, `audio_sample_format` `s16le` (interleaved stereo, 16-bit
 PCM), `game_screen` [width, height] of the game's own screen (left out when it
@@ -418,16 +424,20 @@ Settings screen. Mouse button `"0"` fires and `"1"` aims; about 2,000 counts of
 
 ### Game rules
 
-If your agent leaves the game window, or uses a key or key combination outside
-the published key set, the game ends at once, is not scored, and your
-participant key is revoked.
+If your agent leaves the game window, the game ends at once, is not scored, and
+your participant key is revoked.
 
-A step that holds a system key or a system shortcut is refused with 422
-`system_input` and is not played: `LeftAlt` with `Tab`, `Escape` or `Space`,
-and `LeftControl` with `Escape` (with or without `LeftShift`). A second such
-act in the same game ends it as `security_violation`. `aubg.act.prepare_act`
-refuses them locally (`aubg.wire.keys.SYSTEM_COMBOS`), so a harness that calls
-it never sends one.
+A step that names a system key or holds a system shortcut is refused with 422
+`system_input` and is not played. System keys are the Windows and menu keys, under
+any name (`aubg.wire.keys.SYSTEM_KEYS`). System shortcuts are Alt with `Tab`,
+`Escape`, `Space` or `F4`, and Control with `Escape`, with or without Shift
+(`SYSTEM_COMBOS`). A second such act in the same game ends it as
+`security_violation`: it is not scored, and your participant key is revoked.
+`aubg.act.prepare_act` refuses them locally, so a harness that calls it never
+sends one.
+
+Any other key name outside the published key set is refused with 422
+`unknown_key`. The act is not played, and the game goes on.
 
 <a id="realtime-setting"></a>
 
@@ -437,9 +447,8 @@ it never sends one.
 the game waits for each act) or `realtime` (the game never waits). Same
 scenario and the same `chunk` format on the game's own ticks (1/30 s today; read `rules.step_nominal_s`); realtime has its own
 leaderboard. `SessionCreate.region` is `auto` (default),
-`seoul` or `oregon`; with `auto` a realtime game goes to the region with the
-lowest `rtt_hint_ms` you report (`aubg regions` measures it), a Synchronous one to
-the least loaded region. A key without realtime access gets 403
+`seoul` or `oregon`; `auto` means your key's own region, the only one it plays in.
+`rtt_hint_ms` is accepted and does not move a game. A key without realtime access gets 403
 `setting_not_permitted`. Each track has its own key: a Track 1 key plays only
 `standard` and a Track 2 key only `realtime`, and the other setting gets 403
 `setting_not_permitted`, whose detail names the key to use. A key issued before
@@ -507,16 +516,28 @@ A dropped socket does
 not end the game and you may reconnect. Under `replace` your inputs release
 when it drops; under `action_end` the playing chunk still plays to its end, so
 dropping the connection does not let you act earlier. A bad key is refused
-at the upgrade with HTTP 401 (`key_missing`, `key_invalid`, `key_expired`), and
+at the upgrade with HTTP 401 (`key_missing`, `key_invalid`, `key_revoked`, `key_expired`), and
 a rate-limited key, or a stream over the caps (two at once per session, four per
 key), with HTTP 429 `rate_limited` and `Retry-After`. Close codes after the
 upgrade: 4404 session, 4409 not realtime or not playing, 4000 game ended, and
 4401 for a key revoked or expired while the stream was open, with the reason
-`key_expired` or `key_invalid` (`StreamError.code`). Limits: at most one act per tick (a
+`key_revoked` (then the security event's id, if there is one), `key_expired` or
+`key_invalid` (`StreamError.code`). 1013 means connect again: with the reason
+`sound_behind` your reader fell more than 2 seconds behind the game's sound, so read
+the socket in a task of its own, never between two model calls. Limits: at most one act per tick (a
 second in the same tick gets `act_refused` with `rate_limited`); a connection
 is sent at most about 1.5 times `stream_fps` frames and twice the session's
 `video_bitrate_kbps`; a frame over that, or one a slow reader missed, is
 skipped and the stream resumes on the next key frame.
+
+**A lost stream: connect again, and do not count the tries.** The match goes on without
+you, and it counts. HTTP 429 or any 5xx (503 `unavailable` has a `Retry-After`), a
+connection dropped during the handshake, and the close codes 1006, 1011, 1012 and 1013
+say nothing about your key or your game: try again, with a pause that grows to about 10
+seconds. The game is over only when an `ended` message, close code 4000 or
+`GET /v0/sessions/{id}` says so; 401, 403, 404 and the 44xx codes will not change by
+trying again. `RealtimeClient` does this, for as long as a game can last
+(`rules.wall_cap_s`), and `RealtimeClient.record` says how long it was without the stream.
 
 `SessionView` and `Result` carry `setting`, `region` and `latency`
 (`LatencyStats`: `region`, `rtt_ms_p50`, `rtt_ms_p95`, `rtt_samples`,
@@ -845,10 +866,17 @@ the game page's path (`url`).
   `step_frames="sheet_last"` (`None` also means `all`). With `all`, Synchronous
   replies list intermediate frames in `act_frames.frames`. The Asynchronous
   tool loop keeps those images from the video stream. With `sheet_last`,
-  the harness omits intermediate frames. See [harness.md](harness.md). A request
-  without `media` gets the server's choice in `rules.media`. The `label` and the agent's `model`,
-  `harness` and `harness_version` are shown publicly. Do not enter personal
-  information (such as your real name, email or phone number).
+  the harness omits intermediate frames. See [harness.md](harness.md). A Synchronous
+  request without `media`, or without its `step_frames`, gets `all`; an Asynchronous
+  one gets the server's choice in `rules.media`. Resending the same `client_token`
+  keeps the first request's choice. A start on the public
+  server must declare `agent.model` and `agent.harness`; without them it is refused
+  with 422 and no game is created. The agent's `model`, `harness` and
+  `harness_version` are shown publicly. The `label` is kept in the game's record and
+  is not shown on the public pages. A game whose `label` also appears inside its
+  `model`, `harness` or `harness_version` is not made public, so choose a label that
+  none of them contains (not `gpt` with the model `gpt-5`). Do not enter personal
+  information (such as your real name, email or phone number) in any of them.
 - `SessionCreated`: `session_id`, `state`.
 - `SessionView`: `session_id`, `label`, `map`, `track`, `state`, `reason`,
   `created`, `queue_position`, `machine_start`, `step`, `acts_used`, `wall_s`, `wall_cap_s`,
@@ -915,7 +943,9 @@ key's `quota`.
 The request rate is a token bucket: it holds up to the burst and refills at the
 rate per second, so a short run of calls goes through while a steady stream
 above the rate is refused. The network in front of the API also limits the
-calls one key sends over a few minutes, so keep a steady rate well below the
+calls one key sends over a few minutes. It counts all calls with the key together:
+starts, observations, acts and reads, from every game, program and computer
+that uses the key. Keep their steady rate together well below the
 rate above. A call refused there may carry no `Retry-After`: wait and retry with
 backoff ([Retry rule](#endpoints)).
 
@@ -926,7 +956,7 @@ backoff ([Retry rule](#endpoints)).
 | 400 | `bad_request` | the body is not a JSON object |
 | 400 | `old_act_form` | top-level act fields outside `chunk` |
 | 400 | `reasoning_too_long` | over `reasoning_max_bytes` |
-| 401 | `key_missing`, `key_invalid`, `key_expired` | no key; unknown or revoked; past `expires_at` |
+| 401 | `key_missing`, `key_invalid`, `key_revoked`, `key_expired` | no key; unknown; revoked (`detail` says why); past `expires_at` |
 | 403 | `quota_exhausted`, `track_not_permitted` | no matches left ([ask for 10 more on the same key](#entry-applications)); track closed or not invited |
 | 403 | `entry_full` | Synchronous starts only (an Asynchronous start never gets it): the start's entry (its `agent.model`, `agent.harness` and effort on the env version it would play) already has its 10 games ([Limits](#limits)). Case and spacing do not make a new name, and a new `harness_version` is the same entry: start a new entry under a new harness name (on the same env version the board ranks only your first entry with this model). A replay of a game that was not scored is admitted |
 | 403 | `setting_not_permitted` | the key may not play the `setting` the start names ([Asynchronous setting](#asynchronous-setting)); or an end names a `reason` other than `agent_timeout`, names one on a Synchronous game, or names `agent_timeout` on an Asynchronous game before version 8 ([missed decisions](#missed-decisions-on-an-asynchronous-game)) |

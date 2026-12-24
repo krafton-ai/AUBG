@@ -27,11 +27,14 @@ The message never carries what follows a word that may introduce a credential
 (``Authorization``, ``Bearer``, ``token``, ``password``…): it is cut there.
 
 An error before the game started (a refused start, a session already open) is raised
-as before: there is no game to end. Ctrl-C is not a crash.
+as before: there is no game to end. So is every error of a command that resumed a game
+and has had no act accepted (a runs folder it cannot write to, a missing program): the
+game stays open, and the right command plays on. Ctrl-C is not a crash.
 """
 
 from __future__ import annotations
 
+import contextlib
 import re
 import traceback
 from pathlib import Path
@@ -134,12 +137,17 @@ def run_guarded(harness: SampleHarness) -> RunSummary:
         summary = harness.summary
         if sid is None or (summary is not None and summary.result is not None):
             raise  # no game yet, or its result is read: nothing to end
+        if harness._not_played_on(summary.acts if summary is not None else 0):
+            raise  # the command failed, not the game: the right one plays on
         # The run already failed: its own requests from here keep the ordinary
         # budget, never the wait a queued session gets through a server outage.
         harness.client.leave_queue_wait(sid)
         if isinstance(exc, AubgError) and _not_ours_to_end(harness, sid, exc):
             raise
         raise HarnessCrashed(_crashed(harness, sid, exc)) from exc
+    finally:
+        with contextlib.suppress(OSError):
+            harness.keep_rerouted()
 
 
 #: API answers after which the client does not end the game (module docstring).
@@ -177,6 +185,8 @@ def _crashed(harness: SampleHarness, sid: str, exc: Exception) -> RunSummary:
             f"The game was ended. Check `aubg result {sid}` to see whether it"
             " counted; fix the cause and run it again."
         )
+    with contextlib.suppress(OSError):  # a full disk must not hide the crash
+        harness.say_model_notes(summary)
     summary.errors.append(f"crashed: {crash.error}")
     summary.crash = f"{said}. {note}"
     report("%s", summary.crash, phase="The client crashed.")

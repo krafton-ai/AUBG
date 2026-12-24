@@ -180,3 +180,29 @@ def write_rate_limits(store: Any, adapter: Any) -> None:
     limits = getattr(adapter, "rate_limits", None)
     if isinstance(limits, dict) and limits:
         store.write_json("rate_limits.json", limits)
+
+
+def write_model_rerouted(
+    store: Any, adapter: Any, resumed: bool = False
+) -> list[dict[str, Any]] | None:
+    """Write each change of the model that the agent reported (``model_rerouted``,
+    when the adapter keeps them) to the run folder as ``model_rerouted.json``, an
+    empty list for a game without one, after what an earlier ``aubg play`` of the
+    same game kept (the adapter's list then holds those too). ``null`` is "not
+    known": this part had none, and what the earlier one had is lost. Called once,
+    when the play ends, so the agent does not find its own. Local only: nothing of
+    it goes to the server."""
+    changes = getattr(adapter, "model_rerouted", None)
+    if not isinstance(changes, list):
+        return None
+    try:
+        before = json.loads(store.path("model_rerouted.json").read_text("utf-8"))
+    except FileNotFoundError:
+        before = None if resumed else []
+    except (OSError, ValueError):
+        before = None
+    if isinstance(before, list):
+        changes[:0] = [c for c in before if isinstance(c, dict)]
+    said = changes if changes or isinstance(before, list) else None
+    store.write_json("model_rerouted.json", said)
+    return said

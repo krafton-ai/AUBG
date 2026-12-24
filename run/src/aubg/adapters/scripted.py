@@ -41,6 +41,7 @@ class ScriptedAdapter:
     """
 
     name = "scripted"
+    limits_seen = ("ended", "lost", "delayed")  # it asks no model
     provider = "scripted"
     accepts_audio = True
 

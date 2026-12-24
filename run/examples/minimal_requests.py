@@ -1,6 +1,7 @@
 """A minimal AUBG player using plain HTTP calls (httpx only, no aubg package).
 
-It walks forward until the match ends. Replace ``decide`` with your model.
+It walks forward until the match ends. Replace ``decide`` with your model and
+``AGENT`` with its name and your harness's.
 
     AUBG_BASE_URL="<base URL given with your key>" AUBG_API_KEY=... python minimal_requests.py
 
@@ -122,6 +123,10 @@ def code_of(r: httpx.Response) -> str | None:
     return body.get("code") if isinstance(body, dict) else None
 
 
+# The public server refuses a start that names no model and harness (422).
+AGENT = {"model": "example", "harness": "minimal"}
+
+
 def decide(png: bytes, rules: dict) -> tuple[str, list[dict]]:
     """Your model goes here. Return (reasoning, chunk)."""
     return "walk forward", [{"keys": ["w"], "repeat": 20}]
@@ -132,7 +137,9 @@ def main() -> None:
     r = call(
         "POST",
         "sessions",
-        body=json.dumps({"label": "example + minimal", "client_token": token}).encode(),
+        body=json.dumps(
+            {"label": "example + minimal", "client_token": token, "agent": AGENT}
+        ).encode(),
     )
     sid = r.json()["session_id"]  # 202 new, 200 same token, 409 the open session
     rules = call("GET", f"sessions/{sid}").json()["rules"]

@@ -44,7 +44,7 @@ from aubg.adapters.base import (
     Turn,
     UserTurn,
 )
-from aubg.api import AubgError
+from aubg.api import FIRST_FRAME_WAIT_S, AubgError
 from aubg.harness import zero_shot as zs
 from aubg.harness.loop import RunSummary, SampleHarness
 from aubg.media import is_jpeg, model_image
@@ -414,7 +414,7 @@ class ZeroShotHarness(SampleHarness):
             if ending:
                 raise _Ended
             report("Waiting for the first frame.", phase="Waiting for the first frame.")
-            obs = self._await_frame(sid, wait, first=True)
+            obs = self._await_frame(sid, min(wait, FIRST_FRAME_WAIT_S), first=True)
             report("First frame received.", phase="Preparing the next action.")
             d = _Decision(obs, self.clock())
             self._audio(store, obs)  # saved locally; act results carry sound
@@ -436,21 +436,23 @@ class ZeroShotHarness(SampleHarness):
             # As on the real-time track: no turn can play any more, so end the
             # game as failed rather than miss every decision until the server
             # ends the match.
-            summary.errors.append(str(err))
-            summary.agent_failed = True
-            report("%s.", err, phase="Waiting for the game to end.")
-            ending = True
-            if not self._game_over(sid):
-                try:
-                    self.client.end(sid)  # the end's usage follows the result
-                except AubgError:
-                    pass  # it ended by itself meanwhile: its result says how
-                self._wait_for_end(sid, wait)
+            if not self._stays_open(sid, err, summary, summary.acts):
+                summary.errors.append(str(err))
+                summary.agent_failed = True
+                report("%s.", err, phase="Waiting for the game to end.")
+                ending = True
+                if not self._game_over(sid):
+                    try:
+                        self.client.end(sid)  # the end's usage follows the result
+                    except AubgError:
+                        pass  # it ended by itself meanwhile: its result says how
+                    self._wait_for_end(sid, wait)
         except TimeoutError as err:
             summary.errors.append(str(err))
 
-        report("Waiting for the result.", phase="Waiting for the result.")
-        summary.result = self._result(sid, required=ending)
+        if summary.gave_up is None:
+            report("Waiting for the result.", phase="Waiting for the result.")
+            summary.result = self._result(sid, required=ending)
         if summary.result is not None:
             store.write_json("result.json", summary.result.model_dump(mode="json"))
             if d is not None:
@@ -467,6 +469,7 @@ class ZeroShotHarness(SampleHarness):
         if total is not None:
             store.write_json("usage_total.json", total.model_dump(exclude_none=True))
         write_rate_limits(store, self.adapter)
+        self.say_model_notes(summary)
         return summary
 
     def _play_decision(

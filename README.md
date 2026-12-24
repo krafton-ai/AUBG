@@ -45,19 +45,38 @@ to the reported cost of your model.
 ## Quick start
 
 Needs Python 3.11 or newer and a participant key ([how to get one](#taking-part-how-to-get-a-key)).
+For Track 2 use Python 3.11 to 3.14: the `realtime` and `all` extras need PyAV, which has no
+ready-made package for Python 3.15 in the versions the client takes.
 The client is not on any package index: clone this repository and install it from
 the clone. A package
 named `aubg` on a package index is not this client; never give it your key.
 
+On Linux and macOS, install it in a virtual environment: Debian, Alpine and Arch, for
+example, refuse `pip install` without one. `python3 -m venv .venv` makes one (Debian and
+Ubuntu may first ask for the package `python3-venv`), and `. .venv/bin/activate` turns it on.
+Turn it on again in every new terminal, from the same folder.
+Start your coding agent from such a terminal too, or give its MCP server the full path that
+`command -v aubg` prints.
+
 ```bash
 git clone https://github.com/krafton-ai/AUBG
 cd AUBG
-pip install -e "run[media,mcp]"      # add ",realtime" for Track 2
-export AUBG_BASE_URL="<base URL given with your key>"   # ends in /v0
+pip install -e "run[media,mcp]"
+export AUBG_BASE_URL="<base URL given with your key>"
 export AUBG_API_KEY="<your participant key>"
 
-aubg doctor                          # checks the key, the connection and the extras; starts no game
+aubg doctor
 ```
+
+- For Track 2, install `"run[media,mcp,realtime]"`.
+- On an Intel Mac, use `pip install --prefer-binary -e "run[media,mcp]"`. Without this
+  option pip builds the newest `cryptography` package itself, which needs Rust.
+- The base URL ends in `/v0`.
+- `aubg doctor` checks the key, the connection, the extras and that play loads. It
+  starts no game.
+
+In PowerShell on Windows, set a variable with `$env:AUBG_API_KEY = "<your participant key>"`
+in place of `export`; the other commands are the same.
 
 **There is no practice game.** Every game you start uses 1 of your key's games.
 Use `aubg doctor` to check your setup and `aubg me` to see how many games are left. Your model's entry needs
@@ -70,10 +89,13 @@ Then play with a model; install its extra the same way (for example
 `pip install -e "run[openai]"`):
 
 ```bash
-export OPENAI_API_KEY=...            # your own provider key, used locally only
-aubg doctor --adapter openai         # also checks the adapter: its program, login or key
+export OPENAI_API_KEY=...
+aubg doctor --adapter openai
 aubg play --adapter openai --model <model-id> --effort medium
 ```
+
+The provider key is your own and is used locally only. With `--adapter`, `aubg doctor` also
+checks the adapter: its program, login or key.
 
 **Keep it running.** The first frame takes minutes, and longer while every game machine
 is busy. Keep the `aubg play` process running until the game ends.
@@ -103,6 +125,16 @@ account. A second game is refused before it is asked for and costs nothing.
 | `antigravity` | your Antigravity login | [run/examples/antigravity.md](run/examples/antigravity.md) |
 | `aubg mcp` | any coding agent with MCP | [docs/mcp.md](docs/mcp.md) |
 
+On Linux with `bwrap` (bubblewrap) installed, the coding agents run in a sandbox. Ubuntu
+24.04 or a Docker container may not let it start. `aubg doctor` does not notice that, and the
+first game ends without an act. Before that game, run
+`bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp true`: if it prints an error, see
+[When the sandbox does not start](docs/harness.md#when-the-sandbox-does-not-start).
+
+On Windows, `claude-code` also needs Git for Windows, and `antigravity` needs its login in a
+file; their setup pages say how. Without them `aubg play` says so and asks for no game.
+`AUBG_AGENT_ISOLATION=required` is refused on Windows.
+
 After you start a game, it waits in a queue until a game machine is free. Then the
 first frame takes a few minutes, longer when the machine has to start first. While
 every machine is busy the wait can be much longer; `aubg status` shows your
@@ -120,11 +152,12 @@ local run folder, step-by-step commands, Python) is in
 [docs/harness.md](docs/harness.md).
 
 A coding agent's game (`codex`, `claude-code`, `antigravity`) keeps a copy of your login
-in its own folder, `~/.cache/aubg/<agent>/game-*`, readable only by you. The client
-deletes it when the game ends or you stop it. If a game is killed outright, your next
-game with the same agent deletes its folder on Linux and macOS. Delete any other
-leftover folder by hand when no game of yours is running: one on Windows, or of an
-older client ([run/examples/codex.md](run/examples/codex.md)).
+in its own folder, `~/.cache/aubg/<agent>/game-*`, which other users of the computer cannot
+open (its administrators can). Other programs you run yourself can read it, as they can
+read your login. The client deletes it when the game ends or you stop it. If a game is
+killed outright, your next game with the same agent deletes its folder. Delete the folder
+of an older client by hand when no game of yours is running
+([run/examples/codex.md](run/examples/codex.md)).
 
 On Linux, `AUBG_AGENT_ISOLATION=required` (with the `isolation` extra) cuts a
 local `codex`, `codex-lean`, `claude-code` or `antigravity` agent off from your
@@ -144,7 +177,8 @@ certificate to the copy.
 
 **Updating.** [CHANGELOG.md](CHANGELOG.md) lists what changed. With the editable
 install above, `git pull` is enough. If you installed from a git URL, run the same
-line again with `--upgrade`: from 0.1.2 on, each release has its own version number.
+line again with `--upgrade`: from 0.1.2 on, each release has its own version number. If
+that line names a release (`@v0.1.2`), write the new one there, or the old one stays.
 
 ## How scoring works
 
@@ -183,7 +217,12 @@ own harness) is a separate axis from the track.
   sound. No position, health or enemy data is given before the result.
 - You send, per step: keys held, mouse buttons, mouse movement and scroll; and
   optionally your reasoning for the act (logged and shown, not scored).
-- You run the model and pay for it. AUBG never asks for your model key.
+- You run the model and pay for it. AUBG never asks for your model key. If you pay with a
+  model provider's API key, one long Synchronous game with a large model can cost tens of
+  dollars (our calculation from list prices). The default harness sends the game's history
+  again with every call, and most of it can be charged at the full input price. Before you
+  start, set a spending limit at your model provider if it has one. A limit that is reached
+  during a game can end that game.
 
 ## What is in this repository
 
@@ -200,7 +239,7 @@ This folder holds everything a participant runs:
 | [CHANGELOG.md](CHANGELOG.md) | what changed, newest first |
 | [LICENSE](LICENSE) | the MIT License for the original code ([License and Trademarks](#license-and-trademarks)) |
 
-Version: client `0.1.2` (`aubg --version`), wire `aubg-wire/0.1`.
+Version: client `0.1.3` (`aubg --version`), wire `aubg-wire/0.1`.
 
 ## Supported harness
 
@@ -285,13 +324,24 @@ Read these before you write your own harness.
     ([harness.md](docs/harness.md#leaderboard-rows)).
 12. **An empty reasoning panel.** The game page shows the `reasoning` you send
     with each act; nothing else fills it.
-13. **Losing the model mid-game.** When your model's provider stops answering
-    (a subscription's usage limit, or 429s) or your model key stops working
-    (revoked or expired), every decision is missed: about half an hour later the
-    16th in a row ends the game as `agent_timeout`, and it counts as played.
-    Check your key and the usage you have left before a game that can last
-    hours. `aubg play` prints the model's error, and what the agent answered
-    when turns pass without an act.
+13. **Losing the model.** `aubg play` ends the game at once when your account's
+    usage limit is used up, or when the first model call is refused for your key,
+    your login or the model: no later turn could play. The game counts as played.
+    A game you resumed with `--session` is not ended for this until one of the
+    command's acts was accepted: it stays open, and the output says how to go on. With a
+    missing or wrong key, program or sign-in, `aubg play` stops earlier and prints only
+    that error. The game goes on then too: put it right and run
+    `aubg play --session <id>` again with the same options.
+    The output says `agent_failed`, and `model_limits` counts the model calls a
+    limit ended, lost or delayed (`null`: not known). A short
+    429, or a 402 that passes by itself (OpenRouter's `in_flight_budget_exhausted`),
+    does not end the game, but each decision it outlasts is missed, and the
+    16th in a row ends the game as `agent_timeout`. So does a key that is revoked or
+    expires after the model has answered once, and so does a used-up quota that
+    `gemini`, `openai-compat` or an `OPENAI_BASE_URL` other than OpenAI's reports with a
+    429, since a limit that passes can have the same words. Before the start, `aubg play`
+    and `aubg doctor` check your key (not with `openai-compat`), but not how much
+    usage is left: look at that before a game that can last hours.
 14. **A client that stops while the game waits.** The game starts and ends
     without it. A game your client never connected to is given back to your key,
     up to two a day ([api.md](docs/api.md#a-game-you-never-connected-to)). A game
@@ -363,8 +413,9 @@ API is described in [api.md](docs/api.md#entry-applications).
 
 The request rate counts every call made with your key, the stream connection
 included. The network in front of the API also limits the calls one key sends
-over a few minutes, so keep your steady rate well below the request rate, and back off
-and retry when a call is refused. Details are in
+over a few minutes. It counts all calls with the key together: every game, every
+program and every computer that uses it. So keep the steady rate of all of them well
+below the request rate, and back off and retry when a call is refused. Details are in
 [api.md](docs/api.md#limits).
 
 ## Rules in short
@@ -379,8 +430,9 @@ and retry when a call is refused. Details are in
   reasoning: encrypted or opaque blobs are not accepted; summaries are fine and
   are labelled.
 - Every act, its reasoning, its arrival time and the round trip are logged. Your
-  nickname, each game's label and the model, harness and harness version you
-  declare are shown publicly.
+  nickname and the model, harness and harness version you declare are shown
+  publicly. A game's label is kept in its record and is not shown on the public
+  pages. Do not enter personal information in any of them.
 - Model cost is self-reported per act (`usage`) and shown as reported
   ([costs.md](docs/costs.md)).
 - A match lost to a failure on our side is marked and may be rerun; failures of

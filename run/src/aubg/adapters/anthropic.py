@@ -6,16 +6,24 @@ thinking summaries; they are sent as ``reasoning`` with
 ``reasoning`` field is used. Server-side model fallbacks are deliberately not
 enabled: a benchmark entry must be played by the model it names, so a refusal
 is reported as a failed decision instead.
+
+A thinking block is valid only behind the messages it was made after, and newer
+models refuse a request with one that is not. The harness takes older pictures out
+of the conversation, so the blocks made before such a change are left out from then
+on; the model's texts and tool calls stay.
 """
 
 from __future__ import annotations
 
 import base64
+import hashlib
+import json
 import os
 import time
 from typing import Any
 
 from aubg.adapters.base import (
+    KEY_CHECK_S,
     AdapterError,
     AssistantTurn,
     ConverseInput,
@@ -24,8 +32,11 @@ from aubg.adapters.base import (
     ImageInput,
     ModelTurn,
     ToolCall,
+    ToolResultsTurn,
     Turn,
     UserTurn,
+    call_failed,
+    check_key,
     count_images,
     decision_from_answer,
     extract_json_object,
@@ -37,6 +48,7 @@ from aubg.wire.models import ReasoningKind, Usage
 
 class AnthropicAdapter:
     name = "anthropic"
+    limits_seen = ("ended", "lost")  # the SDK retries a short 429 unsaid
     provider = "anthropic"
     #: The Messages API takes no sound input.
     accepts_audio = False
@@ -54,6 +66,10 @@ class AnthropicAdapter:
         self.model = model
         self._effort = effort
         self._max_tokens = max_tokens
+        #: What stood before each thinking block that is still sent back (a digest),
+        #: and before the answer to the newest request.
+        self._made_after: dict[str, str] = {}
+        self._sent = ""
         if client is None:
             try:
                 import anthropic
@@ -62,7 +78,23 @@ class AnthropicAdapter:
             client = anthropic.Anthropic(
                 api_key=api_key or os.environ.get("ANTHROPIC_API_KEY")
             )
+            # The SDK builds a client without any credential and fails at each call.
+            if not any(
+                getattr(client, name, None)
+                for name in ("api_key", "auth_token", "credentials")
+            ):
+                raise AdapterError("no model key: set ANTHROPIC_API_KEY")
         self._client = client
+        self._answered = False  # whether the provider answered a model call yet
+
+    def preflight(self) -> None:
+        """Before a game is requested: refuse a key the provider refuses."""
+        check_key(
+            lambda: self._client.with_options(max_retries=0).models.list(
+                limit=1, timeout=KEY_CHECK_S
+            ),
+            "ANTHROPIC_API_KEY",
+        )
 
     @property
     def effort(self) -> str | None:
@@ -99,8 +131,9 @@ class AnthropicAdapter:
         try:
             resp = self._client.messages.create(**kwargs)
         except Exception as exc:  # the SDK raises many error types
-            raise AdapterError(f"model call failed: {exc}") from exc
+            raise call_failed(exc, model=self.model, answered=self._answered) from exc
         wall = time.monotonic() - t0
+        self._answered = True
         if getattr(resp, "stop_reason", None) == "refusal":
             raise AdapterError("the model declined this request")
 
@@ -159,46 +192,76 @@ class AnthropicAdapter:
             out.append(self._image(img))
         return out
 
-    def _messages(self, turns: list[Turn]) -> list[dict[str, Any]]:
+    def _messages(self, system: str, turns: list[Turn]) -> list[dict[str, Any]]:
+        self._leave_out_stale_thinking(system, turns)
         messages: list[dict[str, Any]] = []
         for turn in turns:
             if isinstance(turn, AssistantTurn):
-                if turn.raw:  # an empty assistant message is refused; skip it
-                    messages.append({"role": "assistant", "content": turn.raw})
+                content = [b for b in turn.raw or [] if self._sent_back(b)]
+                if content:  # an empty assistant message is refused; skip it
+                    messages.append({"role": "assistant", "content": content})
                 continue
-            if isinstance(turn, UserTurn):
-                content = [{"type": "text", "text": turn.text}]
-                content += self._images(turn.images)
-            else:
-                content = []
-                for r in turn.results:
-                    block: dict[str, Any] = {
-                        "type": "tool_result",
-                        "tool_use_id": r.call_id,
-                        "content": [{"type": "text", "text": r.text}]
-                        + self._images(r.images),
-                    }
-                    if r.is_error:
-                        block["is_error"] = True
-                    content.append(block)
+            content = self._user_content(turn)
             if messages and messages[-1]["role"] == "user":
                 messages[-1]["content"].extend(content)  # one user turn
             else:
                 messages.append({"role": "user", "content": content})
         if messages and messages[-1]["role"] == "user":
-            # One cache breakpoint on the newest block: the conversation only
-            # grows, so each call reads the previous one's prefix from cache.
+            # One cache breakpoint on the newest block: each call reads what is
+            # unchanged since the previous one from the cache.
             last = dict(messages[-1]["content"][-1])
             last["cache_control"] = {"type": "ephemeral"}
             messages[-1]["content"][-1] = last
         return messages
+
+    def _user_content(self, turn: UserTurn | ToolResultsTurn) -> list[dict[str, Any]]:
+        if isinstance(turn, UserTurn):
+            text = {"type": "text", "text": turn.text}
+            return [text, *self._images(turn.images)]
+        content: list[dict[str, Any]] = []
+        for r in turn.results:
+            block: dict[str, Any] = {
+                "type": "tool_result",
+                "tool_use_id": r.call_id,
+                "content": [{"type": "text", "text": r.text}, *self._images(r.images)],
+            }
+            if r.is_error:
+                block["is_error"] = True
+            content.append(block)
+        return content
+
+    def _sent_back(self, block: dict[str, Any]) -> bool:
+        return not _is_thinking(block) or _key(block) in self._made_after
+
+    def _leave_out_stale_thinking(self, system: str, turns: list[Turn]) -> None:
+        """Forget every thinking block up to the last one whose earlier messages
+        changed since it was made. Only a leading run may go, never a block between
+        two that stay, and one that is out stays out."""
+        seen = hashlib.sha256(system.encode())
+        thinking: list[str] = []
+        stale = 0
+        for turn in turns:
+            if isinstance(turn, AssistantTurn):
+                blocks = turn.raw or []
+                before = seen.hexdigest()
+                for block in filter(_is_thinking, blocks):
+                    thinking.append(_key(block))
+                    if self._made_after.get(thinking[-1]) != before:
+                        stale = len(thinking)
+                content = [b for b in blocks if not _is_thinking(b)]
+            else:
+                content = self._user_content(turn)
+            seen.update(_key([type(turn).__name__, content]).encode())
+        for key in thinking[:stale]:
+            self._made_after.pop(key, None)
+        self._sent = seen.hexdigest()
 
     def converse(self, inp: ConverseInput) -> ModelTurn:
         kwargs: dict[str, Any] = {
             "model": self.model,
             "max_tokens": self._max_tokens,
             "system": inp.system,
-            "messages": self._messages(inp.turns),
+            "messages": self._messages(inp.system, inp.turns),
             "tools": [
                 {
                     "name": t.name,
@@ -217,8 +280,9 @@ class AnthropicAdapter:
         try:
             resp = self._client.messages.create(**kwargs)
         except Exception as exc:  # the SDK raises many error types
-            raise AdapterError(f"model call failed: {exc}") from exc
+            raise call_failed(exc, model=self.model, answered=self._answered) from exc
         wall = time.monotonic() - t0
+        self._answered = True
         stop = getattr(resp, "stop_reason", None)
         if stop == "refusal":
             raise AdapterError("the model declined this request")
@@ -232,6 +296,8 @@ class AnthropicAdapter:
         raw: list[dict[str, Any]] = []
         for block in getattr(resp, "content", None) or []:
             raw.append(_block_dict(block))
+            if _is_thinking(raw[-1]):
+                self._made_after[_key(raw[-1])] = self._sent
             kind = getattr(block, "type", None)
             if kind == "thinking" and getattr(block, "thinking", ""):
                 thoughts.append(block.thinking)
@@ -265,6 +331,14 @@ class AnthropicAdapter:
             model_wall_s=round(wall, 3),
             billing="api",
         )
+
+
+def _is_thinking(block: dict[str, Any]) -> bool:
+    return block.get("type") in ("thinking", "redacted_thinking")
+
+
+def _key(value: Any) -> str:
+    return json.dumps(value, sort_keys=True)
 
 
 def _block_dict(block: Any) -> dict[str, Any]:

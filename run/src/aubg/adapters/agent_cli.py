@@ -5,19 +5,25 @@ Each such adapter runs one agent process per game and serves ``act`` and
 ``frames`` as the MCP server ``aubg``: the agent starts
 :mod:`aubg.adapters.mcp_relay`, which relays the protocol over a Unix socket in
 the game's folder to :class:`McpBridge` in this process, so a tool call waits
-for the harness's answer. This module holds what the adapters share: the
-bridge, the trace log with images left out, the private login copies, the
-environment scrub and the ``bwrap`` sandbox around the agent.
+for the harness's answer. Python on Windows has no such socket: there it is a port
+that only this computer can reach and that takes only a relay with the game's
+secret. This module holds what the adapters share: the bridge, the trace log with
+images left out, the private login copies, the environment scrub and the ``bwrap``
+sandbox around the agent.
 """
 
 from __future__ import annotations
 
 import base64
+import contextlib
 import errno
 import hashlib
+import hmac
 import json
+import ntpath
 import os
 import queue
+import secrets
 import shutil
 import socket
 import stat
@@ -30,12 +36,15 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import IO, Any
 
-from aubg import __version__
 from aubg.adapters import isolation, mcp_relay
 from aubg.adapters.base import AdapterError, ToolResult
 
 #: The MCP server the harness's tools are on.
 MCP_SERVER = "aubg"
+#: The version an agent program is told for the tool server and for this client. It is
+#: fixed, not the client's own: the program may pass it on to the model, and a new
+#: release must not change what the model is given. The server of AUBG gets the true one.
+SHOWN_VERSION = "0.1.0.dev0"
 #: In each game's folder (Linux and macOS): held by the game until ``close``, and
 #: dropped by the kernel when the game's process dies, so a folder is finished by
 #: a later game only when its own game has stopped. It holds the agent's name:
@@ -46,6 +55,13 @@ GAME_ALIVE = "alive.lock"
 #: login came from and when that login expires, nothing of the login itself, so a
 #: game killed before ``close`` can be finished.
 LOGIN_START = "login-start.json"
+
+
+def _windows() -> Any:
+    """What a game needs on Windows alone; elsewhere its ``ctypes`` is not loaded."""
+    from aubg.adapters import windows  # noqa: PLC0415
+
+    return windows
 
 
 def _omitted(data: str) -> str:
@@ -77,11 +93,28 @@ def write_private(dst: Path, text: str) -> None:
     tmp = Path(name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            os.fchmod(f.fileno(), 0o600)
+            if sys.platform != "win32":  # its folder's rights hold there
+                os.fchmod(f.fileno(), 0o600)
             f.write(text)
-        tmp.replace(dst)
+        _replace(tmp, dst)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+#: How long Windows is asked again to replace a file another program has open.
+REPLACE_TRIES, REPLACE_WAIT_S = 20, 0.1
+
+
+def _replace(new: Path, dst: Path) -> None:
+    """``new`` becomes ``dst`` whole, or not at all (OSError)."""
+    for left in range(REPLACE_TRIES, -1, -1):
+        try:
+            new.replace(dst)
+            return
+        except PermissionError:
+            if sys.platform != "win32" or not left:
+                raise
+        time.sleep(REPLACE_WAIT_S)
 
 
 #: Login files are a few kilobytes; anything larger is not one.
@@ -116,7 +149,9 @@ def open_private(path: Path, root: Path) -> int:
         here = root
         for part in parts:
             here = here / part
-            if here.is_symlink():
+            if here.is_symlink() or (
+                sys.platform == "win32" and _windows().is_link(here)
+            ):
                 raise OSError(errno.ELOOP, "a link in a game folder", str(here))
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
     st = os.fstat(fd)
@@ -169,18 +204,114 @@ def private_root(root: Path, *, tighten: bool) -> None:
             root.chmod(0o700)
 
 
-def has_flock() -> bool:
-    """Windows has no ``fcntl``: a killed game's folder is removed by hand there."""
-    return sys.platform != "win32"
+def new_game(root: Path, agent: str) -> tuple[Path, Any]:
+    """The folder of a new game of ``agent`` in ``root`` and its ``GAME_ALIVE`` lock.
+    On Windows a folder made in another one takes over who may open it, so the rights
+    are set on the empty folder and read back before a login or a secret goes in."""
+    game_dir = Path(tempfile.mkdtemp(prefix="game-", dir=root))
+    if sys.platform != "win32":
+        return game_dir, hold_game(game_dir, agent)
+    try:
+        game_dir = Path(os.path.realpath(game_dir))  # no 8.3 name, no link
+        try:
+            _windows().make_private(game_dir)
+        except OSError as exc:
+            raise AdapterError(
+                f"no game folder in {root} that other users of this computer cannot "
+                f"open: {exc}. It holds a copy of your sign-in, so no game starts"
+            ) from exc
+        return game_dir, hold_game(game_dir, agent)
+    except BaseException:
+        shutil.rmtree(game_dir, ignore_errors=True)
+        raise
+
+
+def private_dirs(*folders: Path) -> None:
+    """Make ``folders`` of a game for its user only."""
+    for d in folders:
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if sys.platform == "win32":
+            _windows().check_private(d)
+
+
+def remove_game(game_dir: Path, alive: Any) -> bool:
+    """Remove a finished game's folder, then let its lock (``alive``) go. False (and a
+    line on stderr that names the folder) when Windows keeps it."""
+    if sys.platform != "win32":
+        shutil.rmtree(game_dir, ignore_errors=True)
+        if alive is not None:
+            alive.close()
+        return True
+    # An open file can keep its folder there, so the lock file goes last; and a
+    # process that was just ended may hold a file a moment longer.
+    for left in range(REPLACE_TRIES, -1, -1):
+        for name in _names(game_dir):
+            path = game_dir / name
+            with contextlib.suppress(OSError):
+                if name == GAME_ALIVE:
+                    continue
+                if path.is_dir() and not _windows().is_link(path):
+                    _writable(path)
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    path.unlink()
+        rest = [n for n in _names(game_dir) if n != GAME_ALIVE]
+        if not rest or not left:
+            break
+        time.sleep(REPLACE_WAIT_S)
+    if alive is not None:
+        alive.close()
+    if not rest:
+        shutil.rmtree(game_dir, ignore_errors=True)
+    if not game_dir.exists():
+        return True
+    print(
+        f"aubg: could not remove the game folder {game_dir}, which can hold a copy of "
+        "your sign-in: remove it by hand, or your next game with this agent does",
+        file=sys.stderr,
+    )
+    return False
+
+
+def _names(folder: Path) -> list[str]:
+    try:
+        return os.listdir(folder)
+    except OSError:
+        return []
+
+
+def _writable(folder: Path) -> None:
+    """Windows does not delete a file marked read-only (git makes such files). What a
+    link or a junction in the folder leads to is not the game's: it stays as it is."""
+
+    def link(path: str) -> bool:
+        try:
+            return _windows().is_link(Path(path))
+        except OSError:
+            return True  # not to be read, so left alone
+
+    for here, dirs, files in os.walk(folder):
+        # os.walk itself goes through a junction.
+        dirs[:] = [d for d in dirs if not link(os.path.join(here, d))]
+        for path in (os.path.join(here, name) for name in files):
+            if not link(path):
+                with contextlib.suppress(OSError):
+                    os.chmod(path, stat.S_IWRITE)
 
 
 def hold_game(game_dir: Path, agent: str) -> Any:
     """Make and hold the game folder's ``GAME_ALIVE`` lock until ``close``. The
     file gets its name only once it is locked and names its ``agent``: another
     game that starts in between never finds it free or without an owner."""
+    new = game_dir / (GAME_ALIVE + ".new")
+    if sys.platform == "win32":
+        f = os.fdopen(_windows().new_locked(new), "w", encoding="utf-8")
+        f.write(agent)
+        f.flush()
+        new.rename(game_dir / GAME_ALIVE)
+        return f
     import fcntl  # noqa: PLC0415
 
-    new = game_dir / (GAME_ALIVE + ".new")
     f = new.open("x")
     fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
     f.write(agent)
@@ -193,6 +324,22 @@ def take_if_stopped(game_dir: Path) -> int | None:
     """A descriptor holding the folder's ``GAME_ALIVE`` lock when its game has
     stopped; None when its game still runs, or when the folder has no such
     regular file (unknown, so left alone). It is never followed as a link."""
+    if sys.platform == "win32":
+        path = game_dir / GAME_ALIVE
+        try:
+            if _windows().is_link(path):
+                return None
+            fd = os.open(path, os.O_RDWR | getattr(os, "O_BINARY", 0))
+        except OSError:
+            return None
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(errno.EINVAL, "not a regular file")
+            _windows().lock(fd)
+        except OSError:
+            os.close(fd)
+            return None
+        return fd
     import fcntl  # noqa: PLC0415
 
     try:
@@ -221,7 +368,8 @@ def stopped_games(root: Path, agent: str) -> list[tuple[Path, int]]:
     said on stderr."""
     left: list[tuple[Path, int]] = []
     unknown = 0  # folders without the lock file (an older client's, or cut short)
-    uid = os.getuid()
+    on_windows = sys.platform == "win32"  # its ``stat`` names no owner
+    uid = None if on_windows else os.getuid()
     try:
         with os.scandir(root) as entries:
             for entry in entries:
@@ -231,13 +379,21 @@ def stopped_games(root: Path, agent: str) -> list[tuple[Path, int]]:
                     st = entry.stat(follow_symlinks=False)
                 except OSError:
                     continue
-                if not (stat.S_ISDIR(st.st_mode) and st.st_uid == uid):
+                if not stat.S_ISDIR(st.st_mode) or uid not in (None, st.st_uid):
                     continue
                 path = root / entry.name
+                if on_windows:
+                    try:
+                        if _windows().is_link(path):
+                            continue
+                        _windows().check_private(path)
+                    except OSError:  # another user's, or an older client's
+                        unknown += 1
+                        continue
                 held = take_if_stopped(path)
                 if held is not None:
                     left.append((path, held))
-                    owner = os.pread(held, 64, 0).decode("utf-8", "replace")
+                    owner = read_at(held, 64, 0).decode("utf-8", "replace")
                     if (owner or "Codex") != agent:
                         os.close(left.pop()[1])
                 elif not os.path.lexists(path / GAME_ALIVE):
@@ -254,6 +410,14 @@ def stopped_games(root: Path, agent: str) -> list[tuple[Path, int]]:
             os.close(held)
         raise
     return left
+
+
+def read_at(fd: int, size: int, start: int) -> bytes:
+    """Up to ``size`` bytes of ``fd`` from ``start`` on."""
+    if sys.platform != "win32":
+        return os.pread(fd, size, start)
+    os.lseek(fd, start, os.SEEK_SET)
+    return os.read(fd, size)
 
 
 def note_login(game_dir: Path, login_home: Path, expires: float) -> None:
@@ -286,7 +450,8 @@ def finish_left_games(
     left = stopped_games(root, agent)
     try:
         left.sort(key=written, reverse=True)
-        for path, _held in left:
+        while left:
+            path, held = left[0]
             why = "no newer login in it, or its login folder has another one by now"
             try:
                 start = json.loads((path / LOGIN_START).read_text("utf-8"))
@@ -295,12 +460,13 @@ def finish_left_games(
                     why = f"its refreshed login was copied back to {home}"
             except (OSError, ValueError, TypeError, KeyError) as e:
                 why = f"its login was not copied back: {type(e).__name__}"
-            shutil.rmtree(path, ignore_errors=True)
-            print(
-                f"aubg: removed the {agent} game folder {path}, left by a stopped "
-                f"game ({why})",
-                file=sys.stderr,
-            )
+            del left[0]
+            if remove_game(path, os.fdopen(held, "rb")):
+                print(
+                    f"aubg: removed the {agent} game folder {path}, left by a stopped "
+                    f"game ({why})",
+                    file=sys.stderr,
+                )
     finally:
         for _path, held in left:
             os.close(held)
@@ -368,7 +534,7 @@ def popen(
     Linux sends that signal when the *thread* that started the process ends,
     not when the process does. The real-time harness runs each agent turn on a
     thread of its own, so an agent started during a turn was killed as that
-    turn ended: on 2026-12-10 (trial rows r14 and r14b) agy died by SIGKILL
+    turn ended: on 2026-12-10, in two games, agy died by SIGKILL
     0.1 s after its first act, and its restart died the same way one turn
     later. Started from this long-lived thread, the sandbox dies with the play
     process, which is what ``--die-with-parent`` is for. An error from
@@ -382,23 +548,58 @@ def popen(
     if sys.platform == "win32":
         # npm installs a ``.cmd`` file, which only its full name starts.
         args = [shutil.which(args[0]) or args[0], *args[1:]]
+        # Without it a game in the background (``--detach``) opens a console window
+        # for the agent, and closing that window ends the agent.
+        kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW, **kwargs}
     if isolation.required():
         kwargs["env"] = isolation.clean_env(
             kwargs.get("env", {}),
             Path(kwargs["cwd"]).parent / "home",
             lean_route=lean_route,
         )
+    start: Any = subprocess.Popen
+    if sys.platform == "win32":  # what the agent leaves running ends with the game
+        start = _windows().JobPopen
     thread = spawner_thread()
     if threading.current_thread() is thread:
-        return subprocess.Popen(args, **kwargs)
+        return start(args, **kwargs)
     box: list[tuple[bool, Any]] = []
     done = threading.Event()
-    _spawn_jobs.put((lambda: subprocess.Popen(args, **kwargs), box, done))
+    _spawn_jobs.put((lambda: start(args, **kwargs), box, done))
     done.wait()
     ok, value = box[0]
     if not ok:
         raise value
     return value
+
+
+def stop_program(proc: subprocess.Popen[Any]) -> None:
+    """End an agent's program and wait for it. On Windows an npm install starts it
+    through a ``.cmd`` file: ending that process alone leaves the agent running, with
+    the game's folder (and its login copy) in use. So there its input is closed first,
+    which ends the agent and then the ``.cmd``. Then its job object is closed: that ends
+    one that stays and every process it started, also a command left running behind an
+    agent that has ended itself."""
+    if sys.platform == "win32":
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except OSError:
+            pass  # it has ended already
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=5)
+        job = getattr(proc, "job", None)
+        if job is not None:
+            job.close()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=10)
+        if proc.poll() is not None:
+            return
+    proc.terminate()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
 
 
 def bwrap(
@@ -465,6 +666,63 @@ class TraceLog:
             self.file = None
 
 
+def rule_path(path: Path) -> str:
+    """``path`` as Claude Code's permission rules name it: on Windows a folder on
+    drive C starts with ``/c/`` there, with ``/`` between the names."""
+    if sys.platform != "win32":
+        return str(path)
+    drive, rest = os.path.splitdrive(str(path))
+    return (
+        "/" + drive[0].lower() if drive[1:] == ":" else drive.replace("\\", "/")
+    ) + (rest.replace("\\", "/"))
+
+
+def names_elsewhere(path: str) -> bool:
+    """Whether a Windows ``path`` leads out of a folder by its form alone: another
+    computer or a device (two slashes), a hidden stream of a file (``a.txt:b``), or a
+    drive without a root (``C:a.txt``: wherever the writing program stands there)."""
+    drive, rest = ntpath.splitdrive(path)
+    return (
+        ":" in rest
+        or path[:2].replace("/", "\\") == "\\\\"
+        or bool(drive and rest[:1] not in ("\\", "/"))
+    )
+
+
+def inside(folder: Path, path: str) -> bool:
+    """Whether a write to ``path`` (relative to ``folder``, or whole) stays in it. On
+    Windows, where no sandbox stands behind this check, links, junctions and short names
+    are followed first, and a name that :func:`names_elsewhere` knows is refused
+    without a look at the place."""
+    if sys.platform != "win32":
+        return Path(os.path.normpath(folder / path)).is_relative_to(folder)
+    if names_elsewhere(path):
+        return False
+    try:
+        target = Path(os.path.realpath(folder / path))
+    except (OSError, ValueError):
+        return False
+    return target.is_relative_to(os.path.realpath(folder))
+
+
+#: What ``cmd.exe`` reads as its own on the command line of a ``.cmd`` file.
+CMD_READS = '&|<>^%!"\r\n'
+
+
+def check_command(binary: str, args: Iterable[str], name: str, env: str) -> None:
+    """On Windows a ``.cmd`` file (what npm installs) is run by ``cmd.exe``, which reads
+    some characters of its arguments itself: refuse those, never pass them on."""
+    program = shutil.which(binary) or binary
+    if sys.platform != "win32" or not program.lower().endswith((".cmd", ".bat")):
+        return
+    bad = next((a for a in args if any(c in a for c in CMD_READS)), None)
+    if bad is not None:
+        raise AdapterError(
+            f"{program} is a .cmd file, which cannot take {bad!r}: set {env} to the "
+            f"{name} program itself (.exe)"
+        )
+
+
 class McpConn:
     """One MCP connection from the agent (through the relay)."""
 
@@ -496,8 +754,22 @@ def mcp_content(r: ToolResult) -> list[dict[str, Any]]:
     return content
 
 
+#: On Windows: how long a connection has to say the game's secret, and how many may be
+#: about to. One that is wrong or slow is closed without an answer, and so is the one that
+#: waited longest when there are more: idle ones cannot keep the relay out.
+SECRET_WAIT_S, SECRET_WAITING = 5.0, 4
+
+
+def secret_files(socket_path: Path) -> list[Path]:
+    """The files of a tool link whose secret no trace may hold (Windows only)."""
+    return [socket_path] if sys.platform == "win32" else []
+
+
 class McpBridge:
     """The harness's tools as an MCP server on a Unix socket.
+
+    On Windows it is a port of this computer alone (127.0.0.1). ``socket_path`` is then a
+    file with the port and a secret of this game, which the relay sends first.
 
     The protocol is answered here; a tool call goes into ``inbox`` as
     ``("call", (conn, request id, params))`` and a cancelled request as
@@ -519,6 +791,11 @@ class McpBridge:
         self.listed = threading.Event()
         self._server: socket.socket | None = None
         self._conns: list[McpConn] = []
+        self._secret = (
+            secrets.token_hex(32).encode() if sys.platform == "win32" else b""
+        )
+        self._waiting: list[socket.socket] = []
+        self._waiting_lock = threading.Lock()
 
     def command(self) -> tuple[str, list[str]]:
         """The relay's command and arguments, for the agent's MCP config."""
@@ -528,7 +805,13 @@ class McpBridge:
                 "/opt/mcp_relay.py",
                 str(self.socket_path),
             ]
-        return sys.executable, ["-I", mcp_relay.__file__, str(self.socket_path)]
+        port = [mcp_relay.PORT_FILE] if self._secret else []
+        return sys.executable, [
+            "-I",
+            mcp_relay.__file__,
+            *port,
+            str(self.socket_path),
+        ]
 
     def set_tools(self, specs: Iterable[Any]) -> None:
         self.tools = [
@@ -541,6 +824,9 @@ class McpBridge:
         ]
 
     def listen(self) -> None:
+        if self._secret:
+            self._listen_on_a_port()
+            return
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             server.bind(str(self.socket_path))
@@ -553,15 +839,73 @@ class McpBridge:
         self._server = server
         threading.Thread(target=self._accept, args=(server,), daemon=True).start()
 
+    def _listen_on_a_port(self) -> None:
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            # Without it another program could take the same port over.
+            alone = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+            if alone is not None:
+                server.setsockopt(socket.SOL_SOCKET, alone, 1)
+            server.bind(("127.0.0.1", 0))
+            server.listen(SECRET_WAITING)
+            where = {"port": server.getsockname()[1], "secret": self._secret.decode()}
+            write_private(self.socket_path, json.dumps(where))
+        except OSError as exc:
+            server.close()
+            raise AdapterError(
+                f"cannot open the port of the game tools: {exc}"
+            ) from exc
+        self._server = server
+        threading.Thread(target=self._accept, args=(server,), daemon=True).start()
+
     def _accept(self, server: socket.socket) -> None:
         while True:
             try:
                 sock, _ = server.accept()
+            except ConnectionError:
+                continue  # that caller hung up first; the next one is let in
             except OSError:
                 return
+            if self._secret:
+                with self._waiting_lock:
+                    self._waiting.append(sock)
+                    if len(self._waiting) > SECRET_WAITING:
+                        with contextlib.suppress(OSError):
+                            self._waiting.pop(0).shutdown(socket.SHUT_RDWR)
+                threading.Thread(target=self._meet, args=(sock,), daemon=True).start()
+                continue
             conn = McpConn(sock)
             self._conns.append(conn)
             threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def _meet(self, sock: socket.socket) -> None:
+        """Serve a connection on the port once it has said the game's secret."""
+        known = self._says_the_secret(sock)
+        with self._waiting_lock:
+            if sock in self._waiting:
+                self._waiting.remove(sock)
+        if not known or self._server is None:
+            sock.close()
+            return
+        sock.settimeout(None)
+        conn = McpConn(sock)
+        self._conns.append(conn)
+        with contextlib.suppress(OSError):  # Windows: the relay was ended
+            self._serve(conn)
+
+    def _says_the_secret(self, sock: socket.socket) -> bool:
+        want, got = self._secret + b"\n", b""
+        end = time.monotonic() + SECRET_WAIT_S
+        try:
+            while len(got) < len(want):
+                sock.settimeout(max(0.001, end - time.monotonic()))
+                data = sock.recv(len(want) - len(got))
+                if not data:
+                    return False
+                got += data
+        except OSError:  # too slow, or gone
+            return False
+        return hmac.compare_digest(got, want)
 
     def _serve(self, conn: McpConn) -> None:
         """Answer the MCP protocol; a tool call goes to the harness."""
@@ -588,7 +932,7 @@ class McpBridge:
                     result: dict[str, Any] = {
                         "protocolVersion": version,
                         "capabilities": {"tools": {}},
-                        "serverInfo": {"name": MCP_SERVER, "version": __version__},
+                        "serverInfo": {"name": MCP_SERVER, "version": SHOWN_VERSION},
                     }
                 elif method == "tools/list":
                     result = {"tools": self.tools}

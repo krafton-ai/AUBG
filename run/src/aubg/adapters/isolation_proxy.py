@@ -11,6 +11,7 @@ import ssl
 import threading
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 from urllib.request import proxy_bypass_environment
 
@@ -131,7 +132,15 @@ def relay(left: socket.socket, right: socket.socket) -> None:
             (right if source is left else left).sendall(data)
 
 
-class _Server(socketserver.ThreadingUnixStreamServer):
+#: Python on Windows has no Unix sockets and so no such server class. This module must
+#: still import there: the harness loads it for every adapter. The isolation itself is
+#: Linux only (``isolation.games_root`` refuses elsewhere, and so does EgressProxy).
+_UnixServer: Any = getattr(
+    socketserver, "ThreadingUnixStreamServer", socketserver.BaseServer
+)
+
+
+class _Server(_UnixServer):
     daemon_threads = True
     block_on_close = False
     allowed: frozenset[str]
@@ -230,6 +239,8 @@ class EgressProxy:
     def __init__(
         self, path: Path, allowed: frozenset[str], *, responses_port: int | None = None
     ) -> None:
+        if not hasattr(socket, "AF_UNIX"):
+            raise OSError("agent isolation needs Unix sockets, which are missing here")
         self.path = path
         self.bundle: Path | None = None
         if responses_port is not None:

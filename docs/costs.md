@@ -23,9 +23,12 @@ declaration. It reads **Self-hosted, no API price**, never a dollar estimate;
 hardware and electricity costs are outside this figure. A provider name alone
 does not declare self-hosting.
 
-A game has a cost only when **every** act has one: a sum over some of the acts is
-not a game total. When a game or an entry has no cost, the board says why in words,
-for example that the provider's token counts were not reported on some acts, or that
+There are two ways to report. Send usage on every act (the better way), or send it
+once, with the end, for the whole game: its `price_source` must then say that it covers
+all of it ([below](#calls-no-act-carried-send-them-with-the-end)). When you send it on
+the acts, a game has a cost only when **every** act has one: a sum over some of the
+acts is not a game total. When a game or an entry has no cost, the board says why in
+words, for example that the provider's token counts were not reported on some acts, or that
 the model has no list price on the board yet. Unknown is never shown as $0. A
 zero is accepted for an explicit `calls: 0` block with no positive token or image
 counts. Such a block
@@ -86,8 +89,8 @@ usage = Usage(
 act_body["usage"] = usage.model_dump(exclude_none=True)
 ```
 
-- Send counts on every act, the first one included. One act without them leaves
-  the whole game without a total. An act with nothing to report yet sends its
+- Send counts on every act, the first one included. When some acts carry counts, one
+  act without them leaves the whole game without a total. An act with nothing to report yet sends its
   calls as 0; the calls after the last act go with the end (below).
 - `input_tokens` is all input, cached and cache-write tokens included.
 - Send `cached_input_tokens` on every act when the provider reports it, including a
@@ -96,9 +99,14 @@ act_body["usage"] = usage.model_dump(exclude_none=True)
   whose list price discounts cached input, is priced with all input at the full rate and
   the game's cost is shown as an upper limit.
 - Send each act's own usage, never a running session total: the board sums acts.
+- Keep a call and all its tokens in one block. When one answer makes several acts, its
+  final counts may come after the first act was sent: send that act with `calls: 0` and
+  no tokens, and the whole call with a later act or the end.
 - One act may combine several calls (`calls` > 1, counts summed). Prefer one call
-  per act when its input is very large: a combined act over a provider's
-  long-context threshold cannot be priced, since its calls' own sizes are unknown.
+  per act when its input is very large. The sizes of a combined act's calls are
+  unknown, so above the model's long-context threshold the whole act is priced at the
+  long-context rates and the game's cost is shown as an upper limit. A model whose
+  list price has no long-context rate gets no price for such an act.
 - Never estimate tokens from text length or ask the model for its usage.
 - An agent run through a coding-agent CLI or subscription app must read the usage
   that tool reports for each turn and attach it to the matching act.
@@ -141,8 +149,13 @@ result is in, also after its own `--max-acts` end. The run folder's `end_usage.j
 shows what it sent. The `--harness-style json` harness does not send it yet.
 
 The end's usage is one block, like an act's: several calls are summed. A summed block
-whose input is above a provider's long-context threshold, or that holds a call without
-token counts, has no price, and the game then has no total (the board says why).
+whose input is above a provider's long-context threshold is priced at the long-context
+rates and the cost is shown as a ceiling (a "≤" before it); a model with no long-context
+rate has no price for such a block, and the game then has no total (the board says why). A summed block that holds a call without token counts
+(a call cut off when the game ended) is not priced either: when every act of the game has
+a cost, the game shows the sum of its acts marked partial (some of the game's calls are not in the usage it reported, so the cost may
+read low); otherwise it has no total. The same mark applies when
+an act or the end says that only K of its N model calls reported usage.
 
 ## Limits
 
@@ -154,6 +167,12 @@ The local run's `usage.jsonl` and `usage_total.json` show everything the sample
 harness spent; they are not uploaded. With `--adapter codex` or `codex-lean` on a
 subscription login, the run also keeps `rate_limits.json`: the subscription's
 rate-limit windows as Codex reported them, for each limit it names (used percent,
-reset time and window length, at the start of the game and the latest value). It
-is not uploaded either. An Asynchronous game's model calls after its last act are
-not on the board yet.
+reset time and window length, at the start of the last `aubg play` of the game and
+the latest value). It
+is not uploaded either. Every run keeps `model_limits.json`: how many model calls a
+provider limit (a 429, a 402 or a used-up quota) ended the game at (`ended`), lost (`lost`) or
+only delayed (`delayed`), with the time of each. `null` means not known, never "none": the
+provider packages of `anthropic` and `openai` retry a short 429 without saying so
+(`delayed`; it is `null` with `gemini` too, whose package sends each call once), and
+`antigravity` shows only a used-up quota (`lost` and `delayed`). Only a game
+with all three 0 is known to have met no limit. The output of `aubg play` has the same totals as `model_limits`.

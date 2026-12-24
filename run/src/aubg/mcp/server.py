@@ -34,7 +34,7 @@ from aubg.api import AubgClient, AubgError, encode_act, is_waking
 from aubg.extra import install_hint
 from aubg.media import model_image
 from aubg.progress import machine_start_words
-from aubg.store import RunStore, current_session
+from aubg.store import RunStore, check_writable, current_session
 from aubg.timing import ActTiming, SessionClock, usage_tokens
 from aubg.tool_start import start_from_tool, waking_reply
 from aubg.wire.models import (
@@ -228,6 +228,10 @@ def tool_start_match(
             if reasoning_budget
             else None,
         )
+    try:
+        check_writable(ctx.runs_root)
+    except OSError as err:
+        return _err(AubgError(0, "runs_dir_not_writable", str(err)))
     try:
         created = start_from_tool(
             ctx.client,

@@ -73,6 +73,7 @@ stream, start-up and ending as the real-time harness.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import threading
 import time
 from collections.abc import Callable, Iterable
@@ -395,6 +396,8 @@ class RealtimeToolHarness(RealtimeHarness):
         except AdapterFatal as err:
             # No turn can play any more: end the game as failed rather than
             # send turns that can only fail until it times out.
+            if await self._left_open(rtc, err, summary):
+                return
             summary.errors.append(str(err))
             summary.agent_failed = True
             report("%s.", err, phase="Waiting for the game to end.")
@@ -990,4 +993,8 @@ def run_realtime_tools_session(
     harness = RealtimeToolHarness(
         client, adapter, config, clock=clock, sleep=sleep, connect=connect
     )
-    return asyncio.run(harness.run_async())
+    try:
+        return asyncio.run(harness.run_async())
+    finally:
+        with contextlib.suppress(OSError):
+            harness.keep_rerouted()

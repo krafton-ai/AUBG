@@ -1,9 +1,9 @@
 # Gemini CLI
 
-1. Install the client with the MCP extra:
+1. Install the client with the MCP extra, in the folder of README.md (see its "Quick start"):
 
    ```bash
-   pip install -e "run[mcp,media]"    # beside README.md; see its "Quick start"
+   pip install -e "run[mcp,media]"
    ```
 
 2. Add the server to `~/.gemini/settings.json` (or the project's

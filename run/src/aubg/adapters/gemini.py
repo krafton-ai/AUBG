@@ -13,6 +13,7 @@ import time
 from typing import Any
 
 from aubg.adapters.base import (
+    KEY_CHECK_S,
     AdapterError,
     AssistantTurn,
     ConverseInput,
@@ -23,6 +24,8 @@ from aubg.adapters.base import (
     ToolCall,
     Turn,
     UserTurn,
+    call_failed,
+    check_key,
     count_images,
     decision_from_answer,
     extract_json_object,
@@ -34,6 +37,7 @@ from aubg.wire.models import ReasoningKind, Usage
 
 class GeminiAdapter:
     name = "gemini"
+    limits_seen = ("ended", "lost")  # the SDK retries a short 429 unsaid
     provider = "google"
     #: In the tool conversation sound is sent whenever the harness gives it.
     accepts_audio = True
@@ -59,8 +63,26 @@ class GeminiAdapter:
         if client is None:
             from google import genai
 
-            client = genai.Client(api_key=api_key or os.environ.get("GEMINI_API_KEY"))
+            try:
+                client = genai.Client(
+                    api_key=api_key or os.environ.get("GEMINI_API_KEY")
+                )
+            except ValueError as exc:
+                raise AdapterError("no model key: set GEMINI_API_KEY") from exc
         self._client = client
+        self._answered = False  # whether the provider answered a model call yet
+
+    def preflight(self) -> None:
+        """Before a game is requested: refuse a key the provider refuses."""
+        check_key(
+            lambda: self._client.models.list(
+                config={
+                    "page_size": 1,
+                    "http_options": {"timeout": int(KEY_CHECK_S * 1000)},
+                }
+            ),
+            "GEMINI_API_KEY",
+        )
 
     def decide(self, inp: DecisionInput) -> Decision:
         t = self._types
@@ -89,8 +111,9 @@ class GeminiAdapter:
                 model=self.model, contents=contents, config=config
             )
         except Exception as exc:  # the SDK raises many error types
-            raise AdapterError(f"model call failed: {exc}") from exc
+            raise call_failed(exc, model=self.model, answered=self._answered) from exc
         wall = time.monotonic() - t0
+        self._answered = True
 
         thoughts: list[str] = []
         texts: list[str] = []
@@ -209,8 +232,9 @@ class GeminiAdapter:
                 model=self.model, contents=self._contents(inp.turns), config=config
             )
         except Exception as exc:  # the SDK raises many error types
-            raise AdapterError(f"model call failed: {exc}") from exc
+            raise call_failed(exc, model=self.model, answered=self._answered) from exc
         wall = time.monotonic() - t0
+        self._answered = True
 
         cands = getattr(resp, "candidates", None) or []
         if not cands or getattr(cands[0], "content", None) is None:

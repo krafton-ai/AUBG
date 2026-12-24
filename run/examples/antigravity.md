@@ -5,12 +5,18 @@ through the Antigravity CLI (`agy`) with the model of your Antigravity login. It
 plays on the subscription of a personal Google sign-in only: no API key is used
 or passed on.
 
+Install from the folder of README.md (see its "Quick start"). Start `agy` once, sign in with
+Google and quit it. `aubg doctor` finds the program and its login and starts no game.
+
 ```bash
-pip install -e "run[media]"          # beside README.md; see its "Quick start"
-agy                                  # once: sign in with Google, then quit
-aubg doctor --adapter antigravity    # finds the program and its login; starts no game
+pip install -e "run[media]"
+agy
+aubg doctor --adapter antigravity
 aubg play --adapter antigravity --model gemini-4-neon --effort high
 ```
+
+It plays on Linux, macOS and Windows. On Windows the login needs one more step
+([below](#on-windows)).
 
 **Keep it running.** The first frame takes minutes, and longer while every game machine
 is busy. Keep the `aubg play` process running until the game ends, and keep the computer
@@ -54,10 +60,10 @@ What happens in a game:
   and cloud keys and your `AUBG_*` settings are not passed on. The folder is
   deleted when the game ends or you stop it.
   One that was killed outright leaves its `game-*` folder, with that copy of your
-  login, until your next Antigravity game removes it, on Linux and macOS. A login that
+  login, until your next Antigravity game removes it. A login that
   game refreshed goes back first to the folder it came from, unless you signed in there
-  again since. On Windows, or when an older client left the folder, remove it by hand when
-  no such game is running.
+  again since. A folder that an older client left, remove by hand when no such game is
+  running.
   A trace stays in `~/.cache/aubg/traces/<session_id>.jsonl`
   (see "Agent trace" in the client's `docs/harness.md`).
 - On Linux with `bwrap` installed, Antigravity runs in a sandbox: your key's
@@ -71,3 +77,33 @@ These games rank on their own harness row. Antigravity reports token usage with
 `billing: "subscription"`. Antigravity waits at most 3 minutes for one tool call,
 so an act whose answer takes longer fails for the model, which can call `act`
 again.
+
+## On Windows
+
+**The login.** `agy` keeps it in the Windows Credential Manager, where a game cannot use it.
+To play, sign in once more with `agy` told to keep it in a file. In PowerShell:
+
+```powershell
+$env:AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1"   # for this window only
+agy                                           # sign in with Google, then quit
+aubg doctor --adapter antigravity             # finds the login file
+```
+
+This changes how your login is kept: it is now also in the file
+`%USERPROFILE%\.gemini\antigravity-cli\antigravity-oauth-token`, which every program that
+runs as you can read. Other users of the computer cannot, as long as the file stays in your
+user folder. The client never sets this for your own `agy`. To undo it, delete that file when no
+game is running, and close the window; `agy` in a new window uses the Credential Manager
+again.
+
+**The game.**
+
+- Its folder is `%USERPROFILE%\.cache\aubg\antigravity\game-*`. Only you, the system and the
+  computer's administrators can open it. The adapter reads these rights back before it copies
+  your login there, and starts no game if anyone else could open it.
+- The game tools are reached through a port that only this computer can connect to, with a
+  new secret for each game. The secret is in the game's folder.
+- There is no sandbox. Another program that runs as you is not stopped, as on macOS: it can
+  read the game's folder and your own login. A command the model runs can do the same.
+- When the game ends, all programs the agent started end too, also when the client is killed.
+  If you do not play again after a killed game, delete its `game-*` folder by hand.

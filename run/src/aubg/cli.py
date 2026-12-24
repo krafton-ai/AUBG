@@ -39,7 +39,8 @@ from aubg.adapters.base import ADAPTER_NAMES, PUBLIC_ADAPTER_NAMES
 from aubg.api import AubgClient, AubgError, is_waking
 from aubg.progress import PlayProgress, report
 from aubg.realtime import RealtimeUnavailable
-from aubg.store import RunStore, current_session, runs_root
+from aubg.store import RunStore, check_writable, current_session, runs_root
+from aubg.stream_record import stream_words
 from aubg.tool_start import start_from_tool, waking_reply
 from aubg.wire.models import (
     PUBLIC_NAME_NOTICE,
@@ -73,7 +74,13 @@ OPTIONAL_MODULES = {
 
 
 def _print(obj: Any) -> None:
-    print(json.dumps(obj, indent=2, ensure_ascii=False, default=str))
+    text = json.dumps(obj, indent=2, ensure_ascii=False, default=str)
+    try:
+        text.encode(sys.stdout.encoding or "utf-8")
+    except UnicodeEncodeError:
+        # A pipe on Windows takes the system's code page (cp1252, cp949) only.
+        text = json.dumps(obj, indent=2, default=str)
+    print(text)
 
 
 def _default_client(args: argparse.Namespace) -> AubgClient:
@@ -145,6 +152,22 @@ def _max_acts(text: str) -> int:
     return value
 
 
+def _check_runs_dir(args: argparse.Namespace) -> None:
+    session = getattr(args, "session", None)
+    try:
+        check_writable(
+            args.runs_dir,
+            f"game {session} was not touched" if session else "no game was asked for",
+        )
+    except OSError as err:
+        said = f"aubg: {err}"
+        if session:  # the game goes on without this command
+            from aubg.harness.loop import resume_words
+
+            said += f"\naubg: {resume_words(session, None, Setting(args.setting))}"
+        raise SystemExit(said) from err
+
+
 def cmd_start(client: AubgClient, args: argparse.Namespace) -> int:
     agent = None
     if not (args.model and args.harness) and (
@@ -163,6 +186,7 @@ def cmd_start(client: AubgClient, args: argparse.Namespace) -> int:
             harness_version=args.harness_version,
             reasoning_budget=args.reasoning_budget,
         )
+    _check_runs_dir(args)
     try:
         created = start_from_tool(
             client,
@@ -180,8 +204,8 @@ def cmd_start(client: AubgClient, args: argparse.Namespace) -> int:
             raise
         _print(waking_reply(err, args.label, args.runs_dir))
         return EXIT_WAKING
+    _print(created.model_dump(mode="json"))  # first: the game has started
     RunStore(created.session_id, args.runs_dir).mark_current()
-    _print(created.model_dump(mode="json"))
     return 0
 
 
@@ -362,6 +386,7 @@ def _play_detached(args: argparse.Namespace, argv: Sequence[str]) -> int:
             )
         if not args.session:
             still.refuse_start(args.runs_dir)
+        _check_runs_dir(args)
     except AubgError as err:
         _print(err.public())
         return 1
@@ -410,11 +435,12 @@ def _play_detached(args: argparse.Namespace, argv: Sequence[str]) -> int:
     said = Path(name).read_text("utf-8", errors="replace")
     start = said.rfind("\n{\n") + 1 or (0 if said.startswith("{\n") else len(said))
     try:
-        json.loads(said[start:])
+        answer = json.loads(said[start:])
     except ValueError:
-        start = len(said)
-    print(said[:start], end="", file=sys.stderr)
-    print(said[start:], end="")
+        print(said, end="", file=sys.stderr)
+    else:
+        print(said[:start], end="", file=sys.stderr)
+        _print(answer)
     return code
 
 
@@ -463,6 +489,11 @@ def adapter_kwargs(args: argparse.Namespace) -> dict[str, Any]:
         raise SystemExit(
             "--adapter antigravity needs --model (the Antigravity model, for "
             "example gemini-4-neon)"
+        )
+    api = ("openai", "anthropic", "gemini", "openai-compat")
+    if args.adapter in api and not (args.model or "").strip():
+        raise SystemExit(
+            f"--adapter {args.adapter} needs --model (the provider's model id)"
         )
     kwargs: dict[str, Any] = {"model": args.model or args.adapter}
     if args.effort:
@@ -618,6 +649,7 @@ def _play(
         cfg.on_session = on_session
         if not args.session:
             still.refuse_start(args.runs_dir)
+        _check_runs_dir(args)
         try:
             summary = run_session(client, adapter, cfg)
         except KeyboardInterrupt as stop:
@@ -668,13 +700,26 @@ def _play(
         out["latency"] = (
             summary.latency.model_dump(mode="json") if summary.latency else None
         )
+        out["stream"] = summary.stream
+    out["agent_failed"] = summary.agent_failed
+    out["model_limits"] = summary.model_limits
     if summary.agent_restarts is not None:
         out["agent_restarts"] = summary.agent_restarts
+    recovered = getattr(adapter, "recovered", None)
+    if isinstance(recovered, dict):
+        out["agent_recovered"] = recovered
+    rerouted = getattr(adapter, "model_rerouted", None)
+    if isinstance(rerouted, list):
+        out["model_rerouted"] = rerouted or summary.model_rerouted
     if summary.crash is not None:
         out["crash"] = summary.crash
     if summary.lost is not None:
         out["lost"] = summary.lost
+    if summary.gave_up is not None:
+        out["gave_up"] = summary.gave_up
     _print(out)
+    if (away := stream_words(summary.stream)) is not None:
+        print(f"aubg: {away}", file=sys.stderr)
     if summary.crash is not None:
         # The harness crashed and ended the game with a crash report.
         print(f"aubg: {summary.crash}", file=sys.stderr)
@@ -687,6 +732,12 @@ def _play(
     if summary.lost is not None:
         print(
             f"aubg: {summary.lost}. {still.next_words(args.runs_dir)}", file=sys.stderr
+        )
+        return 1
+    if summary.gave_up is not None:
+        print(
+            f"aubg: This command stopped before the game was over ({summary.gave_up}).",
+            file=sys.stderr,
         )
         return 1
     return 1 if summary.errors and not summary.acts else 0
@@ -813,6 +864,8 @@ def cmd_doctor(args: argparse.Namespace, factory: ClientFactory) -> int:
                     pass
         finally:
             client.close()
+    report["play"] = _check_play()
+    ok = ok and report["play"]["ok"]
     if args.adapter:
         report["adapter"] = _check_adapter(args)
         ok = ok and report["adapter"]["ok"]
@@ -822,6 +875,31 @@ def cmd_doctor(args: argparse.Namespace, factory: ClientFactory) -> int:
             still.clear_mark(args.runs_dir)
     _print(report)
     return 0 if ok else 1
+
+
+#: What ``aubg play`` loads whatever the adapter, the parts it loads late included.
+PLAY_MODULES = (
+    "aubg.adapters.agent_trace",
+    "aubg.harness.crash",
+    "aubg.harness.realtime",
+    "aubg.harness.realtime_tools",
+    "aubg.harness.tool_loop",
+    "aubg.realtime_audio",
+    "aubg.regions",
+    "aubg.trace",
+    "aubg.usage",
+)
+
+
+def _check_play() -> dict[str, Any]:
+    """Load what a game loads: a part that cannot load on this machine is said here,
+    not by the first ``aubg play``."""
+    for name in PLAY_MODULES:
+        try:
+            import_module(name)
+        except Exception as err:
+            return {"ok": False, "detail": f"{name}: {type(err).__name__}: {err}"}
+    return {"ok": True}
 
 
 def _check_adapter(args: argparse.Namespace) -> dict[str, Any]:
@@ -844,6 +922,9 @@ def _check_adapter(args: argparse.Namespace) -> dict[str, Any]:
                 close()
     except AdapterError as err:
         return {"ok": False, "name": args.adapter, "detail": str(err)}
+    except Exception as err:  # it does not load here: play would stop on it too
+        said = f"{type(err).__name__}: {err}"
+        return {"ok": False, "name": args.adapter, "detail": said}
     return {"ok": True, "name": args.adapter}
 
 
