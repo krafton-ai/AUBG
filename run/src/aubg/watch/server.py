@@ -1,8 +1,9 @@
 """``aubg watch``: a local page for one match, on 127.0.0.1 only.
 
 Routes: ``GET /`` the page, ``GET /api/state`` its data, ``GET /frame`` the
-latest frame, ``POST /api/stop`` ends the match. Your key never reaches the
-browser: this process calls the API.
+latest frame, ``POST /api/stop`` ends the match (with ``?only_if=queued`` only
+while it is still queued). Your key never reaches the browser: this process
+calls the API.
 
 Local safety: the server binds the loopback address only; requests must name
 it in ``Host`` (blocks DNS-rebinding pages); ``/api/*`` needs the page's random
@@ -118,13 +119,17 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._host_ok():
             self._json(HTTPStatus.FORBIDDEN, {"detail": "wrong host"})
             return
-        if urlsplit(self.path).path != "/api/stop":
+        parts = urlsplit(self.path)
+        if parts.path != "/api/stop":
             self._json(HTTPStatus.NOT_FOUND, {"detail": "not found"})
             return
         if not self._token_ok(self.headers.get(TOKEN_HEADER)):
             self._json(HTTPStatus.FORBIDDEN, {"detail": "missing token"})
             return
-        out = self.server.source.stop()
+        if parts.query not in ("", "only_if=queued"):
+            self._json(HTTPStatus.BAD_REQUEST, {"detail": "unknown query"})
+            return
+        out = self.server.source.stop(only_if_queued=bool(parts.query))
         self._json(HTTPStatus.OK if out.get("ok") else HTTPStatus.BAD_GATEWAY, out)
 
     def _page(self) -> None:

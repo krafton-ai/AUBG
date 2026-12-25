@@ -87,11 +87,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from aubg.adapters import isolation
+from aubg.adapters import agent_cli, isolation
 from aubg.adapters.agent_cli import (
     PRIVATE_READ_LIMIT,
     new_game,
     open_private,
+    own_tmp,
     popen,
     private_dirs,
     private_root,
@@ -123,6 +124,7 @@ from aubg.adapters.base import (
     usage_limit,
 )
 from aubg.adapters.isolation_proxy import BRIDGE_AUTHORITY
+from aubg.network import env_setting
 from aubg.wire.models import ReasoningKind, Usage
 
 #: The name this adapter adds to the harness version (``harness-N-...-codexskill``):
@@ -205,7 +207,9 @@ DENY_PROFILE = "aubg"
 #: Environment variables the app server never gets: a model or cloud key would
 #: bill something other than the login, and this tool's own settings are not its.
 ENV_DROP = ("AUBG_", "OPENAI_", "ANTHROPIC_", "GEMINI_", "AWS_")
-#: Variables Codex signs in with instead of ``LOGIN_FILE``.
+#: Codex's own key variables, never passed on, not even with ``--pass-env``: a
+#: command of the model could read them. The app server (0.180.0) does not send the
+#: first; the second it takes in place of the stored login, also one it cannot use.
 LOGIN_ENV = ("CODEX_API_KEY", "CODEX_ACCESS_TOKEN")
 #: Where each game's folders go: the Codex home, the work folder and the skill.
 GAMES_DIR = Path("~/.cache/aubg/codex").expanduser()
@@ -407,6 +411,8 @@ class CodexAdapter(TracedAdapter):
     plays_decide = False
     #: Codex features this adapter turns off.
     features_off: tuple[str, ...] = FEATURES_OFF
+    #: Keys the app server gets in spite of their names.
+    keep_env: tuple[str, ...] = ()
 
     def skill_description(self, inp: ConverseInput) -> str:
         return SKILL_DESCRIPTION
@@ -429,6 +435,7 @@ class CodexAdapter(TracedAdapter):
         timeout_scale: float = 1.0,
         trace: bool | None = None,
         keep_harness_log: bool | None = None,
+        pass_env: tuple[str, ...] = (),
     ) -> None:
         if deny_paths and not read_deny:
             raise AdapterError("deny_paths needs read_deny")
@@ -442,6 +449,8 @@ class CodexAdapter(TracedAdapter):
         if read_deny and _on_linux() and os.getuid() == 0:
             # Root's commands read past any deny list, and /root is denied.
             raise AdapterError("read_deny does not run as root; use a plain user")
+        #: Variables the player passes on purpose (``--pass-env``).
+        self._pass_env = agent_cli.passed_names(pass_env, ENV_DROP, LOGIN_ENV)
         #: Taken before the game's folder and its login copy exist, so a refused
         #: game leaves nothing a running game's commands could read.
         self._lock: Any = (
@@ -454,11 +463,15 @@ class CodexAdapter(TracedAdapter):
                 self.harness_wrapper += isolation.WRAPPER_SUFFIX
             self._effort = effort
             self._summary = summary
-            self._codex = codex_bin or os.environ.get("CODEX_BIN") or "codex"
+            self._codex = codex_bin or env_setting("CODEX_BIN") or "codex"
             self._login_home = Path(
-                login_home or os.environ.get("CODEX_HOME") or Path.home() / ".codex"
+                login_home or env_setting("CODEX_HOME") or Path.home() / ".codex"
             ).expanduser()
-            root = isolation.games_root(Path(games_dir or GAMES_DIR).expanduser())
+            root = isolation.games_root(
+                Path(games_dir).expanduser()
+                if games_dir
+                else agent_cli.games_folder(GAMES_DIR)
+            )
             private_root(root, tighten=games_dir is None)
             self._games_dir = root
             # Each game holds its folder's own lock while it runs, so a
@@ -530,7 +543,9 @@ class CodexAdapter(TracedAdapter):
                 hidden=self._sandbox or self._read_deny or isolation.required()
             )
             self._log = log_path.open("a", encoding="utf-8") if log_path else None
+            self._log_lock = threading.Lock()  # the game writes to it, and the reader
             self._reader_thread: threading.Thread | None = None
+            self._gate = agent_cli.StartGate()
             self._proc: subprocess.Popen[str] | None = None
             self._inbox: queue.Queue[dict[str, Any] | None] = queue.Queue()
             self._next_id = 0
@@ -613,6 +628,15 @@ class CodexAdapter(TracedAdapter):
     _loginless = False
 
     @property
+    def no_sandbox(self) -> str | None:
+        """What to tell the player when nothing hides the player's files from the
+        agent's commands. Codex's own sandbox lets them write only in the game's work
+        folder, and read everything."""
+        if self._sandbox or self._uses_profile or isolation.required():
+            return None
+        return agent_cli.no_sandbox_words(writes=False)
+
+    @property
     def _uses_profile(self) -> bool:
         """``read_deny``: the permission profile (bwrap is never used with it)."""
         return self._read_deny and not self._sandbox
@@ -655,13 +679,16 @@ class CodexAdapter(TracedAdapter):
         denied games folder; on Linux a readable entry inside a ``"none"`` one
         is not applied, so ``_linux_denied`` lists entries instead."""
         rules: dict[str, str] = {":root": "read"}
+        games = agent_cli.games_folders(GAMES_DIR, self._games_dir)
         denied: list[str | Path] = [
             *HIDDEN,
             self.agent_trace.root,
             self._login_home,
             *self._deny_paths,
+            # On Linux ``_linux_denied`` lists what is in this game's own one.
+            *(p for p in games if p != self._games_dir or not _on_linux()),
         ]
-        denied += self._linux_denied() if _on_linux() else [self._games_dir]
+        denied += self._linux_denied() if _on_linux() else []
         for p in denied:
             path = Path(os.path.expanduser(str(p)))
             if path.exists():
@@ -679,22 +706,66 @@ class CodexAdapter(TracedAdapter):
     # ------------------------------------------------------------ transport
 
     def preflight(self) -> None:
-        """Before a game is asked for: Codex is installed and signed in. Without
-        this, a missing one showed only at the first turn of a counted game."""
-        if isolation.required():
-            return  # the agent box has its own programs and model route
+        """Before a game is asked for: Codex is installed and signed in, and the
+        sandbox starts. Without this, a missing one showed only at the first turn
+        of a counted game."""
         require_program(self._codex, "Codex CLI", "CODEX_BIN")
-        if (
-            self._loginless
-            or (self._home / LOGIN_FILE).is_file()
-            or any(os.environ.get(name) for name in LOGIN_ENV)
-        ):
-            return
-        raise AdapterError(
-            f"no Codex login in {self._login_home}: run `codex login`. A login kept "
-            'in the system keyring is not read: set cli_auth_credentials_store = "file" '
-            "in Codex's config.toml and sign in again"
-        )
+        isolated = isolation.required()
+        # A key in ``LOGIN_ENV`` is no login: it is not passed on.
+        if not (self._loginless or (self._home / LOGIN_FILE).is_file()):
+            raise AdapterError(
+                f"no Codex login in {self._login_home}: run `codex login`, or pipe your "
+                "API key into `codex login --with-api-key` or your access token into "
+                "`codex login --with-access-token`. CODEX_API_KEY or CODEX_ACCESS_TOKEN "
+                "alone is not enough: neither is passed on. A login kept in the system "
+                'keyring is not read: set cli_auth_credentials_store = "file" in '
+                "Codex's config.toml and sign in again"
+            )
+        if isolated:
+            agent_cli.try_isolated(
+                "codex",
+                self._codex,
+                "Codex CLI",
+                "CODEX_BIN",
+                self._dir.parent,
+                responses_port=self._lean_route.port if self._lean_route else None,
+            )
+        elif self._sandbox:
+            self._skill_root.mkdir(parents=True, exist_ok=True)
+            agent_cli.try_sandbox(self._boxed(agent_cli.SANDBOX_TRY))
+        elif self._uses_profile and _on_linux():
+            self._skill_root.mkdir(parents=True, exist_ok=True)
+            agent_cli.try_own_sandbox(
+                [
+                    self._codex,
+                    "sandbox",
+                    *self._profile_options(),
+                    "--",
+                    *agent_cli.SANDBOX_TRY,
+                ],
+                self._program_env(),
+                self.workdir,
+            )
+
+    def _profile_options(self) -> list[str]:
+        """The options that put Codex's commands under the permission profile."""
+        return [
+            "-c",
+            f"default_permissions={json.dumps(DENY_PROFILE)}",
+            "-c",
+            f"permissions.{DENY_PROFILE}.filesystem={self._profile_table()}",
+            "-c",
+            f"permissions.{DENY_PROFILE}.network={{enabled=false}}",
+        ]
+
+    def _program_env(self) -> dict[str, str]:
+        """The variables Codex's program gets."""
+        keep = (*self.keep_env, *self._pass_env)
+        env = agent_cli.scrubbed_env(ENV_DROP, LOGIN_ENV, keep)
+        env["CODEX_HOME"] = str(self._home)
+        if self._uses_profile:
+            env["TMPDIR"] = str(self._tmp)
+        return self._child_env(env)
 
     def argv(self) -> list[str]:
         """The app server's command line, inside the sandbox when it is on."""
@@ -712,14 +783,7 @@ class CodexAdapter(TracedAdapter):
             f"model={json.dumps(self.model)}",
         ]
         if self._uses_profile:
-            cmd += [
-                "-c",
-                f"default_permissions={json.dumps(DENY_PROFILE)}",
-                "-c",
-                f"permissions.{DENY_PROFILE}.filesystem={self._profile_table()}",
-                "-c",
-                f"permissions.{DENY_PROFILE}.network={{enabled=false}}",
-            ]
+            cmd += self._profile_options()
         if self._lean_route and not isolation.required():
             raise AdapterError("the private model route requires agent isolation")
         if isolation.required():
@@ -736,8 +800,10 @@ class CodexAdapter(TracedAdapter):
                 read_only=(self._skill_root,),
                 cwd=self.workdir,
             )
-        if not self._sandbox:
-            return cmd
+        return self._boxed(cmd) if self._sandbox else cmd
+
+    def _boxed(self, cmd: list[str]) -> list[str]:
+        """``cmd`` in the game's sandbox."""
         box = [
             "bwrap",
             "--die-with-parent",
@@ -750,8 +816,10 @@ class CodexAdapter(TracedAdapter):
             "/proc",
             "--tmpfs",
             "/tmp",
+            *own_tmp(),
         ]
-        for p in (*HIDDEN, self._games_dir, self.agent_trace.root):
+        games = agent_cli.games_folders(GAMES_DIR, self._games_dir)
+        for p in (*HIDDEN, *games, self.agent_trace.root):
             path = Path(os.path.expanduser(str(p)))
             if path.exists():
                 box += (
@@ -769,31 +837,8 @@ class CodexAdapter(TracedAdapter):
         return env
 
     def _start(self) -> None:
-        self._skill_root.mkdir(parents=True, exist_ok=True)
-        env = {k: v for k, v in os.environ.items() if not k.startswith(ENV_DROP)}
-        env["CODEX_HOME"] = str(self._home)
-        if self._uses_profile:
-            env["TMPDIR"] = str(self._tmp)
-        try:
-            self._proc = popen(
-                self.argv(),
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=self._log
-                if self._log is not None and self._stderr_to_log
-                else subprocess.DEVNULL,
-                text=True,
-                env=self._child_env(env),
-                lean_route=self._lean_route,
-                cwd=self.workdir,
-                bufsize=1,
-            )
-        except OSError as exc:
-            raise AdapterError(
-                f"cannot start codex app-server ({self._codex}): {exc}"
-            ) from exc
-        self._reader_thread = threading.Thread(target=self._read, daemon=True)
-        self._reader_thread.start()
+        with self._gate.starting():
+            self._start_program()
         self._call(
             "initialize",
             {
@@ -808,6 +853,30 @@ class CodexAdapter(TracedAdapter):
         self._next_id += 1
         self._limits_read_id = self._next_id
         self._send({"id": self._limits_read_id, "method": RATE_LIMITS_READ})
+
+    def _start_program(self) -> None:
+        self._skill_root.mkdir(parents=True, exist_ok=True)
+        env = self._program_env()
+        try:
+            self._proc = popen(
+                self.argv(),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=self._log
+                if self._log is not None and self._stderr_to_log
+                else subprocess.DEVNULL,
+                text=True,
+                env=env,
+                lean_route=self._lean_route,
+                cwd=self.workdir,
+                bufsize=1,
+            )
+        except OSError as exc:
+            raise AdapterError(
+                f"cannot start codex app-server ({self._codex}): {exc}"
+            ) from exc
+        self._reader_thread = threading.Thread(target=self._read, daemon=True)
+        self._reader_thread.start()
 
     def _read(self) -> None:
         try:
@@ -897,8 +966,16 @@ class CodexAdapter(TracedAdapter):
         text = _IMAGE_DATA.sub(_image_ref, json.dumps(msg))
         if self._lean_route:
             text = text.replace(json.dumps(self._lean_route.key)[1:-1], "<redacted>")
-        self._log.write(f"{time.strftime('%H:%M:%S')} {way} {text}\n")
-        self._log.flush()
+        with self._log_lock:
+            if self._log is not None:
+                line = f"{time.strftime('%H:%M:%S')} {way} {text}\n"
+                self._log = agent_cli.log_line(self._log, line)
+
+    def _close_log(self) -> None:
+        with self._log_lock:
+            if self._log is not None:
+                agent_cli.close_log(self._log)
+                self._log = None
 
     def _send(self, msg: dict[str, Any]) -> None:
         assert self._proc is not None and self._proc.stdin is not None
@@ -946,7 +1023,7 @@ class CodexAdapter(TracedAdapter):
         if left <= 0:
             raise TimeoutError
         try:
-            msg = self._inbox.get(timeout=left)
+            msg = agent_cli.next_message(self._inbox, left)
         except queue.Empty as exc:
             raise TimeoutError from exc
         if msg is None:
@@ -958,9 +1035,17 @@ class CodexAdapter(TracedAdapter):
         """The app-server's exit ends the game: this adapter never starts it
         again in a game, so every later turn could only fail (harness 10: both
         tracks end the game as failed on :class:`AdapterFatal`)."""
+        code: int | None = None
+        if self._proc is not None:
+            try:
+                code = self._proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+        how = "" if code is None else f" (exit code {code})"
         return AdapterFatal(
-            "codex app-server exited; it is not started again in a game; "
-            "ending the game as failed"
+            f"codex app-server exited{how}; it is not started again in a game; "
+            "ending the game as failed. What it says when it starts: run "
+            "`codex app-server`"
         )
 
     # ------------------------------------------------------------- thread
@@ -1265,7 +1350,7 @@ class CodexAdapter(TracedAdapter):
             late = "the model did not answer in time"
             if self._turn_error:
                 late += f"; Codex's last error: {self._turn_error}"
-            raise AdapterError(late) from exc
+            raise call_missed(late, timed_out=not self._turn_error) from exc
 
     def _usage_limited(self, err: Any) -> AdapterFatal | None:
         """The end of the game when ``err`` says that the account's usage limit is
@@ -1321,6 +1406,7 @@ class CodexAdapter(TracedAdapter):
         login is unchanged since the start, by metadata), close the trace and
         remove the game's folders (the work folder's sound files are in the run
         folder)."""
+        self._gate.shut()
         if self._proc is not None:
             stop_program(self._proc)
             self._proc = None
@@ -1338,9 +1424,7 @@ class CodexAdapter(TracedAdapter):
                 )
             except OSError as e:  # e.g. a link the agent left: never followed
                 print(f"aubg: Codex login not copied back: {e}", file=sys.stderr)
-        if self._log:
-            self._log.close()
-            self._log = None
+        self._close_log()
         if self._reader_thread is not None:  # the agent's last messages
             self._reader_thread.join(timeout=5)
         self.agent_trace.close()
@@ -1362,16 +1446,19 @@ USAGE_LIMIT_CODES = frozenset(
         "apiKeySpendLimitExceeded",
         "projectSpendLimitExceeded",
         "organizationSpendLimitExceeded",
+        "gatewaySpendLimitExceeded",
     }
 )
+#: Words that only a used-up usage limit has. When the refusal comes inside an open
+#: answer, Codex passes them on as a broken stream, with the code "other" and no status.
+USED_UP_WORDS = re.compile(r"hit your usage limit|usage_limit_reached", re.IGNORECASE)
 #: The same said in words beside an HTTP 429, when Codex gives no such code.
 QUOTA_WORDS = re.compile(
-    r"hit your usage limit|usage_limit_reached|insufficient_quota"
-    r"|exceeded your current quota|quota exceeded",
+    r"insufficient_quota|exceeded your current quota|quota exceeded",
     re.IGNORECASE,
 )
 #: When the words say the limit resets: "try again at Dec 25th, 2026 4:59 PM."
-TRY_AGAIN_AT = re.compile(r"try again (at [A-Za-z0-9:, ]{1,40}|in [a-z0-9 ]{1,40})")
+TRY_AGAIN_AT = re.compile(r"[Tt]ry again (at [A-Za-z0-9:, ]{1,40}|in [a-z0-9 ]{1,40})")
 
 
 def _http_status(info: Any) -> Any:
@@ -1422,7 +1509,8 @@ def _limit_refused(err: Any) -> bool:
 
 def _usage_limit_code(err: dict[str, Any]) -> str | None:
     """How ``err`` (a turn's or a notice's error) says the usage limit was
-    reached: Codex's code, "HTTP 429", or None when it says no such thing."""
+    reached: Codex's code, "HTTP 429", "usage_limit_reached" for the words alone, or
+    None when it says no such thing."""
     info = err.get("codexErrorInfo")
     if isinstance(info, str) and info in USAGE_LIMIT_CODES:
         return info
@@ -1431,11 +1519,10 @@ def _usage_limit_code(err: dict[str, Any]) -> str | None:
         for s in (err.get("message"), err.get("additionalDetails"))
         if isinstance(s, str)
     )
-    if not QUOTA_WORDS.search(said):
-        return None
-    return (
-        "HTTP 429" if _http_status(info) == 429 or re.search(r"\b429\b", said) else None
-    )
+    refused = _http_status(info) == 429 or re.search(r"\b429\b", said) is not None
+    if USED_UP_WORDS.search(said):
+        return "HTTP 429" if refused else "usage_limit_reached"
+    return "HTTP 429" if refused and QUOTA_WORDS.search(said) else None
 
 
 def _error_text(params: dict[str, Any]) -> str | None:
@@ -1518,6 +1605,7 @@ class CodexLeanAdapter(CodexAdapter):
     model that exact endpoint. Only its private Responses bridge is visible."""
 
     harness_wrapper = WRAPPER + "-lean"
+    keep_env = ("CODEX_LEAN_API_KEY",)
     features_off = (*FEATURES_OFF, "view_image")
 
     def __init__(

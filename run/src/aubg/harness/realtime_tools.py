@@ -109,6 +109,7 @@ from aubg.harness.realtime import (
     AsyncSleep,
     RealtimeHarness,
 )
+from aubg.harness.stop import run_game
 from aubg.harness.tool_loop import (
     act_reasoning,
     delivery_row,
@@ -318,8 +319,10 @@ class RealtimeToolHarness(RealtimeHarness):
             await asyncio.wait({fut, done}, return_when=asyncio.FIRST_COMPLETED)
         finally:
             done.cancel()
-        if not fut.done():
-            fut.cancel()
+            over = fut.cancel()  # False when the turn has ended
+            if not over:
+                fut.exception()  # read here: a stop leaves nobody else to read it
+        if over:
             raise _GameOver
         return fut.result()
 
@@ -478,6 +481,7 @@ class RealtimeToolHarness(RealtimeHarness):
                 if turn is not None:
                     # Counted before the end check: a turn that completes as
                     # the game ends is still used (and logged as unsent).
+                    self._count_answer(turn.usage)
                     usage = turn.usage or Usage(calls=1, model=self.adapter.model)
                     if self.cfg.prices is not None:
                         usage = self.cfg.prices.price(usage)
@@ -521,7 +525,7 @@ class RealtimeToolHarness(RealtimeHarness):
                 look.timing.first_token_s = turn.first_token_s
                 look.timing.retries = turn.retries
                 look.rounds += 1
-                if turn.reasoning:
+                if turn.reasoning and self.cfg.provider_reasoning:
                     look.summaries.append(turn.reasoning)
                 turns.append(turn.assistant)
                 self._turn_answered(turn)
@@ -994,7 +998,7 @@ def run_realtime_tools_session(
         client, adapter, config, clock=clock, sleep=sleep, connect=connect
     )
     try:
-        return asyncio.run(harness.run_async())
+        return run_game(harness.run_async())
     finally:
         with contextlib.suppress(OSError):
             harness.keep_rerouted()

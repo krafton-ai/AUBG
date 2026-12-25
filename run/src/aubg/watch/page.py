@@ -20,7 +20,7 @@ TIPS = {
     "words. The page asks the server every 3 seconds.",
     "frame": "The newest frame this computer received for the match.",
     "key": "Matches your key may still start, and when the key expires.",
-    "latency": "Realtime only, measured by the server: the network round trip "
+    "latency": "Asynchronous only, measured by the server: the network round trip "
     "and the time from the frame your model saw to your input playing.",
     "acts": "Your latest actions, newest first, with the reasoning you sent.",
 }
@@ -74,6 +74,7 @@ const TOKEN = document.body.dataset.token;
 const $ = (id) => document.getElementById(id);
 let frameVersion = null;
 let ended = false;
+let queued = false;
 
 function text(el, value) { el.textContent = value == null ? "" : String(value); }
 function ms(v) { return v == null ? "not measured" : Math.round(v) + " ms"; }
@@ -127,13 +128,14 @@ function renderLatency(lat) {
 function render(s) {
   const p = s.progress;
   ended = !!p.ended;
+  queued = p.state === "queued";
   text($("progress"), p.words);
   let meta = [];
-  if (p.setting) meta.push(p.setting === "realtime" ? "Realtime" : "Paused");
+  if (p.setting) meta.push(p.setting === "realtime" ? "Asynchronous" : "Synchronous");
   if (p.region) meta.push("region " + p.region);
   if (p.wall_s != null) meta.push(hours(p.wall_s) + " of " + hours(p.wall_cap_s) + " wall time");
   text($("meta"), meta.join(" · "));
-  text($("again"), ended ? "This match is over. Start a new one with aubg play or aubg start; it joins the back of the queue." : "");
+  text($("again"), ended ? "This match is over. See its result with: aubg result " + s.session_id + ". Start a new one with aubg play or aubg start; it joins the back of the queue." : "");
   const k = s.key;
   text($("games-left"), k ? (k.games_left == null ? "no limit" : k.games_left) : "unknown");
   text($("expires"), k ? (k.expires_at ? when(k.expires_at) : "no expiry") : "unknown");
@@ -160,12 +162,18 @@ async function poll() {
 }
 
 $("stop").addEventListener("click", async () => {
-  if (!confirm("Stop this match now? It ends as stopped by you and still counts. You can start a new match afterwards.")) return;
+  // Asked as a queued match, it is ended only if it is still queued.
+  const leave = queued;
+  if (!confirm(leave
+    ? "Leave the queue now? This uses none of your key's games."
+    : "Stop this match now? It ends as stopped by you and still counts. You can start a new match afterwards.")) return;
   $("stop").disabled = true;
   try {
-    const r = await fetch("api/stop", { method: "POST", headers: { "X-Aubg-Watch": TOKEN } });
+    const r = await fetch("api/stop" + (leave ? "?only_if=queued" : ""), { method: "POST", headers: { "X-Aubg-Watch": TOKEN } });
     const body = await r.json();
-    text($("stop-result"), body.ok ? "Stop sent; the match is ending." : "The server refused: " + body.detail);
+    text($("stop-result"), body.ok ? (leave ? "The match has left the queue." : "Stop sent; the match is ending.")
+      : body.code === "not_queued" ? "Not stopped: the match has left the queue and goes on. If you stop it now, it counts."
+      : "The server refused: " + body.detail);
     if (!body.ok) $("stop").disabled = false;
   } catch (e) {
     text($("stop-result"), "Could not reach aubg watch.");

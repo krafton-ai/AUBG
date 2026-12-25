@@ -64,13 +64,36 @@ def _check_reasoning(req: ActRequest, rules: Rules) -> None:
         )
 
 
-def _check_entry(i: int, e: StepInput, rules: Rules) -> None:
+def _check_system_key(i: int, e: StepInput) -> None:
     named = system_key(e.keys)
     if named is not None:
         raise ActValidationError(
             ErrorCode.system_input,
             f"chunk[{i}]: {named!r} is a system key; the server refuses it",
         )
+
+
+def _check_system_combo(i: int, e: StepInput) -> None:
+    combo = system_combo(e.keys)
+    if combo is not None:
+        raise ActValidationError(
+            ErrorCode.system_input,
+            f"chunk[{i}]: {combo} is a system shortcut; the server refuses it, "
+            "and repeated attempts end the game",
+        )
+
+
+def check_system_input(chunk: list[StepInput]) -> None:
+    """Raise when a step names a system key or holds a system shortcut. The one
+    check of :func:`prepare_act` that needs no ``Rules``: the server counts each
+    arrival of such an act, so it must never be sent, and never sent twice."""
+    for i, e in enumerate(chunk):
+        _check_system_key(i, e)
+        _check_system_combo(i, e)
+
+
+def _check_entry(i: int, e: StepInput, rules: Rules) -> None:
+    _check_system_key(i, e)
     allowed = set(rules.keys)
     for k in e.keys:
         if k not in allowed:
@@ -82,13 +105,7 @@ def _check_entry(i: int, e: StepInput, rules: Rules) -> None:
         raise ActValidationError(
             ErrorCode.duplicate_input, f"chunk[{i}]: a key is named twice"
         )
-    combo = system_combo(e.keys)
-    if combo is not None:
-        raise ActValidationError(
-            ErrorCode.system_input,
-            f"chunk[{i}]: {combo} is a system shortcut; the server refuses it, "
-            "and repeated attempts end the game",
-        )
+    _check_system_combo(i, e)
     buttons = set(rules.buttons)
     for b in e.buttons:
         if b not in buttons:

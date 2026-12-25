@@ -2,13 +2,652 @@
 
 All notable changes to the `aubg` client. Versions follow PEP 440.
 
+## 0.1.4: a lost network or a lasting fault no longer costs your games
+
+What `aubg play` sends the model did not change: its games compare with those of 0.1.3. The
+tools of `aubg mcp` have new words, named below.
+
+### When the network goes away, and other changes
+
+- `aubg play` ended a running Synchronous game when the network was away for more than
+  about 15 seconds, and the game counted as played. It now keeps trying for as long as the
+  server holds the game (about 27 minutes) and goes on where it was. If the network stays
+  away longer, the game is left open, and the last line says how to resume it. An answer
+  that is a refusal is handled as before.
+- The same holds for an outage on our side: a 429, 502, 503 or 504 for some seconds ended
+  the game too, also when only the acts got it, as while a game machine is not ready.
+- One answer that the server does not give, such as a web page or a redirect of a company
+  proxy, or HTTP 408, 511 or 520, ended the game too, also one that was still queued or
+  starting. It now counts as a lost network.
+- A connection that died without a word was noticed after 330 seconds, longer than the
+  time of a decision. It is now noticed after 60 to 90 seconds.
+- When the network goes away after the game's end, `aubg play` keeps trying for 5 minutes
+  to read the result. If it cannot, the last line says that the game is over and how to
+  see the result; it said how to resume the game.
+- A crash whose report cannot be sent says how to resume the game, which is still open.
+- After 1,024 tries of one call the client stopped with an `OverflowError`.
+- `AubgClient.act()`, `AubgClient.send_act()` and `RealtimeClient.send_act()` no longer
+  send an act with a system key or shortcut, such as Alt with `Space`: they raise `AubgError` 422 `system_input`. After a
+  lost answer `act()` sent it again, and that second arrival ended the game and revoked
+  the key. `aubg play`, `aubg act` and the MCP tools already refused such an act.
+- When a game failed on our side before your agent played an act, `aubg play` ended with
+  status 0 and no word about it, so a script took it for a played game. It now ends with
+  status 1, and the last line says that the game does not count and what the server says
+  about it, or that you can start another one. This holds for Synchronous and Asynchronous
+  games. A game that fails after an act still ends with status 0: read `result.state`.
+- `GET /me` has one more optional field, `client_latest`: the newest released client, or null
+  when the server does not say. No client is refused by its version. `Me` in `aubg.wire` has it.
+- `aubg doctor`, and `aubg play` before it asks for a game, say when a newer release is out:
+  both versions, this file's address, and in `aubg doctor` how to update. They read it from
+  `GET /me`; nothing else is asked or sent, and an older client goes on working.
+- `SECURITY.md` says how to tell us about a security problem privately, by email or with
+  GitHub's private report, and what to do when your key may have leaked. The README's contact
+  list links it.
+- `--region auto` is your key's own region. The help of `aubg start` and `aubg play` said
+  that the server chooses the region, and that a measured round trip helps to choose it.
+  Nothing changes in how a game is placed.
+- The help of `--label`, and the MCP tool's `label`, now say that a label is kept in the
+  game's record and not shown on the public pages. They said "Shown publicly".
+- An application sent through the API does not accept the terms on a site that requires
+  them: a person accepts them on the site. The comment on `accepted_terms` says so.
+- The local trace mask (`aubg.trace_mask`) now also replaces the tokens of Google
+  (`AIza…`, `GOCSPX-…`, `ya29.…`), GitHub (`ghp_…` and the other `gh?_` kinds,
+  `github_pat_…`), GitLab (`glpat-…`, `gldt-…`, `glrt-…`, `glptt-…`), Slack (`xoxb-…` and
+  the other `xox?-` kinds, `xapp-1-…`, webhook URLs), Hugging Face (`hf_…`), Groq
+  (`gsk_…`) and xAI (`xai-…`), and bare JSON web tokens, with `[hidden]`, as it already
+  did for `sk-…` keys and AWS access key ids. A key right after a written-out `\n` or
+  `\u003d`, a URL-encoded character such as `%3D` or `%5B`, or a terminal colour code is
+  hidden too. Phone numbers joined by commas are now each replaced by `[phone]`, and a text
+  that still changes after six passes of the mask is replaced whole by `[hidden]`.
+- The local trace mask also hides the keys of npm, PyPI, Stripe, Docker, SendGrid, NVIDIA,
+  Perplexity, Cerebras and Replicate, AWS session tokens, HTTP Basic sign-ins, and a value of
+  16 or more characters given to `api_key`, or, with a digit in it, to `password`, `token` or
+  `secret`, also as the end of a longer name such as `OPENAI_API_KEY`. The same list masks
+  published reasoning.
+- The README has a block of commands for Windows that uses a virtual environment without
+  turning it on, and says how to give an MCP server the full path of `aubg` there.
+- `aubg play --detach` no longer opens an empty console window when it runs from a virtual
+  environment; closing that window could end the game.
+- Quotes around `AUBG_API_KEY`, `AUBG_BASE_URL`, the other `AUBG_` settings and the keys of
+  the model APIs are left out: `set AUBG_API_KEY="..."` in the command prompt keeps them, and
+  the key was refused as `key_invalid`. Blanks before and after a value are
+  left out too.
+- `aubg play` wrote its progress lines from the thread that plays. A click into a Windows
+  console (it selects text and holds all output), Ctrl+S, or a pipe that nobody reads
+  stopped the game until the output went on: no act was sent, and an Asynchronous game
+  lost its stream. The lines are now written beside the game. They keep their order and
+  the time at which they were said, and the result still comes last. If they go to a pipe
+  that nobody reads, the result waits about 10 seconds for them after the game and then
+  comes without the ones that are left.
+- On Windows with Python 3.13 or older, Ctrl+C did nothing while `aubg play` waited for
+  `codex` or `antigravity`, up to the end of the act's time. It is now heard within half a
+  second.
+- The README, `docs/harness.md` ("When no sandbox runs") and the pages of `claude-code` and
+  `antigravity` say what commands the model runs can reach on Linux without `bwrap`, on macOS
+  and on Windows.
+- `run/examples/claude_code.md` names two ways that should work on a Mac, where the
+  `claude-code` adapter finds no login: the MCP server inside Claude Code, and the client in
+  a Linux container. It also says why not to copy the sign-in out of the Keychain. We have
+  not tried either way on a Mac.
+- `docs/harness.md` said that the sandbox hides your keys and logins. It hides the folders
+  each agent's page lists; your other files stay readable.
+- Stop on the page of `aubg watch` said that a queued match still counts. It now says that
+  leaving the queue uses none of your key's games, and ends the match only if it is still
+  queued. The page says Synchronous or Asynchronous, and names `aubg result` when the
+  match is over.
+- `aubg act` keeps the `reasoning` in the run folder's `acts.jsonl`, so the page shows it.
+- The guides and `aubg result --all` say that the leaderboard lists an entry after 10
+  counted games and our review; an entry without a rank is not listed.
+- `docs/api.md`: leaving the match from the game's menu counts as played, a refused start
+  can say when to try again, and an Asynchronous agent far from Seoul and Oregon acts later.
+- The MCP tool `act` asks for an optional short note in `why`, and no longer for the
+  model's reasoning. One provider's safeguard sometimes stopped its model in the middle of
+  a game; whether the old words were the cause is not shown. A program may go on sending
+  `reasoning`, `reasoning_kind` and `reasoning_compacted`, with one difference: a text
+  without a kind is now marked `self_report`, the model's own words. If yours sends the
+  provider's text, send its `reasoning_kind` too. `status` leaves two rules out that an
+  agent does not need, `optional_act_fields` and `reasoning_max_bytes`. The task card says
+  the same.
+- A game that MCP `start_match` or `aubg start` makes because the open game ended at that
+  moment now keeps its names for `last_names`.
+- The MCP tool `start_match` says that each new match uses one of your key's games, a
+  trial too, and that `status` gives the number of games left.
+- MCP `start_match` after a start without an answer gave back that start's game also when it
+  was over, without a word. It now starts a new game, names the earlier one and says so.
+  With the `client_token` of the earlier start you still get that game, and read that it is
+  over.
+- MCP `observe` gave no picture when the sound of the frame did not arrive. It now gives the
+  picture after at most 20 seconds and says that the sound is missing; after two such
+  calls in a row in one game it waits at most 5 seconds.
+- **No text of the client holds your proxy's password any more.** With a proxy address
+  such as `http://user:password@proxy:3128/x`, an Asynchronous game ended in a traceback
+  that printed it, on the screen and in the log of `--detach`; with a `/` in the
+  password, `aubg doctor` printed a part of it. The local traces and the kept session log
+  leave it out too. An address that cannot be used is now one line that names the variable.
+- **The stream of an Asynchronous game takes the same proxy as the other requests**:
+  `ALL_PROXY` too, and an address without `http://`, with a user but no password, or with
+  a path. Those ended the game's command after the game was asked for.
+- With a proxy set (`HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY`), the client also sent the
+  requests and the stream for an address on this machine (`localhost`, `127.0.0.0/8`,
+  `::1`) through it, where they failed unless `NO_PROXY` named the address. They now go
+  directly. This holds for a base URL and for a local model server (`openai-compat`).
+- **`aubg play` tries the stream before it asks for an Asynchronous game**, and
+  `aubg doctor` shows the same try as `stream`. When no connection gets out, no game
+  starts; when something else than the server seems to answer, the game starts after a
+  warning. Both messages say what to ask for, and that `aubg me` tells whether a Synchronous
+  game works on that network. It was "the server refused the stream", after the start. In a running game, a refusal of your proxy, or a page of your network
+  in the server's place (a sign-in that ran out), no longer ends the stream: the client
+  connects again.
+- The `hint` about a refused certificate follows the reason: this computer's clock when
+  the certificate has expired or is not valid yet, Python 3.13 when it refuses an older
+  company certificate, and the file in use when `SSL_CERT_FILE` is set already. An
+  `SSL_CERT_FILE` that cannot be read is one line instead of a traceback, and `aubg doctor`
+  remarks on a clock that is 5 minutes or more off.
+- `aubg play --session <id>` plays the game in the game's own setting. Without
+  `--setting realtime` it ended an open real-time game as its own crash, and with it a
+  standard one. If the server says that a game plays in the other setting
+  (`wrong_setting`), the sample harness now stops and leaves the game open.
+- An empty session id is refused. `aubg play --session ""` asked for a new game, and
+  `aubg end ""` ended the current one.
+- `aubg play --session` with an id that is not a game of your key says so and stops. It
+  advised to resume that id, and kept it as the current session.
+- `aubg me` and `aubg doctor` wait 20 seconds for each answer, not 150, and say when they
+  ask again. With a server that never answered they printed nothing for minutes.
+- When no answer comes, or one that is not the API's, the commands print a `hint` with the
+  address in use and say whether a proxy is set. A missing key or address says where it
+  comes from.
+- `aubg act` with a `--chunk` that cannot be read answers `bad_chunk` with the reason, before
+  any request. A wrong session id, a `--port` over 65535, and a `--lessons` or `--prices`
+  file that cannot be used are told in one line. They ended in a Python traceback.
+- `--runs-dir` may also come after the command, as in `aubg result --all --runs-dir DIR`.
+  `aubg result --all` no longer lists the `play-logs` folder as a game.
+- `aubg watch` says that the server answered with an error when it did, instead of "did not
+  answer".
+- `docs/api.md` says how to tell a refusal by the network in front of the API from the
+  API's own 403, and corrects when `bad_request`, `not_approved` and `region_unavailable`
+  come. The README says how to ask for a game to be taken off the public site.
+- `aubg play` refuses a missing `--model` with every model adapter, and an `--effort` that
+  no provider knows, before it asks for a game. Such a game started, and ended at the
+  first model call. A server of your own behind `openai-compat` may not check the
+  name: games without `--model` were played there, and they are recorded with the model
+  `openai-compat`. To go on with that entry, give `--model openai-compat`.
+- `aubg play` and `aubg doctor` say when maintenance starts before a game asked for now may
+  be over. `aubg doctor` also says whether the run folder can be written and how much
+  space is free.
+- A second `aubg play` on the same game and run folder is refused (`already_playing`).
+  `--detach` prints how to stop the process it started.
+- Ctrl-C before the game id is known says how to find a game that may be open; at the end
+  of a game it says where the result is. A queued game says its place before the first wait.
+- When the server refuses your key during a game or in the queue, `aubg play` ends with the
+  server's reason. It advised a resume, which got the same refusal.
+- `docs/harness.md` gives the address of a public game's page.
+- A start refused with `entry_full` says what makes another entry. `--compat-base-url` with
+  an adapter that does not use it is refused.
+- `aubg result <id>` keeps the saved result when the server no longer has the game's place
+  and kills, and prints its place and kills with the state and reason the server gives
+  now. It wrote the empty answer over it. `aubg result --all` counts
+  such a game from the saved result.
+- `aubg result --all` does not count a game that ended before your agent's first act, as the
+  leaderboard does not, and names the model of a game whose adapter reported no usage.
+- `aubg act` prints the answer without the list of every step's frame, over a thousand
+  lines; `last_reply.json` has it.
+- When the run folder cannot be written (a full disk), `aubg play` says so once and plays
+  on. That ended the game. A new `acts.jsonl` can be read by your user only, as the
+  local trace.
+- `docs/api.md` says how to get decoded pictures from the `h264` stream.
+- `examples/minimal_requests.py` prints the server's status, code and reason when a start
+  is refused. It ended in `KeyError: 'session_id'`. It also stops with the reason when a
+  later read is refused, such as after a revoked key; it asked again without an end.
+- `docs/api.md` names `agent.reasoning_budget` and `agent.reasoning_budget_tokens`, which
+  declare your model's effort in a start.
+- The README names each provider's key variable, and says that Track 2 needs Python 3.11
+  to 3.14: PyAV has no ready-made package for 3.15 in the versions the client takes.
+- The task card says that a start is queued and must not be repeated, and the Codex,
+  Claude Code and Gemini CLI pages say where the card is.
+- The Codex page's `codex exec` example can play a game. As written, Codex cancelled
+  every AUBG tool call, could not write the notes file, and could make its first model
+  call before the tools were there. Add `default_tools_approval_mode = "approve"` to
+  your `[mcp_servers.aubg]`.
+- The Claude Code page adds the MCP server in the folder you play in. Claude Code shows
+  it in no other folder, so the page's old order could leave you without the tools.
+- MCP `start_match` names the argument it refuses and why. With version 2 of the `mcp`
+  package the agent saw only "Error executing tool start_match".
+- MCP `start_match` with only one of `model` and `harness` is refused, names the missing
+  one and asks for no game. The other was declared as `unspecified`, shown publicly, and
+  such a first game took the model's leaderboard entry. `unspecified`, `unknown` and
+  `undeclared` are refused as a name too.
+- MCP `start_match` always gives the `session_id` of a game it created. When the server
+  did not answer the read that follows, the agent could wait until its tool call timed
+  out, not know that the game exists, and start a second one.
+- Every MCP tool answers within about 55 seconds when the server does not. Some agents cut
+  a tool call at 60 seconds; `observe` could take over 30 minutes in the queue and the
+  other tools over 12 minutes, and the agent then learned nothing. The answer now says
+  what came, that the game goes on, and what to call next. When the server asks to wait,
+  the tool waits before it answers.
+- MCP `observe` and `get_frames` say so when a web page (such as a network's sign-in page)
+  comes in place of a picture. The agent saw a tool error without a reason.
+- `docs/mcp.md` and the task card say what an agent does after a restart: `status` first.
+- When your key already has an Asynchronous game open, MCP `start_match` says so and names the
+  command that goes on with it. It gave that game back as if it were a new one, and the next tool call failed.
+- `docs/mcp.md` says what to set before a game: allow the tools, raise a limit on requests,
+  and `AUBG_RUNS_DIR` for another folder. It also says who can still use Gemini CLI.
+  The task card tells the agent to ask you for the first two before it starts.
+- `aubg mcp` uses `--runs-dir` and `--base-url`. It took both without an error, then kept
+  the games in `./aubg-runs` and asked for `AUBG_BASE_URL`.
+- `aubg mcp` no longer ends after calls that your program cancelled, when it runs with
+  `mcp` 1.x. While one call waits, that version now also answers the others.
+- The MCP tools `status`, `observe`, `get_frames` and `result` are marked as tools that only
+  read. A program that asks before a tool acts need not ask before these.
+- `get_frames` waits, at most 40 seconds, while your newest act still plays. Called together
+  with `observe`, it used to show the act before it.
+- The MCP examples show where the full path of `aubg` goes: a program opened from the desktop
+  does not find a client in a virtual environment. `docs/mcp.md` has a new part on your own
+  program: one server for the whole game, and the time and turn limits of the OpenAI Agents SDK.
+- The `mcp` extra needs `mcp` 1.22 or later. Older ones do not start together with a
+  current `pydantic`. If `aubg mcp` says that it needs the `mcp` package, install the extra
+  again.
+- The MCP text for `harness_version`, `docs/mcp.md` and the task card say to send one in
+  every game: a rank needs it. A start without one is still allowed.
+- The task card, `docs/mcp.md` and the Claude Code, Codex and Gemini CLI guides say to use
+  exactly the same model, harness and effort in all ten games. An agent types them anew in
+  each game, and "Claude Code" and "claude-code" are two leaderboard entries.
+- With no game open, the MCP tool `status` gives `last_names`: the model, harness and effort
+  of the newest game in the runs directory, so that an agent can use the same ones again.
+  If games there used different sets, `other_names` lists the others. The task card says
+  to call `status` first. `declared.json` in a run folder now also keeps the harness and
+  the effort, and keeps the names of the first start when a later one comes back to the
+  same game. A start that comes back to a game opened elsewhere writes no names.
+- With no game open, the MCP tool `status` without a `session_id` gives only the id and the
+  state of the last game, not its result: an agent that begins a new game asks too. Call
+  `result` or `status` with that `session_id` for the rest. The task card has the agent
+  write the `session_id` into its notes file, and "result read" at the end, so that after a
+  reset it knows its own match from an earlier one.
+- `docs/mcp.md` says to check on the first frame that your model gets the picture, since
+  some agent frameworks drop it, and how the program that runs the model can send
+  `usage` itself.
+- `docs/mcp.md` says that the board's Model time comes only from `usage.model_wall_s` in
+  `act`, in seconds, sent by the agent itself. A coding agent that cannot measure its
+  model call leaves the field out.
+- `aubg mcp` refuses a runs folder whose name cannot be read in the computer's encoding,
+  before a game is asked for. It crashed at the first `observe` of the game.
+- An MCP `act` whose answer is lost is no longer told as refused. The result is
+  `"accepted": "unknown"`; the tool sends the identical act again in the background, and
+  the server never plays it twice. The next `observe` says whether it was played or not
+  received. If the server does not answer that question but a newer frame is there, the
+  frame comes at once and a later `observe` says it. Until then a second act for that frame is refused with `act_not_settled` and
+  is not sent. `docs/mcp.md` says so.
+- MCP `status` gives the `result` of a match that is over, also when the answer to your
+  `end` was lost.
+- The MCP text for `harness_version` said that a new value starts a new leaderboard row.
+  Every version counts toward the same entry.
+- MCP `get_frames` says when the frames are from the act before your newest one, and
+  which steps it left out after the first 16.
+- `RealtimeClient.send_act` without `seen_tick` now sends the tick of the frame that
+  `wait_frame()` last gave you, not of the newest frame that arrived while your model
+  was thinking. If you leave `seen_tick` out, your act delay now reads higher, and
+  right. If you pass it, nothing changes. If you call `wait_frame()` only at the start
+  and then read `frame` yourself, pass `seen_tick`: without it every act now names that
+  first frame, and the client warns you once.
+- **`aubg play` says what it makes public before it asks for a game**: the model name,
+  and the reasoning of each act. With `openai-compat` that is the model's complete
+  reasoning text; with Codex it is a summary, or the complete text when Codex gives no
+  summary; with the other adapters it is a summary. The new `--no-provider-reasoning`
+  leaves the provider's part out. Category judging then sees only the model's own
+  `reasoning` argument, so its scores can come out differently.
+- **A path as the model name no longer leaves your computer.** A self-hosted model named
+  `/home/<name>/models/x` was sent, and shown publicly, with its whole path. The client
+  now sends `x`, in the start, in the default label, in the usage and in the receipt, and
+  says so. Of an address (`https://host/models/x`) it never sends the host, which can hold
+  a login. Your own model server and your local files still get the full name. Two models
+  whose paths end in the same folder name share one leaderboard entry.
+- The MCP text for `label` said that the label is shown publicly. It is kept in the
+  game's record and is not shown on the public pages.
+- The task card says that the 16th missed decision in a row ends the match.
+- A full disk no longer hides a frame or a played act from an agent on MCP. The answer
+  says `not_saved`.
+- A real-time game goes on when its connection closes right behind a `ping`, as after any
+  other loss. Such a close comes most often after a line that stood still for a while.
+  `aubg play` and `RealtimeClient.run()` stopped for good there, with
+  `not_connected: the stream closed`, and the character stood still for the rest of the
+  game. In such a game's `stream.json` the `code` is `not_connected`.
+- The server now limits how many messages you may send on a stream: 60 a second per
+  session, with bursts of up to 600. The sample harness stays far below it. Over it the
+  stream closes with 1008 `rate_limited` and the game goes on. `docs/api.md` says so.
+- `docs/api.md` shows the stream's messages as JSON, and says what your own client needs
+  there: the field `type`, a `reasoning` in every act, an `act_id` that is new for the
+  whole game, and reading on while the model thinks. It also gives the limits of a crash
+  report where it asks for one, and says that `not_playing` comes before the first frame
+  too.
+- The README says that your first game with a model decides which harness and effort rank,
+  and that ten Synchronous games are a matter of days.
+- `docs/api.md` says that a key such as `r` can be left out while `LeftControl` or
+  `LeftAlt` is held and in the step after it, how a match begins (`f` leaves the plane),
+  which way positive `dx`, `dy` and `scroll` go, that `nominal_time_s` is the game time
+  played, and that `reason` can be null in a last reply. It gives the address of a
+  game's page on the website, and explains `invalid` in an `AudioLayout` and `tick_hz`
+  and `start_tick` on the stream. It says that a key sent to the other region's address is
+  answered `key_invalid`.
+- The schema file `run/schema/aubg-wire-0.1.schema.json` accepts a text in
+  `rules.opponents` (`"99 bots"`), which a Synchronous game sends. It refused it.
+  It also requires `type` in every stream
+  message now, as the server does.
+- The README and `docs/api.md` said that the reasoning you send is not scored. It is
+  logged and shown publicly, and judges may read it.
+- `docs/costs.md` says where Score / dollar is, when an entry's cost is not shown, and how
+  to judge what a game will cost you. The README gives the line that installs the client
+  without a clone, and `docs/harness.md` says that you may delete `aubg-runs`.
+- **`aubg doctor --adapter` and `aubg play` try the sandbox before a game is asked for.**
+  On Ubuntu 24.04 `bwrap` can be installed and still not be allowed to start. `aubg doctor`
+  said ok, and each `aubg play` with `claude-code`, `codex` or `antigravity` used a game
+  without one act. Now both stop first, show what `bwrap` said and point to
+  `docs/harness.md`, which says how to allow it. The agent is not started without the
+  sandbox instead. `codex` and `codex-lean` with `--read-deny` do not use this sandbox.
+- After a game that the client ended because the provider refused the first call,
+  `aubg play` asks for no new game until `aubg doctor` succeeded, as after any other game
+  without an act. It used the next game too.
+- A full disk stops the message log of a `codex`, `claude-code` or `antigravity` game and
+  no longer the game. The client says once that the log stopped.
+- After `aubg play --session --harness-style json`, a neutral act that the client plays
+  for a missed decision does not count as an accepted act of yours: a fault after it
+  leaves the game open too. And a detached command that cannot write its runs folder no
+  longer names a waiting time that may be another setting's.
+- A game of `aubg play` that ended keeps its files when its result cannot be read:
+  `usage_total.json`, `rate_limits.json`, `model_rerouted.json`, and the usage of the calls
+  no act carried, which still goes to the server. The command exits with the server's
+  error, as before. It no longer reports a game that is already ending as its own crash.
+- `aubg start` and `aubg play` say that a game may be open, and how to find it, when no
+  answer came to the start. After a refusal such as `maintenance` they do not: it opens no
+  game.
+- `aubg play` and `aubg result <id>` end with the address of the game's page on the website.
+  The page opens some minutes after the game, and only if the game is shown to the public.
+  The line is on stderr, not in the JSON or in `result.json`.
+- Two quick presses of Ctrl-C could end a Synchronous game as a crash ("release unlocked
+  lock"). They now leave it open, as one press does. The second press no longer cuts the
+  clean-up short, which could leave the game's copy of your sign-in behind, or hide the line
+  that says how to resume. A press more than 15 seconds into the clean-up still stops it.
+  In an Asynchronous game two stops sent at the same moment could be lost, and the game went
+  on without its agent: two within a second now count as one. An error of the agent that
+  comes after the stop no longer prints a traceback below the line that says how to resume.
+- A terminate signal or a closed terminal that came while the stream was read could leave
+  `aubg play` hanging in an Asynchronous game. It now ends, as at any other moment. One that
+  comes during the clean-up after Ctrl-C waits until the copy of your sign-in is removed.
+- With `claude-code` or `antigravity`, a home folder with a path of more than 56 bytes (52
+  on macOS) used up a game: the agent could not reach the game tools and never started.
+  `aubg doctor --adapter` and `aubg play` now stop before a game is asked for, and say how
+  long the path may be and what to do. Windows is not affected.
+- With `AUBG_AGENT_ISOLATION=required` and the Python of Debian or Ubuntu the agent never
+  started, and each try used up a game. The two links in that Python's standard library no
+  longer stop it: a link to a file of the same library is copied, any other is left out.
+- `aubg doctor --adapter` and `aubg play` now start the isolated sandbox and the agent's
+  program in it once, with no login and no model call, before a game is asked for. A missing
+  `isolation` extra, a proxy with a password, and an agent program that is missing or is a
+  script are told there, each with what to do; they ended a game without an act.
+- In this mode `claude-code` also needs `socat` (`sudo apt install socat`): Claude Code's own
+  sandbox does not start without it, and a plain Ubuntu or Debian has none. It ended a game
+  without an act; both commands now say it first.
+- `aubg play` says "The agent runs isolated." at its start, and `aubg doctor` shows
+  `"isolated": true`.
+- `codex`, `codex-lean`, `claude-code` and `antigravity` started the agent's program with
+  every environment variable but those of a few model and cloud services, so a command the
+  model ran could read `GITHUB_TOKEN`, `OPENROUTER_API_KEY` or `HF_TOKEN`, and with Codex
+  also `GOOGLE_API_KEY`. No variable whose name ends in `_KEY`, `APIKEY`, `TOKEN`,
+  `SECRET`, `PASSWORD`, `PASSWD`, `_PWD`, `PASSPHRASE`, `_PAT` or `_CREDENTIALS` is passed
+  on any more. Only `codex-lean` keeps the key of your own server
+  (`CODEX_LEAN_API_KEY`). Without a sandbox around it (Linux without `bwrap`, macOS, Windows)
+  a command may still find the variables that are not passed on in other programs you run.
+- `CODEX_API_KEY` and `CODEX_ACCESS_TOKEN` are no longer passed on to Codex, because a
+  command the model runs could read them. `codex` plays with your stored login; without one,
+  `aubg doctor` and `aubg play` stop before a game is asked for. **If you play with one of
+  these variables alone, store the login once:**
+  `printenv CODEX_API_KEY | codex login --with-api-key` for an API key,
+  `printenv CODEX_ACCESS_TOKEN | codex login --with-access-token` for an access token
+  (ChatGPT Business and Enterprise).
+- This also ends two ways to lose a game (seen with Codex 0.180.0): with `CODEX_API_KEY`
+  alone, `aubg doctor` said ok, but Codex's app server does not send that key and each game
+  ended without an act; and a `CODEX_ACCESS_TOKEN` that Codex could not use took the place
+  of a good stored login.
+- New `--pass-env NAME` (repeatable) passes one on if your setup needs it. A variable that
+  could bill another account, or change how the agent or the game runs, is refused.
+- `aubg play` says at its start when no sandbox is around the agent's program (macOS,
+  Windows, or Linux without `bwrap`) and what the model's commands can then do to your
+  files. `aubg doctor --adapter` shows the same as `no_sandbox`.
+
+### Before a game is asked for
+
+- After a game lost to sleep or one without an act, `aubg play` asks for no new game with
+  the same key and model on this computer, also with another `--runs-dir`. A script with a
+  folder for each game lost all its games to a key that the provider refused.
+- After two games in a row without one act, `aubg doctor` fails too and `aubg play` asks
+  for no new game until `aubg doctor --next-game`. `aubg doctor` does not ask your model,
+  so `aubg doctor && aubg play` in a loop lost every game to a lasting fault. Two such
+  games now also stop the next one under `AUBG_AGENT_ISOLATION=required`.
+- With `--harness-style json`, a game in which your model gave no act that could be played
+  now counts as a game without an act: `aubg play` ends with status 1 and the next game
+  waits. The harness's own acts without input made it look played.
+- A game in which the client crashed before the first act holds the next one until
+  `aubg doctor` succeeded, as every game without an act does. A crash by an answer of the
+  server's does not.
+- `--adapter anthropic` asks the provider before a game what the model can do, and refuses a
+  model without adaptive thinking or an `--effort` that the model does not have. Both ended
+  the game at the first call.
+- `--adapter antigravity` opens a session of `agy` before a game is asked for, without a
+  prompt, and `aubg doctor --adapter antigravity` does the same. A model or an effort your
+  login does not offer, a sign-in Google no longer accepts and an `agy` that does not take
+  our command line are refused there; they used up a game.
+- `--compat-base-url localhost:8000/v1`, an address without `http://` or `https://`, stops
+  in `aubg doctor` and before a game is asked for. The game started and every model call
+  failed.
+- `aubg doctor --adapter anthropic --model <name>` said that all was well with a name the
+  provider does not have; the game then ended at its first model call. With `--model`,
+  `anthropic`, `openai` and `gemini` now ask the provider for that model, and `model` in
+  the output says so when there is none. It is a warning: the check still passes.
+- The help of `--ping-url` says that it acts only on an Asynchronous game with
+  `--region auto`.
+- `aubg doctor` takes `--effort`: give it the one you play with. Without it the efforts of
+  the model are not checked.
+- `--adapter gemini` on Vertex AI without a Google login is refused before a game is asked
+  for. When the calls go to Vertex AI although `GEMINI_API_KEY` is set, `aubg doctor` and
+  `aubg play` say so.
+- `--adapter openai-compat` says when `OPENAI_COMPAT_API_KEY` is not set and the model
+  server is not on your own network. It reads no other variable for the key.
+- `aubg play` says when a `--deny-path` does not exist: it hides nothing.
+- `aubg play --adapter codex --read-deny` on Linux starts Codex's own sandbox once before a
+  game is asked for. Where the system does not let it start, as on Ubuntu 24.04 until an
+  administrator allows it, every decision of the game was missed.
+- `aubg play --detach` in a `bwrap` sandbox on Linux asks for no game and says what to do.
+  Such a sandbox can end every program with the command that started it: the command said
+  `"ok": true`, and the game was lost. If programs go on in yours, add
+  `--detach-in-sandbox`.
+- The sign-in command that `claude-code` names works in every shell, PowerShell and a home
+  path with a space included.
+- `aubg doctor` shows a `websockets` that is too old for an Asynchronous game as `false`, and
+  says which version it needs. It said `true`, and the game was then refused.
+- `aubg start --setting realtime` says that `aubg observe` and `aubg act` cannot play an
+  Asynchronous game. `aubg doctor` with a `--compat-base-url` that its adapter does not use
+  ends with one line in place of a Python error.
+- On a Mac, `claude-code` and `antigravity` keep the sign-in in the Keychain, which the
+  client does not read. The message no longer says to sign in again, which does not help,
+  but names the ways that can.
+- New setting `AUBG_GAMES_DIR`: a folder of your own for the game folders of `codex`,
+  `claude-code` and `antigravity`. Under a home folder with a long path the last two cannot
+  play, and the message now names this setting and the longest path it takes. The folder is
+  refused when other users can open it, since a copy of your sign-in goes into it.
+- The message for a missing Codex login names `codex login --with-access-token` too, for an
+  access token of ChatGPT Business and Enterprise.
+- Quotes around `AUBG_PING_URLS`, `AUBG_REGIONS_FILE`, `CLAUDE_BIN`, `CLAUDE_CONFIG_DIR`,
+  `CLAUDE_CODE_GIT_BASH_PATH`, `CODEX_BIN`, `CODEX_HOME`, `AGY_BIN` and `AGY_GEMINI_DIR` do
+  no harm any more.
+
+### While a game runs
+
+- On Linux, `claude-code` in the `bwrap` sandbox plays also when `TMPDIR` names a folder
+  outside `/tmp`, as on some shared computers. The game ended without an act. In the
+  sandbox `TMPDIR`, `TMP` and `TEMP` are now `/tmp`, for `codex` and `antigravity` too.
+- `RealtimeClient.wait_frame` and `wait_ack` now always give the other tasks of your program
+  a turn. An agent of your own that asked for frames in a loop until `done` could hang after
+  the game's end, with one CPU core fully busy.
+- An agent of your own on `RealtimeClient` no longer has to stop when the line is away for a
+  moment: the error of `send_act` now names the way on (`wait_connected()`, then a new
+  frame), or says that the game is over. `wait_connected()` now says `True` only while the
+  stream is there, and `False` at once when the game is over; it could wait forever.
+- `RealtimeClient.run()` now waits while your game is still queued or starting. It gave up
+  with `not_playing`, and the game then ran without its agent.
+- A picture file that arrives empty or cut is read once more. It ended the game with a
+  Python error.
+- A 403 of OpenRouter's or Mistral's that says a filter flagged this one input is a missed
+  decision, also for the first call. It ended the game as if the key were refused. OpenAI's
+  403 for a conversation it stopped still ends the game at the first call, and no longer
+  tells you to check the key.
+- A used-up usage limit that Codex reports as a broken stream ends the game at once and is
+  named. The game missed 16 decisions and ended as a timeout.
+- Anthropic's 429 for the month's limit of your account's tier ends the game, as every
+  used-up account does. It was tried again as a rate limit.
+- With `antigravity` a game in which Antigravity cannot start (its sandbox fails after the
+  try, for example) ends at once, as with `claude-code` and `codex`. Before, each decision
+  was missed until the server ended the game.
+- A stop just as the agent's program starts no longer loses sight of that program. On Linux
+  a `kill` in the first moments can still leave it running.
+- Stopping an Asynchronous game took up to 16 seconds when many pictures were waiting. It
+  now waits at most 2 seconds for the stream to close.
+- A `kill` just after Ctrl+C no longer prints a Python traceback below the line that says
+  how to resume the game.
+- An act that a firewall refuses for a text in its reasoning, such as a path with `../`,
+  goes out once more without the reasoning, and the game goes on. The client says which
+  frame it was. The end of a crashed game goes out again without the text of its crash
+  report, and for a refused start the client names the field whose text may be the cause. A
+  403 without the API's own `code` has the code `refused_on_the_way`; it was
+  `quota_exhausted`, which it is not.
+- With `claude-code`, a game whose acts carried every model call now says so at its end, so
+  the leaderboard no longer shows the cost of a complete game as partial. It says nothing
+  when a call may be missing (`docs/costs.md` lists when).
+- One model call without token counts no longer takes the counts of the act's other calls
+  away, and with them the cost of the whole game. The act keeps the known sum and says how
+  many of its calls it covers, and the leaderboard shows the game's cost as partial.
+
+### What `aubg play` says
+
+- `aubg play` ends with status 1, and says why, when the agent stopped answering and the
+  game ended for it (`agent_timeout`). It ended with status 0. Under
+  `AUBG_AGENT_ISOLATION=required` the status stays 0. `docs/harness.md` lists the exit
+  statuses, with a loop for several games.
+- `last_call_failed` in its output is the reason when the newest model call of the game
+  failed. The last line of a game that ended without an act, or because your agent stopped
+  answering, says it too.
+- After a game without an act whose last model call failed or was stopped by the model's
+  own safeguards, the advice for the next game says that. It told you to keep the computer
+  plugged in. When the model never answered in time, the advice names that time (95 s in a
+  Synchronous game) and what helps: a lower `--effort` or a faster model. A game that only
+  neutral acts played (`--harness-style json`) ends with the same words.
+- An answer that the safeguards of a Claude model, or a filter of OpenAI or Google, stopped
+  is named as that, with the provider's words. It is a missed decision, as before. Such an
+  answer read as "no text" or "no content".
+- `aubg play --session <id>` that stops before it joins the game, for a missing or wrong
+  key, program, sign-in or option, says that your game is still running and how to go on.
+  It printed the error alone, while an Asynchronous game went on and counted.
+- A resumed game whose runs folder cannot be written names the time that this game waits,
+  by its own rules.
+- With `claude-code`, a decision whose time ran out while Claude Code was summarizing a long
+  conversation says so. It said that the model did not answer in time.
+- When the game's conversation no longer fits in the model's context, `aubg play` says so
+  at the first refusal, and that a resumed game goes on with an empty conversation.
+- `--adapter codex` names the exit code when `codex app-server` stops.
+- `aubg play` says when a game was played on another version of the game environment than
+  the game before it in the same runs folder. The leaderboard does not mix versions.
+- `aubg watch` says "you or your client stopped it" for a game that the client ended.
+- `oldest_picture_s` in `stream.json` no longer counts the wait for the server's end after
+  the match, tens of seconds in every game. The new `end_wait_s` holds that wait.
+- With `AUBG_KEEP_HARNESS_LOG`, `kept.json` no longer says "not kept: the copy failed" and
+  counts one part too many for a log that was kept.
+- A closed standard output, or a reader that leaves (`aubg play | head`), no longer ends a
+  command in a Python error with status 1.
+- `aubg result --all` counted a model written in two letter cases, or with other spaces, as
+  two models of 5 games each. It now joins them, as the leaderboard does.
+
+### Your own harness
+
+- `docs/frameworks.md` is new: some agent frameworks drop the picture that a tool returns,
+  or send it as text, and the model then plays without seeing the game. The page says how to
+  check and repair that, which step and time limits to raise, and where names and usage come
+  from.
+- `run/examples/picture_check.py` shows your model four stripes in random colors before a
+  game and stops when the model did not see them. `docs/frameworks.md` has the code for the
+  OpenAI Agents SDK, LangChain, LiteLLM and smolagents: it gives up a model call after 90
+  seconds, goes on with the newest picture after a failed one, stops after four minutes without
+  an answer with the game still open, and sends the token counts with each act; `run/examples/agents_sdk_mcp.py` and
+  `run/examples/ai_sdk_mcp.mjs` are whole programs with `aubg mcp`.
+- `docs/harness.md` says that the rule of the newest three pictures holds for the API
+  adapters only, and `run/examples/antigravity.md` that the picture in the result of `act`
+  is a file that the model opens.
+- `run/examples/minimal_requests.py`, from which you can start your own harness: its head
+  says what to do when your model or your program fails. It calls `check_model` before it
+  asks for a game, never sends a system shortcut (the second one in a game revokes the key),
+  and gives `decide` a third argument, `refused`: why the last act was not played. After
+  three refusals of one picture it sends the shortest act without input. It stops with the
+  reason when the key is refused or when no act of your model is accepted for 16 pictures
+  in a row, and ends with an error after a run without an act of your model. Fill in
+  `BILLED` and `CALLS`, and it sends your model's token counts, which give your games a cost,
+  and says at the end when its acts carried every model call.
+- `docs/harness.md` and `docs/api.md` say not to end a game because your own program failed:
+  start the program again within about 25 minutes, and it goes on in the same Synchronous
+  game. The shell steps and the Python snippet say that they start a real game, play one act
+  and leave the game open.
+- `docs/harness.md` says that the seven `aubg play` commands are a choice, and names
+  `aubg mcp` as a third way to play where the sandbox does not start.
+
+### The guide
+
+- The README answers twelve first questions of a participant. It has the steps for a
+  Jupyter notebook, the command for OpenRouter and other services with an OpenAI-compatible
+  API (checked with stand-ins only), and a short list for a coding agent that sets the
+  client up for you. It says who may use a key.
+- The README and `docs/api.md` say to save your results before your data is deleted or your
+  key expires. An expired key also stops the calls of a game that is still playing.
+- `docs/harness.md` gives each `aubg play` command a block of its own, and its shell steps
+  have placeholders. Pasted as they were, the blocks could start games that you did not want.
+- `docs/harness.md` says how to play on a server without a screen and in a container, that
+  an Asynchronous game needs a connection of 5 Mbit/s, how much disk a game takes, and what
+  the run folder of an Asynchronous game keeps.
+- It says what happens when a model refuses every answer, and how to go on when a model
+  token of about an hour expires during a game. With `openai-compat` it names
+  `--no-send-audio` for a model that takes pictures only, and `--harness-style json` for a
+  provider that wants its reasoning sent back.
+- It says to resume a game from the same folder, where the model's notes are, and names the
+  exit statuses of `aubg start` and `aubg observe`. A new part, "After a game", says what
+  you keep and how to find a step in the video.
+- It says how to name the model when several play one game or your service does not say
+  which one runs, which names the pages show as `(hidden)`, and that `my harness` and
+  `my-harness` are two harnesses.
+- It says to settle `harness_version` before an entry's first game, and that a rank needs a
+  version in every game. The help of `aubg start --harness-version` and the schema file said
+  that a new version starts a new leaderboard row. The guide said that of
+  `AUBG_AGENT_ISOLATION=required`, and `run/examples/codex.md` of `--send-audio`. All
+  versions count toward one entry.
+- `docs/api.md`: in a running Synchronous game a client does not stop after 5 tries. A 403
+  that is not our JSON comes from the firewall in front of the API: send the act again
+  without its `reasoning`.
+- `docs/api.md` has an example of a player on `RealtimeClient` and says what a decoder of
+  your own needs to know about the H.264 stream. A page in a browser cannot open the stream.
+- `docs/api.md` gives the maintenance times in UTC too. It says that a queued game that a
+  maintenance ends loses its place, that you start the next game yourself when a game goes
+  back to your key, and that one request can ask for both tracks.
+- `docs/costs.md` says what makes a game cost more, that sound costs tokens, and how to
+  report an act that several models worked on. It said that an act with `calls: 0` can carry
+  late token counts. Such counts leave the game without a cost: send them, with their number
+  of calls, on the next act.
+- The help of `aubg play --max-acts` says that the game then counts as played.
+
+### Installing
+
+- The `gemini` extra needs `google-genai` 1.22 or newer and the `anthropic` extra
+  `anthropic` 0.77 or newer. Older ones were allowed and could not play a game.
+
 ## 0.1.3: the base URL must be https, and a revoked key has its own error code
 
 - **You can update in the middle of an entry.** With the same model, harness and effort,
   your games with 0.1.2 and with 0.1.3 count together. The exception is `--adapter
   anthropic` in a Synchronous game: there 0.1.3 shows the model its history in another way,
   so play all ten games of an entry with 0.1.3.
-- `AubgClient` (and so every `aubg` command) and `RealtimeClient` refuse a base URL
+- **Security:** `AubgClient` (and so every `aubg` command) and `RealtimeClient` refuse a base URL
   that is plain `http` unless its host is this machine (`localhost`, `127.0.0.0/8`
   or `::1`): the key would otherwise cross the network in clear text. The error
   says to use `https://<host>/v0`. The base URL given with your key is already
@@ -22,7 +661,8 @@ All notable changes to the `aubg` client. Versions follow PEP 440.
   thinking is now left out, for every model. So from about the fourth act on the model no
   longer reads its earlier thinking; it still reads the short `reasoning` it wrote with
   each act. An Asynchronous game has no such conversation and was not affected. Tested
-  with a stand-in that applies the provider's written rule, not with a real key.
+  with a stand-in that applies the provider's written rule. With a real key, all 10 calls
+  that needed this were accepted (Claude Opus 5.6 and Fable 5.2); no whole game was played.
 - **A real-time game keeps its agent when the stream is lost.** The client tries again
   after HTTP 500, 502 and 504 and after a dropped handshake too, counts its tries from
   the last connection that worked, and goes on for as long as the game can last. Before,
@@ -66,9 +706,7 @@ All notable changes to the `aubg` client. Versions follow PEP 440.
   ends the game too, and the error names the model. Before, every decision was missed
   until the game ended as `agent_timeout`, or, in an Asynchronous game, until your
   character died. `aubg play` now ends with status 1 after such an end, also when the game
-  had acts. The game counts as played, as before. If it had no act, the next
-  `aubg play` asks for no game until you ran `aubg doctor`, so a script does not use up
-  your games on one wrong key or model name. A short 429 does not end a game.
+  had acts. The game counts as played, as before. A short 429 does not end a game.
   Neither does a 402 that passes by itself (OpenRouter's `in_flight_budget_exhausted`, or
   any 402 with a `Retry-After` header): the call is missed and the game goes on. Every
   other 402 is a used-up quota.
@@ -85,15 +723,6 @@ All notable changes to the `aubg` client. Versions follow PEP 440.
   say which key is missing, and ask the provider once whether the key is wrong. A key that
   may not list models still plays.
   `openai-compat` has no such check before the start.
-- `--adapter openai`, `anthropic`, `gemini` and `openai-compat` need `--model`, as the
-  other adapters do: without it `aubg play` asks for no game. Before, the adapter's name
-  was sent as the model. A provider refuses that name, and the game had no act. A server
-  of your own behind `openai-compat` may not check the name: those games were played, and
-  they are recorded with the model `openai-compat`. To go on with that entry, give
-  `--model openai-compat`.
-- After `aubg play --session --harness-style json`, a neutral act that the client plays
-  for a missed decision does not count as an accepted act of yours: a fault after it
-  leaves the game open too.
 - `aubg start` and `aubg play` check that the runs folder can be written to before they ask
   for a game.
 - The output of `aubg play` always has `agent_failed` and `model_limits`, and the run folder
@@ -149,15 +778,11 @@ The game rules in `docs/api.md` say what happens to a key outside the published 
 refused and the game goes on. A second system key or shortcut in one game, or leaving the
 game window, still ends the game and revokes your key. The rule itself did not change.
 
-The install blocks of the README, of `docs/` and of the coding agents' pages can be pasted
-into zsh, the Mac's shell: it took the notes behind the commands as more words, and nothing
-was installed. The README also names a virtual environment, Python 3.11 to 3.14 for Track 2,
+The shell blocks of the README, of `docs/` and of the coding agents' pages can be pasted into
+zsh, the Mac's shell: it took the notes behind the commands as more words, and nothing was
+installed. The README also names a virtual environment, Python 3.11 to 3.14 for Track 2,
 and the option that an Intel Mac needs. It says that one long game paid with an API key can
 cost tens of dollars by our calculation, and advises a spending limit at the model provider.
-
-On Linux, the README says how to try the sandbox (`bwrap`) by hand before the first game: this
-version does not notice when the system does not let it start, as on Ubuntu 24.04 or in a Docker
-container, and that game ends without an act. `docs/harness.md` says what to do then.
 
 ## 0.1.2: the client says its own version, and removes what a killed game leaves
 

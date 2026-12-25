@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import platform
+import shutil
 import signal
 import subprocess
 import sys
@@ -24,33 +26,62 @@ import threading
 import time
 import traceback
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
-from datetime import UTC, datetime
+from contextlib import ExitStack, contextmanager, suppress
+from datetime import UTC, datetime, timedelta
 from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
+from urllib.request import getproxies, getproxies_environment, proxy_bypass
+
+from pydantic import ValidationError
 
 if TYPE_CHECKING:
     from aubg.adapters.isolation import LeanRoute
+    from aubg.usage import PriceTable
 
-from aubg import __version__, still
+from aubg import __version__, network, still
 from aubg.act import ActValidationError, prepare_act
 from aubg.adapters.base import ADAPTER_NAMES, PUBLIC_ADAPTER_NAMES
-from aubg.api import AubgClient, AubgError, is_waking
-from aubg.progress import PlayProgress, report
+from aubg.api import AubgClient, AubgError, is_waking, may_have_started
+from aubg.network import env_setting
+from aubg.own_games import env_moved, game_model
+from aubg.progress import PlayProgress, report, wait_written
+from aubg.public_names import (
+    NO_PROVIDER_REASONING,
+    cut_note,
+    play_notice,
+    public_model,
+)
 from aubg.realtime import RealtimeUnavailable
-from aubg.store import RunStore, check_writable, current_session, runs_root
+from aubg.release import HOW_TO_UPDATE, newer_client
+from aubg.store import (
+    PLAY_LOGS,
+    RESULT,
+    RunStore,
+    check_writable,
+    current_session,
+    has_numbers,
+    note_declared,
+    play_lock,
+    runs_root,
+    stop_command,
+)
 from aubg.stream_record import stream_words
 from aubg.tool_start import start_from_tool, waking_reply
 from aubg.wire.models import (
+    LABEL_NOTICE,
     PUBLIC_NAME_NOTICE,
     ActRequest,
     AgentInfo,
+    ErrorCode,
+    Me,
     Observation,
     ObservationEnded,
     ReasoningBudget,
     ReasoningKind,
     Region,
+    Result,
     SessionState,
     Setting,
     StepInput,
@@ -60,16 +91,19 @@ from aubg.wire.version import WIRE_VERSION, at_least
 
 ClientFactory = Callable[[argparse.Namespace], AubgClient]
 
+#: The longest label, model or harness name a start takes.
+NAME_MAX = 120
 #: ``aubg start``'s exit status while the game machine is still starting: run the
 #: same command again (EX_TEMPFAIL).
 EXIT_WAKING = 75
+WEBSOCKETS = "websockets (extra realtime)"
 OPTIONAL_MODULES = {
     "pillow (extra media)": "PIL",
     "mcp (extra mcp)": "mcp",
     "openai (extra openai)": "openai",
     "anthropic (extra anthropic)": "anthropic",
     "google-genai (extra gemini)": "google.genai",
-    "websockets (extra realtime)": "websockets",
+    WEBSOCKETS: "websockets",
 }
 
 
@@ -80,16 +114,27 @@ def _print(obj: Any) -> None:
     except UnicodeEncodeError:
         # A pipe on Windows takes the system's code page (cp1252, cp949) only.
         text = json.dumps(obj, indent=2, default=str)
-    print(text)
+    try:
+        print(text, flush=True)
+    except BrokenPipeError:
+        # Whoever read this has left (``| head``): the exit status still says how the
+        # command went, and Python writes nothing more there when it ends.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+
+
+def _step(name: str) -> str:
+    """What to do about a missing setting, in the words of ``aubg doctor``."""
+    words = dict(DOCTOR_STEPS)[name]
+    return f"aubg: {words[0].lower()}{words[1:]}"
 
 
 def _default_client(args: argparse.Namespace) -> AubgClient:
-    base = args.base_url or os.environ.get("AUBG_BASE_URL", "")
-    key = os.environ.get("AUBG_API_KEY", "")
+    base = args.base_url or env_setting("AUBG_BASE_URL")
+    key = env_setting("AUBG_API_KEY")
     if not base:
-        raise SystemExit("aubg: set AUBG_BASE_URL or pass --base-url")
+        raise SystemExit(f"{_step('base_url_set')} Or pass --base-url.")
     if not key:
-        raise SystemExit("aubg: set AUBG_API_KEY")
+        raise SystemExit(_step("api_key_set"))
     try:
         return AubgClient(base, key)
     except ValueError as err:  # a base URL the client refuses
@@ -103,13 +148,119 @@ def _session(args: argparse.Namespace) -> str:
     return sid
 
 
-def _read_chunk(text: str) -> list[dict[str, Any]]:
+def _why_unreadable(err: Exception) -> str:
+    """Why a file named on the command line cannot be used."""
+    if isinstance(err, OSError):
+        return err.strerror or type(err).__name__
+    if isinstance(err, UnicodeDecodeError):
+        return "it is not UTF-8 text"
+    return f"it is not valid ({err})"
+
+
+def _first_error(err: ValidationError) -> str:
+    first = err.errors(include_url=False, include_input=False)[0]
+    where = ".".join(str(part) for part in first["loc"])
+    return f"{where}: {first['msg']}" if where else str(first["msg"])
+
+
+def _read_chunk(text: str) -> list[StepInput]:
+    """The steps of ``--chunk``: a JSON array, or ``@file``. One that is not a chunk
+    is refused as the server would refuse it, before any request."""
+
+    def bad(why: str) -> ActValidationError:
+        return ActValidationError(ErrorCode.bad_chunk, f"--chunk {why}")
+
     if text.startswith("@"):
-        text = Path(text[1:]).read_text(encoding="utf-8")
-    data = json.loads(text)
-    if not isinstance(data, list):
-        raise SystemExit("aubg: --chunk must be a JSON array")
-    return data
+        try:
+            text = Path(text[1:]).read_text(encoding="utf-8")
+        except (OSError, ValueError) as err:
+            raise bad(f"{text}: {_why_unreadable(err)}") from None
+    try:
+        data = json.loads(text)
+    except ValueError as err:
+        raise bad(f"is not JSON: {err}") from None
+    if not isinstance(data, list) or not data:
+        raise bad("must be a JSON array of one entry or more")
+    steps = []
+    for i, entry in enumerate(data):
+        try:
+            steps.append(StepInput.model_validate(entry))
+        except ValidationError as err:
+            raise bad(f"entry {i}: {_first_error(err)}") from None
+    return steps
+
+
+def _read_prices(path: str | None) -> PriceTable | None:
+    from aubg.usage import PriceTable
+
+    if path is None:
+        return None
+    try:
+        return PriceTable.load(Path(path))
+    except (OSError, ValueError, TypeError, AttributeError) as err:
+        raise SystemExit(f"aubg: --prices {path}: {_why_unreadable(err)}") from None
+
+
+def _check_lessons(args: argparse.Namespace) -> None:
+    """Refuse a ``--lessons`` this game cannot use, before any game is requested."""
+    if args.lessons is None:
+        return
+    if args.setting == Setting.realtime.value or args.harness_style != "zero-shot":
+        raise SystemExit(
+            "aubg: --lessons works only in a standard game with "
+            "--harness-style zero-shot"
+        )
+    try:
+        text = Path(args.lessons).read_text("utf-8")
+    except (OSError, ValueError) as err:
+        raise SystemExit(
+            f"aubg: --lessons {args.lessons}: {_why_unreadable(err)}"
+        ) from None
+    from aubg.harness.zero_shot import LESSONS_MAX_BYTES
+
+    if len(text.strip().encode()) > LESSONS_MAX_BYTES:
+        print(
+            f"aubg: --lessons {args.lessons}: only its first "
+            f"{LESSONS_MAX_BYTES // 1024} KB is used; the rest is left out",
+            file=sys.stderr,
+        )
+
+
+def _said(err: AubgError, client: AubgClient) -> dict[str, Any]:
+    """The error as printed. When nothing answered, or something that is not the
+    API did, a hint names the address in use and the network's proxy setting. Not
+    for ``aubg act`` and ``aubg observe``: an agent's model may read their answers."""
+    out = err.public()
+    if out.get("hint"):
+        return out
+    if err.status == 0 and err.code == "connection_error":
+        why = "Check the address and your network."
+    elif err.code == "bad_response" and err.detail.startswith("body is not"):
+        why = (
+            "The AUBG API did not send this answer: the address may be wrong, or a "
+            "login page or a proxy answered."
+        )
+    else:
+        return out
+    url = urlsplit(client.base_url)
+    host = url.hostname or ""  # never the user name or password an address may hold
+    shown = f"[{host}]" if ":" in host else host  # an IPv6 address
+    port = f":{url.port}" if url.port else ""
+    out["hint"] = (
+        f"{why} The address in use is {url.scheme}://{shown}{port}{url.path} "
+        "(AUBG_BASE_URL or --base-url)."
+    )
+    proxies = getproxies()
+    name = next((n for n in (url.scheme, "all") if n in proxies), None)
+    if name and not proxy_bypass(host):
+        # The setting's name only: a proxy address may hold a password.
+        where = (
+            f"({name.upper()}_PROXY)"
+            if name in getproxies_environment()
+            else "in your system's network settings"
+        )
+        out["hint"] += f" A proxy is set {where}: calls go through it."
+    return out
 
 
 # --------------------------------------------------------------------- commands
@@ -121,8 +272,11 @@ def cmd_me(client: AubgClient, args: argparse.Namespace) -> int:
 
 
 def _rtt_hints(args: argparse.Namespace) -> dict[Region, float] | None:
-    """Measured RTT per region for ``auto`` placement of a realtime game."""
+    """Measured round trip per region, sent with a realtime ``auto`` start.
+    It does not choose the region: ``auto`` is the region of the key."""
     if args.setting != Setting.realtime.value or args.region != "auto":
+        return None
+    if getattr(args, "session", None):  # a resumed game keeps its region
         return None
     from aubg.regions import RegionConfigError, measure, ping_urls, rtt_hints
 
@@ -133,10 +287,47 @@ def _rtt_hints(args: argparse.Namespace) -> dict[Region, float] | None:
     return rtt_hints(measure(urls)) if urls else None
 
 
+def _session_id(text: str) -> str:
+    """A session id as typed. An empty one, such as ``"$SID"`` with the variable
+    unset, names no game: it must not fall back to the current one or a new one."""
+    value = text.strip()
+    if not value:
+        raise argparse.ArgumentTypeError("the session id is empty")
+    try:
+        RunStore(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a session id: {value!r}") from None
+    return value
+
+
+def _port(text: str) -> int:
+    if not (text.isascii() and text.isdigit() and int(text) <= 65535):
+        raise argparse.ArgumentTypeError("a port is a whole number from 0 to 65535")
+    return int(text)
+
+
 def _harness_version(text: str) -> str:
     value = text.strip()
     if not 1 <= len(value) <= 120:
         raise argparse.ArgumentTypeError("1 to 120 characters")
+    return value
+
+
+def _public_name(text: str) -> str:
+    """A name the start declares, as long as the server takes one."""
+    value = text.strip()
+    if len(value) > NAME_MAX:
+        raise argparse.ArgumentTypeError(f"at most {NAME_MAX} characters")
+    return value
+
+
+def _seconds(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        value = 0.0
+    if not (math.isfinite(value) and value > 0):
+        raise argparse.ArgumentTypeError("a number of seconds, more than 0")
     return value
 
 
@@ -152,7 +343,7 @@ def _max_acts(text: str) -> int:
     return value
 
 
-def _check_runs_dir(args: argparse.Namespace) -> None:
+def _check_runs_dir(args: argparse.Namespace, client: AubgClient | None = None) -> None:
     session = getattr(args, "session", None)
     try:
         check_writable(
@@ -164,7 +355,12 @@ def _check_runs_dir(args: argparse.Namespace) -> None:
         if session:  # the game goes on without this command
             from aubg.harness.loop import resume_words
 
-            said += f"\naubg: {resume_words(session, None, Setting(args.setting))}"
+            # A detached start has not asked the server about the game yet.
+            said += "\naubg: " + (
+                resume_words(session, None)
+                if client is None
+                else _resume_line(client, session, Setting(args.setting))
+            )
         raise SystemExit(said) from err
 
 
@@ -179,6 +375,8 @@ def cmd_start(client: AubgClient, args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
     if args.model and args.harness:
+        if note := cut_note(args.model, declared_only=True):
+            print(f"aubg: {note}", file=sys.stderr)
         agent = AgentInfo(
             model=args.model,
             provider=args.provider,
@@ -187,6 +385,13 @@ def cmd_start(client: AubgClient, args: argparse.Namespace) -> int:
             reasoning_budget=args.reasoning_budget,
         )
     _check_runs_dir(args)
+    if args.setting == Setting.realtime.value:
+        print(
+            "aubg: this starts an Asynchronous game, which aubg observe and aubg act "
+            "cannot play. Play it over its stream with a program of your own, or with "
+            "aubg play --session <session_id>",
+            file=sys.stderr,
+        )
     try:
         created = start_from_tool(
             client,
@@ -201,6 +406,8 @@ def cmd_start(client: AubgClient, args: argparse.Namespace) -> int:
         )
     except AubgError as err:
         if not is_waking(err):
+            if may_have_started(err):
+                _say_last(START_MAY_BE_OPEN)
             raise
         _print(waking_reply(err, args.label, args.runs_dir))
         return EXIT_WAKING
@@ -237,25 +444,33 @@ def cmd_observe(client: AubgClient, args: argparse.Namespace) -> int:
 
 def cmd_act(client: AubgClient, args: argparse.Namespace) -> int:
     sid = _session(args)
-    rules = client.session(sid).rules
-    req = ActRequest(
-        obs_id=args.obs_id,
-        reasoning=args.reasoning,
-        chunk=[StepInput(**e) for e in _read_chunk(args.chunk)],
-        reasoning_kind=ReasoningKind(args.reasoning_kind)
-        if args.reasoning_kind
-        else None,
-    )
     try:
-        req = prepare_act(req, rules)
+        chunk = _read_chunk(args.chunk)
+        try:
+            req = ActRequest(
+                obs_id=args.obs_id,
+                reasoning=args.reasoning,
+                chunk=chunk,
+                reasoning_kind=ReasoningKind(args.reasoning_kind)
+                if args.reasoning_kind
+                else None,
+            )
+        except ValidationError as err:
+            code = ErrorCode.invalid_act
+            raise ActValidationError(code, _first_error(err)) from None
+        req = prepare_act(req, client.session(sid).rules)
     except ActValidationError as err:
         _print({"accepted": False, "code": err.code, "detail": err.detail})
         return 1
     reply = client.act(sid, req, wait_s=args.wait)
     store = RunStore(sid, args.runs_dir)
     store.save_last_reply(reply)
-    store.log_act({"obs_id": req.obs_id, "chunk": req.model_dump(mode="json")["chunk"]})
+    logged = {"obs_id", "reasoning", "reasoning_kind", "chunk"}
+    store.log_act(req.model_dump(mode="json", include=logged))
     data = reply.model_dump(mode="json")
+    if data.get("act_frames"):
+        # One entry per step, over a thousand lines; last_reply.json has them.
+        del data["act_frames"]["frames"]
     if reply.image:
         data["files"] = {
             "image": str(store.save_bytes("obs", reply.image, client.file(reply.image)))
@@ -290,6 +505,17 @@ def cmd_end(client: AubgClient, args: argparse.Namespace) -> int:
     return 0
 
 
+def _say_page(client: AubgClient, result: Result | None) -> None:
+    """Where people can watch the game: said, never stored or put in the JSON."""
+    if result is None or not has_numbers(result):
+        return
+    if (page := client.game_page(result.session_id)) is not None:
+        _say_last(
+            f"The game's page: {page} (it opens some minutes after the game, and only "
+            "if the game is shown to the public)"
+        )
+
+
 def cmd_result(client: AubgClient, args: argparse.Namespace) -> int:
     if args.all or len(args.sessions) > 1:
         from aubg.own_games import own_games, pick, table
@@ -303,10 +529,20 @@ def cmd_result(client: AubgClient, args: argparse.Namespace) -> int:
     args.session = args.sessions[0] if args.sessions else None
     sid = _session(args)
     r = client.result(sid)
-    RunStore(sid, args.runs_dir).write_json("result.json", r.model_dump(mode="json"))
+    store = RunStore(sid, args.runs_dir)
+    if (kept := store.save_result(r)) is not None:
+        print(
+            "aubg: The server no longer holds this game's place and kills; they are "
+            f"from the result saved in {store.dir / RESULT}, which is kept. The rest is "
+            "the server's answer now.",
+            file=sys.stderr,
+        )
+        r = kept
     _print(r.model_dump(mode="json"))
+    sys.stdout.flush()
     if r.end_note:
         print(f"aubg: {r.end_note}", file=sys.stderr)
+    _say_page(client, r)
     return 0
 
 
@@ -332,6 +568,12 @@ def _confirm_scripted_game(client: AubgClient, assume_yes: bool) -> bool:
     return sys.stdin.readline().strip().lower() == "y"
 
 
+def _player(args: argparse.Namespace) -> still.Player:
+    """Whose next game waits after a game of this command was lost."""
+    key = env_setting("AUBG_API_KEY")
+    return still.Player(args.runs_dir, key, args.model or args.adapter)
+
+
 def cmd_play(
     client: AubgClient, args: argparse.Namespace, *, lean_route: LeanRoute | None = None
 ) -> int:
@@ -346,9 +588,26 @@ def cmd_play(
         _signals_stop(),
         PlayProgress(),
         still.keep_awake(),
-        still.watching(args.runs_dir),
+        still.watching(_player(args)),
     ):
-        return _play(client, args, lean_route=lean_route)
+        waiting = [args.session] if args.session else []
+        try:
+            return _play(client, args, waiting, lean_route=lean_route)
+        except KeyboardInterrupt as stop:
+            if waiting:
+                stop.add_note(_resume_line(client, waiting[0], None, opened=False))
+            raise
+        except SystemExit as stop:
+            if waiting:
+                line = _resume_line(client, waiting[0], None, opened=False)
+                if isinstance(stop.code, str):  # the error's own words come first
+                    raise SystemExit(f"{stop.code}\naubg: {line}") from stop
+                _say_last(line)  # SIGTERM or SIGHUP
+            raise
+        except Exception:
+            if waiting:
+                _say_last(_resume_line(client, waiting[0], None, opened=False))
+            raise
 
 
 #: Set for the process ``aubg play --detach`` starts, so it plays the game itself.
@@ -361,44 +620,88 @@ DETACH_WATCH_S = 5.0
 FIRST_PROCESS = Path("/proc/1/cmdline")
 
 
-def _in_codex_sandbox() -> bool:
-    """Inside Codex's Linux sandbox, whose first process is Codex's own: every program
-    started there ends when the command returns, one in a session of its own too."""
+def _refuse_in_sandbox(may_end: bool) -> None:
+    """Refuse ``--detach`` where a sandbox ends every program with the command that
+    started it, one in a session of its own too. Process 1 shows the sandbox. With
+    bwrap only ``--die-with-parent`` in its command is certain: without it another
+    sandbox around it, or options read from a file (``--args``), can end the game
+    too, so then *may_end*, the person's own word, decides."""
     try:
         words = FIRST_PROCESS.read_bytes().split(b"\0")
     except OSError:  # not Linux
-        return False
-    return words[0].endswith(b"codex-linux-sandbox")
+        return
+    if words[0].endswith(b"codex-linux-sandbox"):
+        raise AubgError(
+            0,
+            "codex_sandbox",
+            "No game was asked for. Codex's sandbox ends every program when the "
+            "command that started it returns, so the game would be lost. Run this "
+            "command in a terminal of your own, or let Codex run it without its "
+            "sandbox.",
+        )
+    if words[0].rpartition(b"/")[2] != b"bwrap":
+        return
+    if b"--die-with-parent" in words:
+        raise AubgError(
+            0,
+            "sandbox",
+            "No game was asked for. This shell runs in a sandbox (bwrap) that ends "
+            "every program when the command that started it returns, so the game "
+            "would be lost. Run this command in a terminal of your own, or let your "
+            "coding agent run it without its sandbox.",
+        )
+    if not may_end:
+        raise AubgError(
+            0,
+            "sandbox",
+            "No game was asked for. This shell runs in a sandbox (bwrap) that may end "
+            "every program when the command that started it returns; the game would "
+            "then be lost. Run this command in a terminal of your own, or let your "
+            "coding agent run it without its sandbox. Only if you know that programs "
+            "go on in this sandbox after their command, add --detach-in-sandbox.",
+        )
 
 
 def _play_detached(args: argparse.Namespace, argv: Sequence[str]) -> int:
     """Start the same ``aubg play`` in a session of its own, writing to a log file:
     it outlives the shell, or the coding agent's tool call, that started it."""
+    from aubg.harness.loop import resume_words
+
     try:
-        if _in_codex_sandbox():
-            raise AubgError(
-                0,
-                "codex_sandbox",
-                "No game was asked for. Codex's sandbox ends every program when the "
-                "command that started it returns, so the game would be lost. Run this "
-                "command in a terminal of your own, or let Codex run it without its "
-                "sandbox.",
-            )
-        if not args.session:
-            still.refuse_start(args.runs_dir)
+        _refuse_in_sandbox(args.detach_in_sandbox)
+        try:
+            _read_prices(args.prices)
+        except SystemExit as stop:
+            if not args.session:
+                raise
+            words = resume_words(args.session, None)  # no client here to ask with
+            raise SystemExit(f"{stop.code}\naubg: {words}") from None
+        if not args.session:  # a resumed game's setting is read by the new process
+            _check_lessons(args)
+            still.refuse_start(_player(args))
         _check_runs_dir(args)
+        if args.session and (run := RunStore(args.session, args.runs_dir)).dir.is_dir():
+            with play_lock(run):
+                pass  # refused here when another aubg play has the game
     except AubgError as err:
+        if args.session and err.code != "already_playing":
+            _say_last(resume_words(args.session, None))
         _print(err.public())
         return 1
-    logs = runs_root(args.runs_dir).resolve() / "play-logs"
+    # Also here: the caller sees this terminal, not the log.
+    for line in _public_lines(args, args.model):
+        print(f"aubg: {line}", file=sys.stderr, flush=True)
+    logs = runs_root(args.runs_dir).resolve() / PLAY_LOGS
     logs.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(
         prefix=time.strftime("play-%Y%m%d-%H%M%S-"), suffix=".log", dir=logs
     )
     kwargs: dict[str, Any] = {"start_new_session": True}
     if sys.platform == "win32":
+        # Not DETACHED_PROCESS: a virtual environment's python.exe starts the real one,
+        # which then opens a console window, and closing that window ends the game.
         kwargs = {
-            "creationflags": subprocess.DETACHED_PROCESS
+            "creationflags": subprocess.CREATE_NO_WINDOW
             | subprocess.CREATE_NEW_PROCESS_GROUP
         }
     with os.fdopen(fd, "wb") as log:
@@ -426,7 +729,9 @@ def _play_detached(args: argparse.Namespace, argv: Sequence[str]) -> int:
                 "pid": proc.pid,
                 "log": name,
                 "detail": "aubg play runs in the background until the game ends. "
-                "Read the log for its session id and progress.",
+                "Read the log for its session id and progress. To stop it: "
+                f"{stop_command(proc.pid)}. The game goes on without it; "
+                "aubg end <session id> ends the game.",
             }
         )
         return 0
@@ -449,6 +754,44 @@ TRACED_ADAPTERS = ("codex", "codex-lean", "claude-code", "antigravity")
 
 #: The budgets an effort is declared as, by name (``custom`` needs a token budget).
 _BUDGETS = tuple(b.value for b in ReasoningBudget if b is not ReasoningBudget.custom)
+
+
+def _public_lines(args: argparse.Namespace, model: str | None) -> list[str]:
+    """What ``aubg play`` says before a game is asked for: what of this run is
+    shown publicly. Nothing waits for an answer, so an unattended run goes on."""
+    note = cut_note(model)
+    notice = play_notice(
+        args.adapter,
+        model,
+        provider_reasoning=args.provider_reasoning,
+        resumed=bool(args.session),
+    )
+    return [note, notice] if note and not args.session else [notice]
+
+
+def _isolated(adapter: Any) -> bool:
+    """Whether the adapter's agent runs under ``AUBG_AGENT_ISOLATION=required``."""
+    from aubg.adapters.isolation import WRAPPER_SUFFIX
+
+    wrapper = getattr(adapter, "harness_wrapper", None)
+    return isinstance(wrapper, str) and wrapper.endswith(WRAPPER_SUFFIX)
+
+
+def _default_label(model: str) -> str:
+    words = " + aubg sample harness"
+    return f"{model[: NAME_MAX - len(words)]}{words}"
+
+
+def _note_model(args: argparse.Namespace) -> None:
+    """Say when a resume plays with another model than the game's records name."""
+    before = game_model(RunStore(args.session, args.runs_dir))
+    # The records name a path by its last folder, as it was sent.
+    if args.model and before and public_model(before) != public_model(args.model):
+        print(
+            f"aubg: resuming {args.session}: its records name the model {before}, and "
+            f"this run uses {args.model}; the game stays declared as it was started",
+            file=sys.stderr,
+        )
 
 
 def _note_effort(adapter: Any, args: argparse.Namespace) -> None:
@@ -478,23 +821,54 @@ def _note_effort(adapter: Any, args: argparse.Namespace) -> None:
     )
 
 
+#: What ``--model`` names, for each adapter that plays with a model.
+MODEL_WORDS = {
+    "codex": "the Codex model id",
+    "codex-lean": "the Codex model id",
+    "claude-code": "the Claude model id",
+    "antigravity": "the Antigravity model, for example gemini-4-neon",
+    "openai-compat": "the model id your server serves",
+}
+#: The reasoning efforts a provider may know; a model takes some of them.
+EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+#: The adapters that send ``--effort`` as it is typed. ``claude-code`` and
+#: ``antigravity`` refuse one of their own; the others send none.
+EFFORT_AS_TYPED = ("openai", "anthropic", "codex", "codex-lean")
+#: The adapters that use ``--compat-base-url``.
+BASE_URL_ADAPTERS = ("openai-compat", "codex-lean")
+
+
+def _needs_model(adapter: str) -> bool:
+    return adapter != "scripted"
+
+
+def _wrong_effort(args: argparse.Namespace) -> str | None:
+    """Why ``--effort`` cannot be given with this adapter, or None."""
+    if args.adapter in EFFORT_AS_TYPED and args.effort and args.effort not in EFFORTS:
+        return f"--effort {args.effort!r} is not one of {', '.join(EFFORTS)}"
+    return None
+
+
+def _base_url_unused(args: argparse.Namespace) -> str | None:
+    """Why ``--compat-base-url`` cannot be given with this adapter, or None."""
+    if not args.compat_base_url or args.adapter in BASE_URL_ADAPTERS:
+        return None
+    return (
+        f"--compat-base-url has no effect with --adapter {args.adapter}; it is "
+        "the server address of openai-compat"
+    )
+
+
 def adapter_kwargs(args: argparse.Namespace) -> dict[str, Any]:
     """The adapter's options from ``aubg play``'s arguments (a bad combination
     exits with one line)."""
-    if args.adapter in ("codex", "codex-lean") and not args.model:
-        raise SystemExit(f"--adapter {args.adapter} needs --model (the Codex model id)")
-    if args.adapter == "claude-code" and not args.model:
-        raise SystemExit("--adapter claude-code needs --model (the Claude model id)")
-    if args.adapter == "antigravity" and not args.model:
-        raise SystemExit(
-            "--adapter antigravity needs --model (the Antigravity model, for "
-            "example gemini-4-neon)"
-        )
-    api = ("openai", "anthropic", "gemini", "openai-compat")
-    if args.adapter in api and not (args.model or "").strip():
-        raise SystemExit(
-            f"--adapter {args.adapter} needs --model (the provider's model id)"
-        )
+    if _needs_model(args.adapter) and not (args.model or "").strip():
+        what = MODEL_WORDS.get(args.adapter, "the provider's model id")
+        raise SystemExit(f"--adapter {args.adapter} needs --model ({what})")
+    if wrong := _wrong_effort(args):
+        raise SystemExit(wrong)
+    if unused := _base_url_unused(args):
+        raise SystemExit(unused)
     kwargs: dict[str, Any] = {"model": args.model or args.adapter}
     if args.effort:
         kwargs["effort"] = args.effort
@@ -507,6 +881,12 @@ def adapter_kwargs(args: argparse.Namespace) -> dict[str, Any]:
         raise SystemExit(
             "--keep-harness-log is a codex, codex-lean, claude-code and antigravity option"
         )
+    if args.pass_env:
+        if args.adapter not in TRACED_ADAPTERS:
+            raise SystemExit(
+                "--pass-env is a codex, codex-lean, claude-code and antigravity option"
+            )
+        kwargs["pass_env"] = tuple(args.pass_env)
     if args.read_deny or args.deny_path or args.web_search is False:
         if args.adapter not in ("codex", "codex-lean"):
             raise SystemExit(
@@ -514,6 +894,12 @@ def adapter_kwargs(args: argparse.Namespace) -> dict[str, Any]:
             )
         if args.deny_path and not args.read_deny:
             raise SystemExit("--deny-path needs --read-deny")
+        for path in args.deny_path:
+            if not os.path.exists(os.path.expanduser(path)):
+                print(  # a script may name one that only some of its computers have
+                    f"aubg: --deny-path {path!r} was not found, so it hides nothing",
+                    file=sys.stderr,
+                )
         kwargs.update(read_deny=args.read_deny, deny_paths=tuple(args.deny_path))
         if args.web_search is False:
             kwargs["web_search"] = False
@@ -523,27 +909,152 @@ def adapter_kwargs(args: argparse.Namespace) -> dict[str, Any]:
     return kwargs
 
 
-def _resume_line(client: AubgClient, sid: str, setting: Setting) -> str | None:
+def _resume_line(
+    client: AubgClient,
+    sid: str,
+    setting: Setting | None,
+    *,
+    over: bool = False,
+    opened: bool = True,
+) -> str:
     """What a player whose ``aubg play`` stops early needs to know: the game goes
-    on without it. None when the game is over or ending."""
+    on without it, it is over and where its result is, or the key was refused.
+    *over*: the harness saw the end already, whatever the server answers now. Not
+    *opened*: the id is only what ``--session`` says, so it may name no game."""
     from aubg.harness.loop import resume_words
 
     try:
         view = client.peek(sid)
+    except AubgError as err:
+        if err.status == 401:  # a resume with this key gets the same answer
+            return (
+                f"The server refused your key ({err.code}: {err.detail.rstrip('.')}). "
+                f"This key cannot resume your game {sid}."
+            )
+        if err.status == 404 and not opened:
+            return f"Your key has no game {sid}. aubg me shows an open one as session."
+        view = None
     except Exception:  # no answer: say what is known, never hide why play stopped
-        return resume_words(sid, None, setting)
-    if view.ending or view.state in (SessionState.done, SessionState.failed):
-        return None
-    return resume_words(sid, view.state, view.setting, view.rules)
+        view = None
+    game_over = f"Your game is over. See its result with: aubg result {sid}"
+    if view is None:
+        if over:
+            return game_over
+        return resume_words(sid, None, setting, away_s=client.away_s)
+    if view.state in (SessionState.done, SessionState.failed):
+        return game_over
+    if view.ending:
+        return f"Your game is ending. Then see its result with: aubg result {sid}"
+    return resume_words(sid, view.state, view.setting, view.rules, client.away_s)
 
 
-def _say_resume(client: AubgClient, sid: str, setting: Setting) -> None:
-    if (line := _resume_line(client, sid, setting)) is None:
-        return
+def _say_resume(
+    client: AubgClient, sid: str, setting: Setting | None, *, over: bool = False
+) -> None:
+    _say_last(_resume_line(client, sid, setting, over=over))
+
+
+def _say_last(line: str) -> None:
     try:
         print(f"aubg: {line}", file=sys.stderr, flush=True)
     except (OSError, ValueError):
         pass  # the terminal is gone (a hang-up): keep the exit as it is
+
+
+def _resume_in_its_setting(client: AubgClient, args: argparse.Namespace) -> None:
+    """Take the setting of the game ``--session`` names from the server, never from
+    ``--setting``: a loop of the other setting cannot play the game. A session that
+    cannot be read stops the command here, with the game and the current session
+    untouched."""
+    try:
+        setting = client.session(args.session).setting
+    except AubgError as err:
+        if err.status != 404:  # 404: this key has no such game to resume
+            _say_resume(client, args.session, None)
+        raise
+    if setting.value != args.setting:
+        print(
+            f"aubg: {args.session} is a {setting.value} game: resuming it as one",
+            file=sys.stderr,
+        )
+        args.setting = setting.value
+
+
+#: What a stop before the server's answer to the start leaves open.
+START_UNKNOWN = (
+    "This command stopped before it had a game id, so a game of yours may be open. "
+    "aubg me shows it as session. Continue it with: aubg play --session <id> and the "
+    "same options, or end it with: aubg end <id>. A game that is still waiting in the "
+    "queue uses none of your games when you end it."
+)
+#: An ``aubg start`` that ended without the server's answer.
+START_MAY_BE_OPEN = (
+    "No answer came to this start, so a game of yours may be open. aubg me shows it as "
+    "session, and the same aubg start gives its id while it is open."
+)
+#: ``aubg play`` declares this command's own harness, so a full entry is full for it.
+ENTRY_FULL_HINT = (
+    "aubg play always declares the harness aubg-sample-harness, and it has no option "
+    "for another name. This entry has all its games. Another --model, or another "
+    "--effort that the adapter declares, is another entry. To play under a harness "
+    "name of your own, play with your own harness: aubg start --model ... --harness ..."
+)
+#: How long before a window an Asynchronous start says it: longer than one such game.
+REALTIME_NEAR = timedelta(hours=1)
+#: A Synchronous game ends this long before the window.
+STANDARD_ENDS_BEFORE = timedelta(minutes=5)
+
+
+def _when(text: str | None) -> datetime | None:
+    try:
+        when = datetime.fromisoformat(text) if text else None
+    except (TypeError, ValueError):
+        return None
+    return when if when is not None and when.tzinfo is not None else None
+
+
+def maintenance_words(me: Me, settings: Sequence[str]) -> str | None:
+    """What the maintenance means for a game of one of *settings* asked for now: that
+    it is on, or that it starts before such a game may be over. None otherwise, and
+    when the server cannot say."""
+    m = me.maintenance
+    if m is None:
+        return None
+    utc = "%Y-%m-%d %H:%M UTC"
+    if m.active:
+        until = _when(m.ends_at)
+        return "Maintenance is on, and no new game starts. " + (
+            f"New games open again at {until.astimezone(UTC):{utc}}."
+            if until
+            else "Its end is not known yet."
+        )
+    start, now = _when(m.next_start), _when(me.server_time) or datetime.now(UTC)
+    if start is None or start <= now:
+        return None
+    left = start - now
+    ends = []
+    if (
+        Setting.standard.value in settings
+        and left <= timedelta(seconds=me.quota.wall_cap_s) + STANDARD_ENDS_BEFORE
+    ):
+        ends.append(
+            "A Synchronous game that is still playing five minutes before it may be "
+            "ended there, and counts as played."
+        )
+    if Setting.realtime.value in settings and left <= REALTIME_NEAR:
+        ends.append(
+            "An Asynchronous game that it cuts off does not count and can be rerun."
+        )
+    if not ends:
+        return None
+    minutes = max(1, round(left.total_seconds() / 60))
+    about = f"{minutes} minute{'s' if minutes > 1 else ''}"
+    if minutes >= 120:
+        about = f"{minutes // 60} hours"
+    said = [f"Maintenance starts at {start.astimezone(UTC):{utc}}, in about {about}."]
+    if (again := _when(m.next_end)) is not None:
+        said.append(f"New games open again at {again.astimezone(UTC):{utc}}.")
+    return " ".join(said + ends)
 
 
 @contextmanager
@@ -575,13 +1086,45 @@ def _signals_stop() -> Iterator[None]:
             signal.signal(sig, handler or signal.SIG_DFL)
 
 
+@contextmanager
+def _clean_up() -> Iterator[None]:
+    """No stop cuts this short: not the second of two quick presses of Ctrl-C, and not a
+    terminate signal or a hang-up after one. The exit such a signal asks for comes at the
+    end; when an error leaves the command already, that error goes on instead."""
+    from aubg.harness.stop import exits_wait, quick_presses_wait
+
+    leaving: list[SystemExit] = []
+    with quick_presses_wait(), exits_wait(leaving.append):
+        yield
+    if leaving and sys.exception() is None:
+        raise leaving[0]
+
+
+def _check_before_a_game(adapter: Any) -> None:
+    """What ``aubg play`` and ``aubg doctor --adapter`` both check of an adapter."""
+    from aubg.adapters.tool_socket import check_tool_socket
+
+    preflight = getattr(adapter, "preflight", None)
+    if callable(preflight):
+        preflight()
+    check_tool_socket(adapter)
+
+
 def _play(
-    client: AubgClient, args: argparse.Namespace, *, lean_route: LeanRoute | None = None
+    client: AubgClient,
+    args: argparse.Namespace,
+    waiting: list[str] | None = None,
+    *,
+    lean_route: LeanRoute | None = None,
 ) -> int:
+    """``waiting`` holds the game ``--session`` names while this command has neither
+    taken it nor said what becomes of it: an error meanwhile (a missing key, program
+    or sign-in) leaves it running, so :func:`cmd_play` says that."""
+    waiting = [] if waiting is None else waiting
     from aubg.adapters import AdapterError, agent_trace, get_adapter
     from aubg.harness import HarnessConfig, HarnessCrashed, run_session
     from aubg.harness.loop import refused_where, resume_limit
-    from aubg.usage import PriceTable
+    from aubg.harness.result import result_unread
 
     agent_trace.prune()
 
@@ -592,17 +1135,31 @@ def _play(
         adapter = get_adapter(args.adapter, **kwargs)
     except AdapterError as err:  # a missing login or a bad option: one line
         raise SystemExit(f"aubg: --adapter {args.adapter}: {err}") from err
+    held = ExitStack()  # the lock of the game this command plays
     # Every exit once the adapter exists (a refused setting, a bad option,
     # the game itself) closes it, which removes its per-game folders.
     try:
+        if args.session:
+            waiting.clear()  # these three say it themselves, or another play has it
+            _resume_in_its_setting(client, args)
+            held.enter_context(play_lock(RunStore(args.session, args.runs_dir)))
+            _check_runs_dir(args, client)
+            waiting.append(args.session)
+            _note_model(args)
+        _check_lessons(args)
+        prices = _read_prices(args.prices)
         _note_effort(adapter, args)
         where = refused_where(adapter, Setting(args.setting), args.harness_style)
         if where is not None:
             # Before the region probe and before any game is requested.
             raise AdapterError(f"the {adapter.name} adapter cannot play {where}")
-        preflight = getattr(adapter, "preflight", None)
-        if callable(preflight):  # also before any game is requested
-            preflight()
+        _check_before_a_game(adapter)  # also before any game is requested
+        if _isolated(adapter):
+            report("The agent runs isolated.")
+        elif no_sandbox := getattr(adapter, "no_sandbox", None):
+            report(no_sandbox)
+        if notice := getattr(adapter, "notice", None):
+            report("%s", notice)
         report(
             "The first frame takes minutes, and longer while every game machine is "
             "busy: your place in the queue is shown here. Keep this process running until "
@@ -613,8 +1170,11 @@ def _play(
                 "Keep this window open. If a coding agent started this, or the window "
                 "may close, use aubg play --detach."
             )
+        for line in _public_lines(args, adapter.model):
+            report("%s", line)
         cfg = HarnessConfig(
-            label=args.label or f"{adapter.model} + aubg sample harness",
+            label=args.label or _default_label(public_model(adapter.model)),
+            provider_reasoning=args.provider_reasoning,
             trace=args.trace,
             track=Track(args.track),
             session_id=args.session,
@@ -625,7 +1185,7 @@ def _play(
             step_frames=args.step_frames,
             lessons_path=args.lessons,
             runs_root=args.runs_dir,
-            prices=PriceTable.load(Path(args.prices)) if args.prices else None,
+            prices=prices,
             setting=Setting(args.setting),
             region=args.region,
             rtt_hint_ms=_rtt_hints(args),
@@ -634,55 +1194,86 @@ def _play(
             cfg.realtime_model_timeout_s = args.model_timeout
             cfg.realtime_turn_timeout_s = args.model_timeout
         opened: list[str] = []
+        left_open: str | None = None
 
         def on_session(sid: str) -> None:
             opened.append(sid)
+            waiting.clear()
+            limit = resume_limit(cfg.setting)
+            if not args.session:
+                note_declared(sid, args.model, args.runs_dir)
+                held.enter_context(play_lock(RunStore(sid, args.runs_dir)))
+                limit = f"While it waits it has no time limit. Once it plays: {limit}"
             # Said at the start too: nothing can be said when the process is killed.
             report(
                 "Your game is %s. If this command stops, the game goes on without "
                 "you. Continue with: aubg play --session %s and the same options. %s",
                 sid,
                 sid,
-                resume_limit(cfg.setting),
+                limit,
             )
 
         cfg.on_session = on_session
         if not args.session:
-            still.refuse_start(args.runs_dir)
-        _check_runs_dir(args)
+            still.refuse_start(_player(args))
+            _check_runs_dir(args)
+            with suppress(AubgError):  # the start itself says what is wrong
+                me = client.me()
+                if (newer := newer_client(me.client_latest)) is not None:
+                    report("%s", newer)
+                if (near := maintenance_words(me, [args.setting])) is not None:
+                    report("%s", near)
         try:
             summary = run_session(client, adapter, cfg)
         except KeyboardInterrupt as stop:
             # A note comes after the traceback, so it is the last line shown.
-            if (
-                opened
-                and (line := _resume_line(client, opened[0], cfg.setting)) is not None
-            ):
+            if opened:
+                over = result_unread(stop)
+                with _clean_up():
+                    line = _resume_line(client, opened[0], cfg.setting, over=over)
                 stop.add_note(line)
+            elif not args.session:
+                stop.add_note(START_UNKNOWN)
             raise
-        except SystemExit:  # SIGTERM or SIGHUP
+        except SystemExit as stop:  # SIGTERM or SIGHUP
             if opened:
-                _say_resume(client, opened[0], cfg.setting)
+                over = result_unread(stop)
+                _say_resume(client, opened[0], cfg.setting, over=over)
+            elif not args.session:
+                _say_last(START_UNKNOWN)
             raise
-        except HarnessCrashed as crashed:  # the game was ended with a crash report
+        except HarnessCrashed as crashed:
             summary = crashed.summary
+            if summary.crash is None:  # a lost network: the game was left open
+                left_open = _resume_line(client, summary.session_id, cfg.setting)
             # The report that left this machine is masked; the full error stays here.
-            if crashed.__cause__ is not None:
+            elif crashed.__cause__ is not None:
                 traceback.print_exception(crashed.__cause__, file=sys.stderr)
-        except Exception:
+        except Exception as err:
             if opened:
-                _say_resume(client, opened[0], cfg.setting)
+                over = result_unread(err)
+                _say_resume(client, opened[0], cfg.setting, over=over)
+            elif isinstance(err, AubgError) and err.code == "entry_full":
+                err.hint = ENTRY_FULL_HINT
+            elif (
+                not args.session
+                and isinstance(err, AubgError)
+                and may_have_started(err)
+            ):
+                _say_last(START_UNKNOWN)
             raise
         else:
             # A closed stream leaves the loop without a result.
             if summary.result is None:
                 _say_resume(client, summary.session_id, cfg.setting)
     finally:
-        # An adapter that runs a process of its own (codex, claude-code,
-        # antigravity) stops it here.
-        close = getattr(adapter, "close", None)
-        if callable(close):
-            close()
+        with _clean_up():
+            held.close()
+            # An adapter that runs a process of its own (codex, claude-code,
+            # antigravity) stops it here.
+            close = getattr(adapter, "close", None)
+            if callable(close):
+                close()
     restarts = getattr(adapter, "restarts", None)
     if summary.agent_restarts is None and isinstance(restarts, int):
         summary.agent_restarts = restarts  # a game the harness did not finish
@@ -717,12 +1308,30 @@ def _play(
         out["lost"] = summary.lost
     if summary.gave_up is not None:
         out["gave_up"] = summary.gave_up
+    why_no_act = ""
+    if summary.last_call_failed is not None:
+        out["last_call_failed"] = summary.last_call_failed
+        why_no_act = f" The last model call failed: {summary.last_call_failed}."
+    slow = still.slow_words(summary.never_in_time_s)
+    wait_written()
     _print(out)
+    _say_page(client, summary.result)
     if (away := stream_words(summary.stream)) is not None:
         print(f"aubg: {away}", file=sys.stderr)
+    if (moved := env_moved(summary.result, args.runs_dir)) is not None:
+        print(f"aubg: {moved}", file=sys.stderr)
     if summary.crash is not None:
         # The harness crashed and ended the game with a crash report.
         print(f"aubg: {summary.crash}", file=sys.stderr)
+        if summary.lost is not None:
+            print(f"aubg: {still.next_words(_player(args))}", file=sys.stderr)
+        return 1
+    if left_open is not None:
+        print(
+            f"aubg: The network was lost for too long ({summary.gave_up}).",
+            file=sys.stderr,
+        )
+        print(f"aubg: {left_open}", file=sys.stderr)  # the last line: what to do now
         return 1
     # Nothing was played and something went wrong (for example a session that came
     # back in the wrong setting), or the agent could not play on and the game was
@@ -731,7 +1340,8 @@ def _play(
         return 1
     if summary.lost is not None:
         print(
-            f"aubg: {summary.lost}. {still.next_words(args.runs_dir)}", file=sys.stderr
+            f"aubg: {summary.lost}.{why_no_act} {still.next_words(_player(args))}",
+            file=sys.stderr,
         )
         return 1
     if summary.gave_up is not None:
@@ -740,6 +1350,27 @@ def _play(
             file=sys.stderr,
         )
         return 1
+    # The server lost the game (always ``infra_failure``) before an act of this command.
+    ended = summary.result
+    if ended is not None and ended.state == SessionState.failed and not summary.acts:
+        print(
+            "aubg: The game failed on the server's side before this command played an "
+            "act, and it does not count as played. "
+            + (ended.end_note or "You can start another one."),
+            file=sys.stderr,
+        )
+        return 1
+    if summary.result is not None and still.agent_stopped(summary.result.reason):
+        print(
+            "aubg: Your agent stopped answering before the game was over: too many "
+            "missed decisions in a row ended it (agent_timeout). The game counts."
+            + why_no_act
+            + (f" {slow}" if slow else ""),
+            file=sys.stderr,
+        )
+        return 1
+    if slow:  # a resumed or an unattended game that neutral acts played
+        print(f"aubg: {slow}", file=sys.stderr)
     return 1 if summary.errors and not summary.acts else 0
 
 
@@ -797,7 +1428,7 @@ def cmd_regions(args: argparse.Namespace, http: Any = None) -> int:
 def cmd_mcp(args: argparse.Namespace) -> int:
     from aubg.mcp.server import main as mcp_main
 
-    return mcp_main([])
+    return mcp_main([], base_url=args.base_url, runs_root=args.runs_dir)
 
 
 def _module_present(name: str) -> bool:
@@ -806,6 +1437,17 @@ def _module_present(name: str) -> bool:
     except ImportError:
         return False
     return True
+
+
+def _websockets_refused() -> str | None:
+    """Why an Asynchronous start refuses the installed websockets, or None."""
+    from aubg.realtime import _require_websockets
+
+    try:
+        _require_websockets()
+    except RealtimeUnavailable as err:
+        return str(err)
+    return None
 
 
 #: What to do about each setting ``aubg doctor`` finds missing.
@@ -824,14 +1466,20 @@ DOCTOR_STEPS = (
 
 
 def cmd_doctor(args: argparse.Namespace, factory: ClientFactory) -> int:
+    extras = {k: _module_present(v) for k, v in OPTIONAL_MODULES.items()}
+    too_old = _websockets_refused() if extras[WEBSOCKETS] else None
+    if too_old is not None:
+        extras[WEBSOCKETS] = False
     report: dict[str, Any] = {
         "aubg": __version__,
         "wire_version": WIRE_VERSION,
         "python": platform.python_version(),
-        "extras": {k: _module_present(v) for k, v in OPTIONAL_MODULES.items()},
-        "base_url_set": bool(args.base_url or os.environ.get("AUBG_BASE_URL")),
-        "api_key_set": bool(os.environ.get("AUBG_API_KEY")),
+        "extras": extras,
+        "base_url_set": bool(args.base_url or env_setting("AUBG_BASE_URL")),
+        "api_key_set": bool(env_setting("AUBG_API_KEY")),
     }
+    if too_old is not None:
+        report["realtime"] = too_old
     ok = report["base_url_set"] and report["api_key_set"]
     if not ok:
         report["next"] = [step for is_set, step in DOCTOR_STEPS if not report[is_set]]
@@ -841,7 +1489,9 @@ def cmd_doctor(args: argparse.Namespace, factory: ClientFactory) -> int:
         try:
             me = client.me()
         except AubgError as err:
-            report["me"] = {k: v for k, v in err.public().items() if k != "status"}
+            report["me"] = {
+                k: v for k, v in _said(err, client).items() if k != "status"
+            }
             ok = False
         else:
             report["round_trip_s"] = round(time.monotonic() - t0, 3)
@@ -860,26 +1510,72 @@ def cmd_doctor(args: argparse.Namespace, factory: ClientFactory) -> int:
                     st = datetime.fromisoformat(me.server_time.replace("Z", "+00:00"))
                     skew = (datetime.now(UTC) - st).total_seconds()
                     report["me"]["clock_skew_s"] = round(skew, 1)
+                    if (remark := network.clock_remark(skew)) is not None:
+                        report["me"]["clock"] = remark
                 except ValueError:
                     pass
+            if (newer := newer_client(me.client_latest)) is not None:
+                report["update"] = f"{newer} {HOW_TO_UPDATE}"
+            every = [s.value for s in Setting]
+            if (near := maintenance_words(me, every)) is not None:
+                report["maintenance"] = near
         finally:
             client.close()
+    report["runs_dir"] = _check_folder(args.runs_dir)
+    ok = ok and report["runs_dir"]["ok"]
     report["play"] = _check_play()
     ok = ok and report["play"]["ok"]
     if args.adapter:
         report["adapter"] = _check_adapter(args)
+        if _needs_model(args.adapter) and not (args.model or "").strip():
+            report["adapter"]["model"] = (
+                "Not given, so it is not checked; aubg play needs --model with this "
+                "adapter."
+            )
         ok = ok and report["adapter"]["ok"]
-    if (why := still.read_mark(args.runs_dir)) is not None:
+    if report.get("me", {}).get("ok") and _module_present("websockets"):
+        # After the adapter's checks, as in a game. It does not change the status:
+        # a Synchronous game, the default, needs no stream.
+        report["stream"] = network.stream_report(client)
+    # Without --model, the doctor speaks for every model of the key.
+    key = env_setting("AUBG_API_KEY")
+    player = still.Player(args.runs_dir, key, args.model or None)
+    if (why := still.read_mark(player)) is not None:
         report["last_play"] = why
+        if still.fault_stays(player) and not args.next_game:
+            report["next_game"] = still.next_words(player)
+            ok = False
         if ok:  # the person saw it: the next game may be asked for
-            still.clear_mark(args.runs_dir)
+            still.clear_mark(player, forget=args.next_game)
     _print(report)
     return 0 if ok else 1
+
+
+def _check_folder(root: str | None) -> dict[str, Any]:
+    """The runs folder: where it is, whether it can be written, and the free space. A
+    folder this check had to make is taken away again."""
+    base = runs_root(root).resolve()
+    made: list[Path] = []
+    out: dict[str, Any] = {"ok": True, "path": str(base)}
+    try:
+        made = [p for p in (base, *base.parents) if not p.exists()]
+        check_writable(root)
+        with suppress(OSError):
+            out["free_gb"] = round(shutil.disk_usage(base).free / 1e9, 1)
+    except OSError as err:
+        out.update(ok=False, detail=str(err))
+    finally:
+        for folder in made:
+            with suppress(OSError):
+                folder.rmdir()
+    return out
 
 
 #: What ``aubg play`` loads whatever the adapter, the parts it loads late included.
 PLAY_MODULES = (
     "aubg.adapters.agent_trace",
+    "aubg.adapters.tool_socket",
+    "aubg.adapters.windows",
     "aubg.harness.crash",
     "aubg.harness.realtime",
     "aubg.harness.realtime_tools",
@@ -903,19 +1599,41 @@ def _check_play() -> dict[str, Any]:
 
 
 def _check_adapter(args: argparse.Namespace) -> dict[str, Any]:
-    """What ``aubg play`` checks of an adapter before it asks for a game. No
-    model is called, so a model the account may not use still passes."""
+    """What ``aubg play`` checks of an adapter before it asks for a game, and whether
+    the provider knows the model's name. No model is called."""
     from aubg.adapters import AdapterError, get_adapter
 
+    if unused := _base_url_unused(args):
+        return {"ok": False, "name": args.adapter, "detail": unused}
+    if wrong := _wrong_effort(args):
+        return {"ok": False, "name": args.adapter, "detail": wrong}
     kwargs: dict[str, Any] = {"model": args.model or args.adapter}
+    if args.effort:
+        kwargs["effort"] = args.effort
     if args.compat_base_url:
         kwargs["base_url"] = args.compat_base_url
+    out: dict[str, Any] = {"ok": True, "name": args.adapter}
     try:
+        network.check_proxies()  # a provider's own package may repeat a bad one's password
         adapter = get_adapter(args.adapter, **kwargs)
         try:
-            preflight = getattr(adapter, "preflight", None)
-            if callable(preflight):
-                preflight()
+            if not args.effort and hasattr(adapter, "any_effort"):
+                adapter.any_effort = True  # aubg play may be given another one
+            _check_before_a_game(adapter)
+            if _isolated(adapter):
+                out["isolated"] = True
+            elif no_sandbox := getattr(adapter, "no_sandbox", None):
+                out["no_sandbox"] = no_sandbox
+            if notice := getattr(adapter, "notice", None):
+                out["note"] = notice
+            missing = getattr(adapter, "model_missing", None)
+            if (args.model or "").strip() and callable(missing) and missing():
+                out["model"] = (
+                    f"The provider answers that it has no model {args.model!r}, or none "
+                    "that your account may use. Check the name: with a wrong one, a "
+                    "game ends at its first model call. If you use a gateway, it may "
+                    "give this answer for a model that works."
+                )
         finally:
             close = getattr(adapter, "close", None)
             if callable(close):
@@ -925,21 +1643,24 @@ def _check_adapter(args: argparse.Namespace) -> dict[str, Any]:
     except Exception as err:  # it does not load here: play would stop on it too
         said = f"{type(err).__name__}: {err}"
         return {"ok": False, "name": args.adapter, "detail": said}
-    return {"ok": True, "name": args.adapter}
+    return out
 
 
 def cmd_model_view(args: argparse.Namespace) -> int:
     """``aubg model-view upload|delete``: the board host, not the API."""
     from aubg.model_view import BoardClient, ModelViewError
 
-    board = args.board_url or os.environ.get("AUBG_BOARD_URL", "")
-    key = os.environ.get("AUBG_API_KEY", "")
+    board = args.board_url or env_setting("AUBG_BOARD_URL")
+    key = env_setting("AUBG_API_KEY")
     if not board:
         raise SystemExit("aubg: set AUBG_BOARD_URL or pass --board-url")
     if not key:
-        raise SystemExit("aubg: set AUBG_API_KEY")
+        raise SystemExit(_step("api_key_set"))
     sid = _session(args)
-    client = BoardClient(board, key)
+    try:
+        client = BoardClient(board, key)
+    except ValueError as err:  # a proxy setting the client cannot use
+        raise SystemExit(f"aubg: {err}") from None
     try:
         if args.model_view_command == "upload":
             got = client.upload(sid, Path(args.bundle), wait_s=args.wait_s)
@@ -973,7 +1694,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--runs-dir", default=None, help="run directory (or AUBG_RUNS_DIR)")
     sub = p.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("me", help="your key's name, quota and open session")
+    sub.add_parser(
+        "me", help="your key's name, quota and open games (not the ended ones)"
+    )
 
     s = sub.add_parser(
         "start",
@@ -983,7 +1706,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument(
         "--label",
         required=True,
-        help=f'"model + harness", never a person\'s name. {PUBLIC_NAME_NOTICE}',
+        help=f'"model + harness", never a person\'s name. {LABEL_NOTICE}',
     )
     s.add_argument("--token", default=None, help="client token; reuse to rejoin")
     s.add_argument(
@@ -1006,7 +1729,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--harness-version",
         default=None,
         type=_harness_version,
-        help="your harness build; a new value starts a new leaderboard row. "
+        help="your harness build. Every version counts toward the same leaderboard "
+        "entry; a rank needs a version in every game. "
         f"{PUBLIC_NAME_NOTICE}",
     )
     s.add_argument(
@@ -1021,7 +1745,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("end", "end the match now"),
     ):
         c = sub.add_parser(name, help=helptext)
-        c.add_argument("session", nargs="?")
+        c.add_argument("session", nargs="?", type=_session_id)
 
     r = sub.add_parser(
         "result", help="the result of an ended match, or your own games so far"
@@ -1029,23 +1753,25 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument(
         "sessions",
         nargs="*",
+        type=_session_id,
         metavar="session",
         help="default: the current session; two or more print your means over them",
     )
     r.add_argument(
         "--all",
         action="store_true",
-        help="every game in the local run folders: the means of your own counted "
-        "games so far (not a ranking)",
+        help="every game in the run folders of this computer: the means of your own "
+        "counted games so far (not a ranking). There is no list of the games you "
+        "played elsewhere, and results need a key that has not expired",
     )
 
     o = sub.add_parser("observe", help="wait for the frame needing a decision")
-    o.add_argument("session", nargs="?")
+    o.add_argument("session", nargs="?", type=_session_id)
     o.add_argument("--wait", type=float, default=60.0)
     o.add_argument("--jpeg", action="store_true", help="also save a JPEG copy")
 
     a = sub.add_parser("act", help="send an action chunk")
-    a.add_argument("session", nargs="?")
+    a.add_argument("session", nargs="?", type=_session_id)
     a.add_argument("--obs-id", required=True)
     a.add_argument("--reasoning", default="", help="optional; may be empty")
     a.add_argument("--chunk", required=True, help="JSON array, or @file.json")
@@ -1053,7 +1779,7 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--wait", type=float, default=None)
 
     f = sub.add_parser("frames", help="download frames of the last played chunk")
-    f.add_argument("session", nargs="?")
+    f.add_argument("session", nargs="?", type=_session_id)
     f.add_argument(
         "--which", default="both", choices=["sheet", "last", "both", "steps"]
     )
@@ -1074,14 +1800,21 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument(
         "--model",
         default=None,
+        type=_public_name,
         help=f"the provider's model id. {PUBLIC_NAME_NOTICE}",
     )
-    pl.add_argument("--effort", default=None, help="reasoning effort, if supported")
+    pl.add_argument(
+        "--effort",
+        default=None,
+        help="reasoning effort, if the adapter sends one (default medium): "
+        + ", ".join(EFFORTS),
+    )
     pl.add_argument(
         "--label",
         default=None,
+        type=_public_name,
         help='"model + harness" (default "<model> + aubg sample harness"), never '
-        f"a person's name. {PUBLIC_NAME_NOTICE}",
+        f"a person's name. {LABEL_NOTICE}",
     )
     pl.add_argument(
         "--track",
@@ -1090,7 +1823,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="keep the default. t1 is the Synchronous and the Asynchronous track, chosen "
         "with --setting; t2 is the Ladder (not open to participants yet)",
     )
-    pl.add_argument("--session", default=None, help="resume this session")
+    pl.add_argument(
+        "--session",
+        default=None,
+        type=_session_id,
+        help="resume this session, in its own setting (--setting is not needed)",
+    )
     pl.add_argument(
         "--detach",
         action="store_true",
@@ -1098,11 +1836,17 @@ def build_parser() -> argparse.ArgumentParser:
         "a coding agent's shell, which may stop a long command, starts the game",
     )
     pl.add_argument(
+        "--detach-in-sandbox",
+        action="store_true",
+        help="with --detach: start the game also in a bwrap sandbox that may end it "
+        "with the command. Use it only if you know that programs go on there",
+    )
+    pl.add_argument(
         "--max-acts",
         type=_max_acts,
         default=None,
         help="end the match after this many acts (1 or more; by default the "
-        "match runs to its own end)",
+        "match runs to its own end); the game then counts as played",
     )
     pl.add_argument(
         "--step-frames",
@@ -1140,7 +1884,11 @@ def build_parser() -> argparse.ArgumentParser:
         "at most 8 KB) after the rules; the version name says lessons",
     )
     pl.add_argument("--prices", default=None, help="price table JSON (see aubg.usage)")
-    pl.add_argument("--compat-base-url", default=None)
+    pl.add_argument(
+        "--compat-base-url",
+        default=None,
+        help="openai-compat: your server's address, up to /v1",
+    )
     pl.add_argument(
         "--compat-billing",
         choices=["self_hosted", "api"],
@@ -1150,10 +1898,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     pl.add_argument(
         "--model-timeout",
-        type=float,
+        type=_seconds,
         default=None,
         help="Asynchronous: seconds per model call (default 30), or per decision of "
         "an agent CLI adapter, across all of its calls (default 110)",
+    )
+    pl.add_argument(
+        NO_PROVIDER_REASONING,
+        dest="provider_reasoning",
+        action="store_false",
+        help="do not send the reasoning text the model's provider returns; it is shown "
+        "publicly. The category judging then sees only the model's own reasoning "
+        "argument, so its scores can come out differently",
     )
     pl.add_argument(
         "--trace",
@@ -1193,6 +1949,17 @@ def build_parser() -> argparse.ArgumentParser:
         "(repeatable)",
     )
     pl.add_argument(
+        "--pass-env",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="codex, codex-lean, claude-code, antigravity: give the agent program this "
+        "environment variable although its name ends in _KEY, APIKEY, TOKEN, SECRET, "
+        "PASSWORD, PASSWD, _PWD, PASSPHRASE, _PAT or _CREDENTIALS (repeatable). "
+        "Without it such a variable is not given to the program, unless the program "
+        "signs in with it",
+    )
+    pl.add_argument(
         "--web-search",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -1201,8 +1968,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_setting_args(pl)
 
     w = sub.add_parser("watch", help="a local page showing your match live")
-    w.add_argument("session", nargs="?")
-    w.add_argument("--port", type=int, default=8765, help="local port (127.0.0.1)")
+    w.add_argument("session", nargs="?", type=_session_id)
+    w.add_argument("--port", type=_port, default=8765, help="local port (127.0.0.1)")
     w.add_argument("--open", action="store_true", help="open it in your browser")
 
     r = sub.add_parser("regions", help="measure the round trip to each region")
@@ -1226,14 +1993,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rm = mv_sub.add_parser("delete", help="remove your upload for a game")
     for c in (up, rm):
-        c.add_argument("--session", default=None, help="session id (default: current)")
+        c.add_argument(
+            "--session",
+            default=None,
+            type=_session_id,
+            help="session id (default: current)",
+        )
         c.add_argument(
             "--board-url",
             default=None,
             help="the board host's address (or AUBG_BOARD_URL)",
         )
     sub.add_parser("mcp", help="run the local stdio MCP server")
-    doc = sub.add_parser("doctor", help="check the setup, key and connection")
+    doc = sub.add_parser("doctor", help="check the setup, key, connection and stream")
     doc.add_argument(
         "--adapter",
         type=_adapter_name,
@@ -1242,7 +2014,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="also check that this adapter is ready: its program and its login",
     )
     doc.add_argument("--model", default=None)
+    doc.add_argument(
+        "--effort",
+        default=None,
+        help="the --effort you play with; without it the model's efforts are not checked",
+    )
     doc.add_argument("--compat-base-url", default=None)
+    doc.add_argument(
+        "--next-game",
+        action="store_true",
+        help="allow the next game after several games in a row without one act: say "
+        "it once your model has answered outside a game",
+    )
+    for command in sub.choices.values():
+        # Also after the command, where people write it. Left out there, the one
+        # before the command stays.
+        command.add_argument(
+            "--runs-dir",
+            default=argparse.SUPPRESS,
+            help="run directory (or AUBG_RUNS_DIR)",
+        )
     return p
 
 
@@ -1258,14 +2049,15 @@ def _add_setting_args(c: argparse.ArgumentParser) -> None:
         "--region",
         default="auto",
         choices=["auto", *(r.value for r in Region)],
-        help="where the game runs; auto lets the server place it",
+        help="auto = your key's own region (default)",
     )
     c.add_argument(
         "--ping-url",
         action="append",
         default=[],
         metavar="REGION=URL",
-        help="Asynchronous + auto: measure RTT to this region (repeatable)",
+        help="Asynchronous with --region auto only: measure the round trip to this "
+        "region (repeatable); it does not choose the region",
     )
 
 
@@ -1283,12 +2075,21 @@ COMMANDS: dict[str, Callable[[AubgClient, argparse.Namespace], int]] = {
 }
 
 
+def _open_std() -> None:
+    """Python has no stream for one that was closed before the start (``>&-``): what
+    the command prints there goes nowhere, and no file of the game takes its number."""
+    for name, mode in (("stdin", "r"), ("stdout", "w"), ("stderr", "w")):
+        if getattr(sys, name) is None:
+            setattr(sys, name, open(os.devnull, mode, encoding="utf-8"))  # noqa: SIM115
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
     client_factory: ClientFactory | None = None,
     lean_route: LeanRoute | None = None,
 ) -> int:
+    _open_std()
     args = build_parser().parse_args(argv)
     if lean_route is not None and (
         args.command != "play" or args.adapter != "codex-lean"
@@ -1315,7 +2116,8 @@ def main(
             return cmd_play(client, args, lean_route=lean_route)
         return COMMANDS[args.command](client, args)
     except AubgError as err:
-        _print(err.public())
+        by_an_agent = args.command in ("act", "observe")
+        _print(err.public() if by_an_agent else _said(err, client))
         return 1
     except RealtimeUnavailable as err:
         # A missing optional package: one line, not a traceback.

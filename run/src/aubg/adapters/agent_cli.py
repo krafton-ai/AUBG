@@ -24,6 +24,7 @@ import ntpath
 import os
 import queue
 import secrets
+import shlex
 import shutil
 import socket
 import stat
@@ -32,13 +33,17 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import IO, Any
 
 from aubg.adapters import isolation, mcp_relay
 from aubg.adapters.base import AdapterError, ToolResult
+from aubg.network import env_setting
 
+#: Names another folder for the games' folders, for a home folder whose path is too long
+#: for the socket of the game tools (:mod:`aubg.adapters.tool_socket`).
+GAMES_SETTING = "AUBG_GAMES_DIR"
 #: The MCP server the harness's tools are on.
 MCP_SERVER = "aubg"
 #: The version an agent program is told for the tool server and for this client. It is
@@ -170,13 +175,77 @@ def read_private(path: Path, root: Path) -> str:
     return data.decode("utf-8")
 
 
-def scrubbed_env(drop: tuple[str, ...], exact: Iterable[str] = ()) -> dict[str, str]:
+#: How the name of a key or a password ends. The player's keys of other services have no use in a
+#: game, and every command the model runs could read them.
+SECRET_ENDS = (
+    "_KEY",
+    "APIKEY",
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "_PWD",  # not PWD, the folder a shell is in
+    "PASSPHRASE",
+    "_PAT",
+    "_CREDENTIALS",
+)
+
+
+def scrubbed_env(
+    drop: tuple[str, ...], exact: Iterable[str] = (), keep: Iterable[str] = ()
+) -> dict[str, str]:
     """This process's environment without the variables that start with one of
-    ``drop`` or are named in ``exact``."""
-    names = set(exact)
+    ``drop``, are named in ``exact``, or whose name ends like a key's
+    (``SECRET_ENDS``). ``keep`` names the ones that stay in spite of their end: what
+    the agent program signs in with, and what the player passes on purpose."""
+    names, kept = set(exact), set(keep)
     return {
-        k: v for k, v in os.environ.items() if not k.startswith(drop) and k not in names
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(drop)
+        and k not in names
+        and (k in kept or not k.upper().endswith(SECRET_ENDS))
     }
+
+
+def passed_names(
+    names: Iterable[str], drop: tuple[str, ...], exact: Iterable[str] = ()
+) -> tuple[str, ...]:
+    """The variables the player passes to the agent program on purpose (``--pass-env``).
+    One that is dropped for another reason than its end is refused: it could bill
+    another account, or change how the agent or the game runs."""
+    names = tuple(names)
+    if sys.platform == "win32":  # it finds a name in any case and lists it in capitals
+        names = tuple(name.upper() for name in names)
+    if names and isolation.required():
+        raise AdapterError(
+            f"--pass-env: with {isolation.SWITCH}=required the agent gets no variable "
+            "of yours"
+        )
+    for number, name in enumerate(names, 1):
+        if name not in os.environ:  # not shown: a shell puts the value there for $NAME
+            raise AdapterError(
+                f"--pass-env number {number}: no variable of this name is set. Give the "
+                "name alone, without a value or a $"
+            )
+        if name.startswith(drop) or name in set(exact):
+            raise AdapterError(
+                f"--pass-env {name}: this variable is never passed on. It could bill "
+                "another account, or change how the agent or the game runs"
+            )
+    return names
+
+
+def no_sandbox_words(*, writes: bool) -> str:
+    """What a player is told when the agent program starts with no sandbox around it.
+    ``writes``: nothing else stops its commands from writing either."""
+    can = "read and change your files" if writes else "read your files"
+    said = (
+        f"No sandbox is around the agent's program: commands the model runs can {can}."
+    )
+    if sys.platform.startswith("linux"):
+        said += " Install bwrap (the package bubblewrap) to get one."
+    return said
 
 
 def sandbox_default() -> bool:
@@ -191,6 +260,39 @@ def existing(paths: Iterable[Path]) -> list[Path]:
         if p not in out and p.exists():
             out.append(p)
     return out
+
+
+def games_folders(usual: Path, current: Path) -> list[Path]:
+    """The games' folders of an agent that a game's commands may not read: another
+    game's copy of the sign-in is there. ``usual`` counts too while ``AUBG_GAMES_DIR``
+    names ``current``."""
+    return [current] if usual == current else [current, usual]
+
+
+def games_folder(usual: Path) -> Path:
+    """Where the games' folders of an agent go: ``usual``, or the folder that
+    ``AUBG_GAMES_DIR`` names, which all agents share (``GAME_ALIVE`` tells whose a game
+    is). It is made when it is missing. A copy of the sign-in goes below it, so it must
+    belong to this user and be closed to every other one."""
+    named = env_setting(GAMES_SETTING)
+    if not named or isolation.required():  # isolated games have a folder of their own
+        return usual
+    root = Path(named).expanduser()
+    if not root.is_absolute():
+        raise AdapterError(f"{GAMES_SETTING} ({named}) must be a full path")
+    try:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        st = root.lstat()
+    except OSError as err:
+        raise AdapterError(f"{GAMES_SETTING}: no folder {root}: {err}") from err
+    if sys.platform != "win32":  # there new_game closes each game's own folder
+        if stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise AdapterError(
+                f"{GAMES_SETTING}: {root} must be a folder of your own that no other "
+                "user can open, since a copy of your sign-in goes into it. Name a new "
+                f"folder, or run: chmod 700 {shlex.quote(str(root))}"
+            )
+    return root
 
 
 def private_root(root: Path, *, tighten: bool) -> None:
@@ -566,11 +668,62 @@ def popen(
     box: list[tuple[bool, Any]] = []
     done = threading.Event()
     _spawn_jobs.put((lambda: start(args, **kwargs), box, done))
-    done.wait()
+    try:
+        done.wait()
+    except BaseException:  # a stop: the caller will never hold this program
+        if done.wait(timeout=10) and box[0][0]:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                stop_program(box[0][1])
+        raise
     ok, value = box[0]
     if not ok:
         raise value
     return value
+
+
+#: How long one wait for the agent program lasts. Windows holds Ctrl+C back until such a
+#: wait is over (Python 3.13 and older).
+WAIT_STEP_S = 0.5
+
+
+def next_message(inbox: queue.Queue[Any], seconds: float) -> Any:
+    """``inbox.get(timeout=seconds)`` in short waits, so that Ctrl+C is heard in
+    between. Raises :class:`queue.Empty` when the time is over."""
+    end = time.monotonic() + seconds
+    while True:
+        left = end - time.monotonic()
+        try:
+            return inbox.get(timeout=max(0.0, min(left, WAIT_STEP_S)))
+        except queue.Empty:
+            if left <= WAIT_STEP_S:
+                raise
+
+
+class StartGate:
+    """Between an adapter's start of its program and its ``close``, which come from two
+    threads when an Asynchronous game is stopped: ``close`` waits for a start that is
+    under way, and sees its program; after it nothing is started any more."""
+
+    #: A start that hangs does not hold the stop for longer.
+    WAIT_S = 10.0
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._shut = False
+
+    @contextlib.contextmanager
+    def starting(self) -> Iterator[None]:
+        """Around everything a start does until the adapter holds its program."""
+        with self._lock:
+            if self._shut:
+                raise AdapterError("the game was stopped before its agent started")
+            yield
+
+    def shut(self) -> None:
+        held = self._lock.acquire(timeout=self.WAIT_S)
+        self._shut = True
+        if held:
+            self._lock.release()
 
 
 def stop_program(proc: subprocess.Popen[Any]) -> None:
@@ -602,6 +755,13 @@ def stop_program(proc: subprocess.Popen[Any]) -> None:
         proc.kill()
 
 
+def own_tmp() -> list[str]:
+    """``bwrap`` options for a ``TMPDIR`` of this computer (some shared ones set it):
+    in the sandbox only its own ``/tmp`` is there to write to."""
+    named = [n for n in ("TMPDIR", "TMP", "TEMP") if n in os.environ]
+    return [part for name in named for part in ("--setenv", name, "/tmp")]
+
+
 def bwrap(
     cmd: list[str],
     *,
@@ -627,6 +787,7 @@ def bwrap(
         "/proc",
         "--tmpfs",
         "/tmp",
+        *own_tmp(),
     ]
     for path in hidden:
         box += (
@@ -644,6 +805,144 @@ def bwrap(
     return box + cmd
 
 
+#: How long the sandbox may take to start a program that does nothing.
+SANDBOX_TRY_S = 20.0
+#: What :func:`try_sandbox` runs in the sandbox.
+SANDBOX_TRY = ["true"]
+#: How long the agent's program may take to say its version in the isolated sandbox.
+VERSION_TRY_S = 60.0
+
+
+#: What a program's own command line ends with when it does not know an option.
+USAGE_ERROR = 2
+
+
+def _try(
+    argv: list[str],
+    seconds: float,
+    env: dict[str, str] | None,
+    *,
+    cwd: Path | None = None,
+    unknown: int | None = None,
+) -> str | None:
+    """Run ``argv`` once. None when it ended well, else what went wrong. A program that
+    ends with ``unknown`` does not know this command: nothing was tried, so None."""
+    try:
+        done = subprocess.run(
+            argv,
+            env=env,
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=seconds,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return f"it did not start within {seconds:g} seconds"
+    except OSError as err:
+        return str(err)
+    if done.returncode in (0, unknown):
+        return None
+    lines = done.stderr.decode("utf-8", "replace").strip().splitlines()
+    return lines[-1][:300] if lines else f"it ended with code {done.returncode}"
+
+
+def try_sandbox(argv: list[str]) -> None:
+    """Start the sandbox once, before a game is asked for. ``bwrap`` can be installed
+    and still not be allowed to start (Ubuntu 24.04 stops a normal user's
+    one), and then the game would end without an act. The agent is never started
+    without the sandbox instead: that is the person's choice, not the client's."""
+    said = _try(argv, SANDBOX_TRY_S, None)
+    if said is None:
+        return
+    raise AdapterError(
+        "the sandbox around the agent program (bwrap) is installed but does not "
+        f"start here: {said}. A game would end without an act. Ubuntu 24.04 and "
+        "most containers do not let a normal user start it until an "
+        "administrator allows it: see 'When the sandbox does not start' in "
+        "docs/harness.md, then run aubg doctor again with --adapter"
+    )
+
+
+def try_own_sandbox(argv: list[str], env: dict[str, str], cwd: Path) -> None:
+    """The same for Codex's own sandbox, which ``--read-deny`` uses on Linux in place of
+    ours. It is a ``bwrap`` too, the system's or the one Codex brings along, and Codex
+    answers no decision when it cannot start. A Codex too old for this command is let
+    through."""
+    said = _try(argv, SANDBOX_TRY_S, env, cwd=cwd, unknown=USAGE_ERROR)
+    if said is None:
+        return
+    raise AdapterError(
+        "Codex's own sandbox, which --read-deny uses, does not start here: "
+        f"{said}. A game would end without an act. Ubuntu 24.04 and most containers "
+        "do not let a normal user start it until bubblewrap is installed and an "
+        "administrator allows it: see 'When the sandbox does not start' in "
+        "docs/harness.md"
+    )
+
+
+def try_isolated(
+    provider: str,
+    binary: str,
+    name: str,
+    env: str,
+    root: Path,
+    *,
+    responses_port: int | None = None,
+) -> None:
+    """Under ``AUBG_AGENT_ISOLATION=required``, before a game is asked for: build the
+    isolated sandbox as the game does, start ``true`` in it, then the agent's program
+    with ``--version``. No model is called. It has a game folder of its own in
+    ``root``, without a login, so nothing of the try is left in the game's folder."""
+    require_program(binary, name, env)
+    game_dir, alive = new_game(root, name)
+    home, work = game_dir / "home", game_dir / "work"
+    box = isolation.AgentBox(provider, game_dir, home, responses_port=responses_port)
+    try:
+        private_dirs(home, work)
+        argv = box.argv(
+            [binary, "--version"], writable=(home, work), read_only=(), cwd=work
+        )
+        clean = isolation.clean_env({}, home)
+        said = _try([*argv[:-2], "/usr/bin/true"], SANDBOX_TRY_S, clean)
+        if said is not None:
+            raise AdapterError(f"the isolated sandbox does not start here: {said}")
+        said = _try(argv, VERSION_TRY_S, clean)
+        if said is not None:
+            raise AdapterError(
+                f"the {name} program ({binary}) does not start in the isolated "
+                f"sandbox: {said}. With {isolation.SWITCH}=required it must be one "
+                "program file, not a script that starts another file (as npm "
+                f"installs): set {env} to the program itself"
+            )
+    except OSError as err:  # a full disk, for example
+        raise AdapterError(f"the isolated sandbox cannot be built: {err}") from err
+    finally:
+        box.close()
+        remove_game(game_dir, alive)
+
+
+def log_line(file: IO[str], line: str) -> IO[str] | None:
+    """Add ``line`` to an adapter's message log. A log that cannot be written any more
+    (a full disk) never stops the game: it is said once, and None comes back in place
+    of the file."""
+    try:
+        file.write(line)
+        file.flush()
+        return file
+    except (OSError, ValueError) as err:  # ValueError: closed by the other thread
+        print(f"aubg: agent message log stopped: {err}", file=sys.stderr)
+        close_log(file)
+        return None
+
+
+def close_log(file: IO[str]) -> None:
+    """Close a message log. What is still unwritten may fail once more."""
+    with contextlib.suppress(OSError):
+        file.close()
+
+
 class TraceLog:
     """The adapter's trace log: every message whole, an image's base64 replaced
     by its size and hash. No file, no log."""
@@ -657,13 +956,15 @@ class TraceLog:
             return
         text = json.dumps(redact_images(msg))
         with self._lock:
-            self.file.write(f"{time.strftime('%H:%M:%S')} {way} {text}\n")
-            self.file.flush()
+            if self.file is not None:
+                line = f"{time.strftime('%H:%M:%S')} {way} {text}\n"
+                self.file = log_line(self.file, line)
 
     def close(self) -> None:
-        if self.file is not None:
-            self.file.close()
-            self.file = None
+        with self._lock:
+            if self.file is not None:
+                close_log(self.file)
+                self.file = None
 
 
 def rule_path(path: Path) -> str:

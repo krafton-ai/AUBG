@@ -29,10 +29,42 @@ from aubg.adapters.base import (
     count_images,
     decision_from_answer,
     extract_json_object,
+    model_missing,
     parse_arguments,
+    safeguard_stop,
 )
 from aubg.extra import install_hint
+from aubg.network import env_setting
 from aubg.wire.models import ReasoningKind, Usage
+
+
+def _vertex_switch() -> str | None:
+    """The variable that sends the calls of Google's package to Vertex AI, or None. The
+    package takes the first of the two that is set."""
+    for name in ("GOOGLE_GENAI_USE_ENTERPRISE", "GOOGLE_GENAI_USE_VERTEXAI"):
+        if (value := os.environ.get(name)) is not None:
+            return name if value.lower() in ("true", "1") else None
+    return None
+
+
+def _no_google_login(exc: Exception) -> bool:
+    """Whether *exc* is google-auth's word that there is no login, or that a new one is
+    needed. Its error for a network that fails is none, nor is one it calls passing."""
+    names = [(kind.__module__, kind.__name__) for kind in type(exc).__mro__]
+    return (
+        any(module.startswith("google.auth") for module, _ in names)
+        and "TransportError" not in {name for _, name in names}
+        and not getattr(exc, "retryable", False)
+    )
+
+
+def _no_vertex(exc: Exception) -> str:
+    why = str(exc).rstrip(". ") or type(exc).__name__
+    return (
+        f"{_vertex_switch()} is set, so the calls go to Vertex AI, and that has "
+        f"no Google login to use: {why}. Sign in with `gcloud auth application-default login`, or "
+        "unset that variable and set GEMINI_API_KEY"
+    )
 
 
 class GeminiAdapter:
@@ -65,23 +97,59 @@ class GeminiAdapter:
 
             try:
                 client = genai.Client(
-                    api_key=api_key or os.environ.get("GEMINI_API_KEY")
+                    api_key=api_key or env_setting("GEMINI_API_KEY") or None
                 )
             except ValueError as exc:
                 raise AdapterError("no model key: set GEMINI_API_KEY") from exc
+            except Exception as exc:  # google-auth's own: no Google login
+                if _vertex_switch() is None or not _no_google_login(exc):
+                    raise
+                raise AdapterError(_no_vertex(exc)) from exc
         self._client = client
+        #: Google's package sends the calls to Vertex AI, by a setting of its own.
+        self._vertex = bool(getattr(client, "vertexai", False))
         self._answered = False  # whether the provider answered a model call yet
 
+    @property
+    def notice(self) -> str | None:
+        """What to tell the player before a game: the key is not used as they think."""
+        if not (self._vertex and env_setting("GEMINI_API_KEY")):
+            return None
+        return (
+            f"{_vertex_switch()} is set, so the calls go to Vertex AI and not to the "
+            "Gemini API, although GEMINI_API_KEY is set. Unset it to play on the "
+            "Gemini API with that key."
+        )
+
     def preflight(self) -> None:
-        """Before a game is requested: refuse a key the provider refuses."""
-        check_key(
-            lambda: self._client.models.list(
-                config={
-                    "page_size": 1,
-                    "http_options": {"timeout": int(KEY_CHECK_S * 1000)},
-                }
-            ),
-            "GEMINI_API_KEY",
+        """Before a game is requested: refuse a key the provider refuses, and Vertex AI
+        without a Google login: no call would get out."""
+        no_login: list[Exception] = []
+
+        def list_models() -> None:
+            try:
+                self._client.models.list(
+                    config={
+                        "page_size": 1,
+                        "http_options": {"timeout": int(KEY_CHECK_S * 1000)},
+                    }
+                )
+            except Exception as exc:
+                if _no_google_login(exc):
+                    no_login.append(exc)
+                raise
+
+        check_key(list_models, "GEMINI_API_KEY")
+        if self._vertex and no_login:
+            raise AdapterError(_no_vertex(no_login[0])) from no_login[0]
+
+    def model_missing(self) -> bool:
+        """For ``aubg doctor``: whether the provider has no model of this name."""
+        return model_missing(
+            lambda: self._client.models.get(
+                model=self.model,
+                config={"http_options": {"timeout": int(KEY_CHECK_S * 1000)}},
+            )
         )
 
     def decide(self, inp: DecisionInput) -> Decision:
@@ -125,6 +193,8 @@ class GeminiAdapter:
                     continue
                 (thoughts if getattr(part, "thought", False) else texts).append(text)
         text = "".join(texts)
+        if not text:
+            _stopped_by_filter(resp)
 
         m = getattr(resp, "usage_metadata", None)
         cand_tokens = getattr(m, "candidates_token_count", None)
@@ -238,6 +308,7 @@ class GeminiAdapter:
 
         cands = getattr(resp, "candidates", None) or []
         if not cands or getattr(cands[0], "content", None) is None:
+            _stopped_by_filter(resp)
             raise AdapterError("the model returned no content")
         content = cands[0].content
         thoughts: list[str] = []
@@ -281,3 +352,21 @@ class GeminiAdapter:
             usage=usage,
             stop_reason=None if finish is None else str(finish),
         )
+
+
+#: Google's finish reasons for an answer that a filter stopped. A blocked input has a
+#: ``block_reason`` and no answer at all.
+_FILTERED = ("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION")
+
+
+def _stopped_by_filter(resp: Any) -> None:
+    """Raise when one of Google's filters is why there is no answer."""
+
+    def word(value: Any) -> str:
+        return str(getattr(value, "value", None) or value or "")
+
+    blocked = getattr(getattr(resp, "prompt_feedback", None), "block_reason", None)
+    cands = getattr(resp, "candidates", None) or []
+    finish = word(getattr(cands[0], "finish_reason", None)) if cands else ""
+    if said := word(blocked) or (finish if finish in _FILTERED else ""):
+        raise safeguard_stop(said)

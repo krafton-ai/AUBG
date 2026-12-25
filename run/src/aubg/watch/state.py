@@ -36,7 +36,7 @@ REASON_WORDS: dict[str, str] = {
     EndReason.game_time_cap: "the game-time cap was reached",
     EndReason.agent_timeout: "too many missed decisions in a row",
     EndReason.wall_cap: "the wall-clock cap was reached",
-    EndReason.participant_end: "you stopped it",
+    EndReason.participant_end: "you or your client stopped it",
     EndReason.operator_stop: "the operators stopped it",
     EndReason.infra_failure: "an infrastructure failure (it may be rerun)",
 }
@@ -52,6 +52,8 @@ def progress(view: SessionView | None, error: str | None = None) -> dict[str, An
     """The session's progress as words; never a game-state number."""
     if view is None:
         words = "Unknown: the server did not answer"
+        if error and error != "connection_error":  # it answered, with a refusal
+            words = "Unknown: the server answered with an error"
         if error:
             words += f" ({error})"
         return {"state": "unknown", "words": words, "ended": False}
@@ -63,7 +65,7 @@ def progress(view: SessionView | None, error: str | None = None) -> dict[str, An
     elif state == SessionState.playing:
         words = "Playing"
         if view.setting == Setting.realtime:
-            words += " (realtime: the game does not wait)"
+            words += " (Asynchronous: the game does not wait)"
     elif state == SessionState.done:
         words = f"Ended: {reason_words(view.reason)}"
     else:
@@ -219,11 +221,14 @@ class StateSource:
             "stop_requested": self.stop_requested,
         }
 
-    def stop(self) -> dict[str, Any]:
-        """End the match (``POST /sessions/{id}/end``)."""
+    def stop(self, *, only_if_queued: bool = False) -> dict[str, Any]:
+        """End the match (``POST /sessions/{id}/end``); with *only_if_queued* only
+        while it is still queued, else the answer's code is ``not_queued``."""
         try:
-            reply = self.client.end(self.session_id)
+            reply = self.client.end(self.session_id, only_if_queued=only_if_queued)
         except AubgError as err:
+            with self._lock:
+                self._fetched_at = None  # it may have left the queue
             return {"ok": False, "code": err.code, "detail": err.detail}
         with self._lock:
             self.stop_requested = True

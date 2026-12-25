@@ -62,6 +62,7 @@ import json
 import os
 import queue
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -71,19 +72,24 @@ from collections import Counter, deque
 from pathlib import Path
 from typing import IO, Any
 
-from aubg.adapters import isolation
+from aubg.adapters import agent_cli, isolation
 from aubg.adapters.agent_cli import (
     MCP_SERVER,
+    SANDBOX_TRY,
     McpBridge,
     McpConn,
+    StartGate,
     TraceLog,
     bwrap,
     check_command,
     existing,
     finish_left_games,
+    games_folder,
     install_root,
     new_game,
+    no_sandbox_words,
     note_login,
+    passed_names,
     popen,
     private_dirs,
     private_root,
@@ -95,6 +101,8 @@ from aubg.adapters.agent_cli import (
     scrubbed_env,
     secret_files,
     stop_program,
+    try_isolated,
+    try_sandbox,
     write_private,
 )
 from aubg.adapters.agent_cli import redact_images as redact_images
@@ -115,11 +123,14 @@ from aubg.adapters.base import (
     ToolResult,
     ToolResultsTurn,
     UserTurn,
+    answered_late,
     call_missed,
     first_call_refused,
     refused_at_first,
+    safeguard_stop,
     usage_limit,
 )
+from aubg.network import env_setting
 from aubg.progress import report
 from aubg.wire.models import ReasoningKind, Usage
 
@@ -156,7 +167,8 @@ HIDDEN = (
 #: Environment variables Claude Code never gets: a model or cloud key, or a
 #: provider switch, would bill something other than the login, a Claude Code
 #: setting of the machine's would change the game, and this tool's own
-#: settings are not its.
+#: settings are not its. Any other key goes too (``agent_cli.SECRET_ENDS``): Claude
+#: Code signs in with its login file.
 ENV_DROP = (
     "AUBG_",
     "ANTHROPIC_",
@@ -208,6 +220,12 @@ _NO_FRAME_YET = (
 )
 
 
+NO_SOCAT = (
+    f"with {isolation.SWITCH}=required Claude Code runs its commands in a sandbox of its "
+    "own, which needs socat, and socat is not in /usr/bin or /bin. On Ubuntu and Debian: "
+    "sudo apt install socat"
+)
+
 #: Without it Claude Code gives the model a PowerShell tool in place of Bash.
 NO_GIT_BASH = (
     "Claude Code on Windows needs Git for Windows for its Bash tool, or the game would "
@@ -218,7 +236,7 @@ NO_GIT_BASH = (
 
 def git_bash() -> str | None:
     """The ``bash.exe`` of Git for Windows, or None."""
-    named = os.environ.get("CLAUDE_CODE_GIT_BASH_PATH")
+    named = env_setting("CLAUDE_CODE_GIT_BASH_PATH")
     if named:
         return named if os.path.isfile(named) else None
     places: list[Path] = []
@@ -276,6 +294,20 @@ def _is_subscription(sign_in: dict[str, Any]) -> bool:
     return not isinstance(scopes, list) or SUBSCRIPTION_SCOPE in scopes
 
 
+def _sign_in_command(login_home: Path) -> str:
+    """How to sign in to ``login_home``, with its backquotes: the plain command in the
+    usual folder, since it runs in every shell; another folder is named, quoted."""
+    if login_home == Path.home() / ".claude":
+        return "`claude auth login`"
+    if login_home == Path(os.environ.get("CLAUDE_CONFIG_DIR") or "-").expanduser():
+        # The shell has it too, or it was set for this one command only.
+        return "`claude auth login`, with CLAUDE_CONFIG_DIR set as for this command"
+    if sys.platform == "win32":  # PowerShell
+        folder = str(login_home).replace("'", "''")
+        return f"`$env:CLAUDE_CONFIG_DIR = '{folder}'; claude auth login`"
+    return f"`CLAUDE_CONFIG_DIR={shlex.quote(str(login_home))} claude auth login`"
+
+
 def _sign_in_refused(status: Any, said: str) -> bool:
     """Whether a turn ended because Claude Code's sign-in was refused."""
     return status == 401 or (
@@ -319,6 +351,7 @@ class ClaudeCodeAdapter(TracedAdapter):
     limits_seen = ("ended", "lost", "delayed")
     provider = "anthropic"
     accepts_audio = False
+    counts_every_call = True
     harness_wrapper = WRAPPER
     #: ``decide`` is not implemented: the json style refuses this adapter
     #: before a game starts (``plays_decide``), and the realtime setting plays
@@ -339,33 +372,46 @@ class ClaudeCodeAdapter(TracedAdapter):
         timeout_scale: float = 1.0,
         trace: bool | None = None,
         keep_harness_log: bool | None = None,
+        pass_env: tuple[str, ...] = (),
     ) -> None:
         if effort is not None and effort not in EFFORTS:
             raise AdapterError(
                 f"Claude Code takes the effort {', '.join(EFFORTS)}, not {effort!r}"
             )
+        #: Variables the player passes on purpose (``--pass-env``).
+        self._pass_env = passed_names(pass_env, ENV_DROP)
         self.model = model
         if isolation.required():
             self.harness_wrapper += isolation.WRAPPER_SUFFIX
         self._effort = effort
-        self._claude = claude_bin or os.environ.get("CLAUDE_BIN") or "claude"
+        self._claude = claude_bin or env_setting("CLAUDE_BIN") or "claude"
         self._login_home = Path(
-            login_home or os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude"
+            login_home or env_setting("CLAUDE_CONFIG_DIR") or Path.home() / ".claude"
         ).expanduser()
         sign_in = _sign_in(self._login_home / LOGIN_FILE)
+        if sign_in is None and sys.platform == "darwin":
+            raise AdapterError(
+                f"no Claude Code login in {self._login_home}: on a Mac Claude Code "
+                "keeps the sign-in in the Keychain, and this adapter reads only the "
+                f"file {LOGIN_FILE}, so signing in again does not help. "
+                "client/run/examples/claude_code.md names two other ways: Claude Code "
+                "with `aubg mcp`, or this client in a Linux container on the Mac"
+            )
         if sign_in is None:
             raise AdapterError(
                 f"no Claude Code login in {self._login_home}: sign in with "
-                f"`CLAUDE_CONFIG_DIR={self._login_home} claude auth login` "
+                f"{_sign_in_command(self._login_home)} "
                 "(a Claude subscription)"
             )
         if not _is_subscription(sign_in):
             raise AdapterError(
                 f"the login in {self._login_home} is not a Claude subscription "
                 f"sign-in (no {SUBSCRIPTION_SCOPE} scope): sign in with "
-                f"`CLAUDE_CONFIG_DIR={self._login_home} claude auth login`"
+                f"{_sign_in_command(self._login_home)}"
             )
-        root = isolation.games_root(Path(games_dir or GAMES_DIR).expanduser())
+        root = isolation.games_root(
+            Path(games_dir).expanduser() if games_dir else games_folder(GAMES_DIR)
+        )
         private_root(root, tighten=games_dir is None)
         self._games_dir = root
         self._alive: Any = None  # the game folder's GAME_ALIVE lock
@@ -428,6 +474,7 @@ class ClaudeCodeAdapter(TracedAdapter):
             )
         )
         self._reader_thread: threading.Thread | None = None
+        self._gate = StartGate()
         self._proc: subprocess.Popen[bytes] | None = None
         self._stderr: IO[bytes] | None = None
         self._inbox: queue.Queue[tuple[str, Any] | None] = queue.Queue()
@@ -449,6 +496,8 @@ class ClaudeCodeAdapter(TracedAdapter):
         self._asked_with = 0.0  # when the sign-in it was asked with expires
         self._asked_again = False  # this decision's one repeat is used
         self._limit_rejected = False  # Claude Code's last word on the account's limit
+        self._compacting = False  # it is summing up the conversation right now
+        self._retrying = False  # its newest call failed, and it sends it again
         self._turn_open = False
         #: The tool call the harness holds: (connection, request id, call id).
         self._pending: tuple[McpConn, Any, str] | None = None
@@ -568,7 +617,12 @@ class ClaudeCodeAdapter(TracedAdapter):
         paths = [Path(os.path.expanduser(p)) for p in HIDDEN]
         paths += sorted(Path.home().glob(".claude*"))
         return existing(
-            [*paths, self._login_home, self._games_dir, self.agent_trace.root]
+            [
+                *paths,
+                self._login_home,
+                *agent_cli.games_folders(GAMES_DIR, self._games_dir),
+                self.agent_trace.root,
+            ]
         )
 
     def argv(self) -> list[str]:
@@ -587,22 +641,33 @@ class ClaudeCodeAdapter(TracedAdapter):
             )
         if not self._sandbox:
             return cmd
+        # The skill, the empty user settings and the tool socket, settings
+        # and MCP config stay as written.
+        return self._boxed(cmd, (self._skill_root, self._user_settings, self._ctl))
+
+    def _boxed(self, cmd: list[str], read_only: tuple[Path, ...]) -> list[str]:
+        """``cmd`` in the game's sandbox."""
         hidden = self._hidden()
         return bwrap(
             cmd,
             hidden=hidden,
             show=install_root(self._claude, hidden),
             writable=(self._home, self.workdir),
-            # The skill, the empty user settings and the tool socket, settings
-            # and MCP config stay as written.
-            read_only=(self._skill_root, self._user_settings, self._ctl),
+            read_only=read_only,
             chdir=self.workdir,
         )
 
+    @property
+    def no_sandbox(self) -> str | None:
+        """What to tell the player when no sandbox is around the agent program."""
+        if self._sandbox or isolation.required():
+            return None
+        return no_sandbox_words(writes=True)
+
     def env(self) -> dict[str, str]:
-        """Claude Code's environment: no model or cloud key, the game's own
-        Claude Code folder."""
-        env = scrubbed_env(ENV_DROP)
+        """Claude Code's environment: no key of the player's, the game's
+        own Claude Code folder."""
+        env = scrubbed_env(ENV_DROP, keep=self._pass_env)
         env["CLAUDE_CONFIG_DIR"] = str(self._home)
         env["MCP_TOOL_TIMEOUT"] = str(TOOL_TIMEOUT_MS)
         if sys.platform == "win32":  # the same Bash tool as on Linux and macOS
@@ -611,6 +676,10 @@ class ClaudeCodeAdapter(TracedAdapter):
         return env
 
     def _start(self, inp: ConverseInput) -> None:
+        with self._gate.starting():
+            self._start_program(inp)
+
+    def _start_program(self, inp: ConverseInput) -> None:
         self._skill_file.parent.mkdir(parents=True, exist_ok=True)
         # The model reads these bytes: the same line ends on every system.
         self._skill_file.write_text(
@@ -802,14 +871,23 @@ class ClaudeCodeAdapter(TracedAdapter):
         kind = msg.get("type")
         if kind == "system" and msg.get("subtype") == "init":
             self._check_init(msg)
+        elif kind == "system" and msg.get("subtype") in ("status", "compact_boundary"):
+            self._compacting = msg.get("status") == "compacting"
+            # The summary is a call of its own, not seen here.
+            if self._compacting or msg["subtype"] == "compact_boundary":
+                self.counts_every_call = False
         elif kind == "system" and msg.get("subtype") == "api_retry":
             self.limit_refusals += msg.get("error_status") == 429
+            self._retrying = True
+            if msg.get("error_status") is None:  # it may have run before it failed
+                self.counts_every_call = False
         elif kind == "rate_limit_event":
             info = msg.get("rate_limit_info") or {}
             self._limit_rejected = info.get("status") == "rejected"
         elif kind == "stream_event":
             ev = msg.get("event") or {}
             if ev.get("type") == "message_start":
+                self._retrying = False
                 message = ev.get("message") or {}
                 self._streaming = message.get("id")
                 self._count(self._streaming, message.get("usage"))
@@ -840,6 +918,8 @@ class ClaudeCodeAdapter(TracedAdapter):
             resets = said.group(1) if said else None
             self._fatal = usage_limit("claude", "HTTP 429", (resets or "").strip())
             return self._fatal
+        if msg.get("stop_reason") == "refusal":
+            return safeguard_stop(str(why))
         # No sampling has ended: the login or the model never worked in this game.
         if not self._stopped and (
             first_call_refused(status, str(why)) or _sign_in_refused(status, str(why))
@@ -889,7 +969,7 @@ class ClaudeCodeAdapter(TracedAdapter):
                 kind, item = self._get(deadline)
             except TimeoutError as exc:
                 self._interrupt()
-                raise AdapterError("the model did not answer in time") from exc
+                raise answered_late() from exc
             if kind == "call":
                 self._refuse_call(item, _NO_FRAME_YET)
             elif kind == "out":
@@ -922,6 +1002,7 @@ class ClaudeCodeAdapter(TracedAdapter):
             }
         )
         deadline = time.monotonic() + 30 * self._timeout_scale
+        self._compacting = self._retrying = False
         ignored: list[str] = []
         try:
             while True:
@@ -961,12 +1042,22 @@ class ClaudeCodeAdapter(TracedAdapter):
 
     def preflight(self) -> None:
         """Before a game is asked for: the program is installed (the login was
-        checked when the adapter was made)."""
+        checked when the adapter was made) and the sandbox starts."""
         if not isolation.required():
             require_program(self._claude, "Claude Code", "CLAUDE_BIN")
             check_command(self._claude, self.command()[1:], "Claude Code", "CLAUDE_BIN")
             if sys.platform == "win32" and git_bash() is None:
                 raise AdapterError(NO_GIT_BASH)
+            if self._sandbox:
+                try_sandbox(self._boxed(SANDBOX_TRY, (self._ctl,)))
+            return
+        # Isolated, Claude Code runs its commands in a sandbox of its own (`settings`),
+        # which does not start without socat; `--version` does not show it.
+        if not shutil.which("socat", path=isolation.clean_env({}, self._home)["PATH"]):
+            raise AdapterError(NO_SOCAT)
+        try_isolated(
+            "claude-code", self._claude, "Claude Code", "CLAUDE_BIN", self._dir.parent
+        )
 
     def converse(self, inp: ConverseInput) -> ModelTurn:
         t0 = time.monotonic()
@@ -1022,8 +1113,15 @@ class ClaudeCodeAdapter(TracedAdapter):
                         raise err
                     return self._turn([], texts, thoughts, t0)
         except TimeoutError as exc:
+            late = call_missed(
+                "the model did not answer in time", timed_out=not self._retrying
+            )
+            if self._compacting:  # the next turn starts the summary again
+                late = call_missed(
+                    "the time ran out while Claude Code was summarizing the conversation"
+                )
             self._interrupt()
-            raise AdapterError("the model did not answer in time") from exc
+            raise late from exc
 
     def _call(
         self,
@@ -1131,6 +1229,7 @@ class ClaudeCodeAdapter(TracedAdapter):
         """Stop Claude Code, copy a refreshed login back, close the trace and
         remove the game's folders (the work folder's sound files are in the run
         folder)."""
+        self._gate.shut()
         if self._proc is not None and sys.platform == "win32":
             stop_program(self._proc)
             self._proc = None

@@ -29,10 +29,11 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from importlib import import_module
 from typing import Any, Protocol
 
+from aubg.network import hide_proxy_passwords
 from aubg.wire.models import ReasoningKind, Rules, Usage
 
 
@@ -41,6 +42,14 @@ class AdapterError(RuntimeError):
 
     #: Whether a limit of the provider's refused the call: a 429, or a used-up quota.
     limited = False
+    #: Whether the model gave no answer in the time it had.
+    timed_out = False
+
+    def __init__(self, *args: object) -> None:
+        # An agent's own error text is in some of these, and may name its proxy.
+        super().__init__(
+            *(hide_proxy_passwords(a) if isinstance(a, str) else a for a in args)
+        )
 
 
 class AdapterFatal(AdapterError):
@@ -91,15 +100,36 @@ BAD_MODEL = re.compile(
 )
 
 
+#: How a provider says that a filter stopped this one input: OpenRouter's fields and
+#: types and its guardrail's words, and the words of Mistral's guardrail. A spending
+#: limit that OpenRouter also calls a guardrail reads otherwise ("Budget limit exceeded").
+FLAGGED = re.compile(
+    r"\bflagged_input\b|\bcontent_policy_violation\b"
+    r"|\berror_type\W{1,5}refusal\b"
+    r"|\brequest blocked: |\bblocked by guardrail\b",
+    re.IGNORECASE,
+)
+#: OpenAI's code for a conversation it stopped; it asks not to send the request again.
+CONVERSATION_STOPPED = "misalignment_policy_violation"
+
+
 def key_refused(exc: Exception) -> bool:
     """Whether an SDK error says that the key itself is wrong."""
     status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
     return status in (400, 401, 403) and BAD_KEY.search(str(exc)) is not None
 
 
+def input_refused(status: Any, said: str) -> bool:
+    """Whether a 403 is about this one input, which a filter flagged, and not about the
+    key. The next frame may pass."""
+    return status == 403 and FLAGGED.search(said) is not None
+
+
 def first_call_refused(status: Any, said: str) -> bool:
     """Whether a refusal of a game's first model call would meet every later one: the
     key or the login (401, 403), or the model (404) is refused."""
+    if input_refused(status, said):
+        return False
     return (
         status in (401, 403, 404)
         or BAD_KEY.search(said) is not None
@@ -107,11 +137,16 @@ def first_call_refused(status: Any, said: str) -> bool:
     )
 
 
-def refused_at_first(who: str, model: str, why: str) -> AdapterFatal:
+def refused_at_first(
+    who: str,
+    model: str,
+    why: str,
+    check: str = "the key or login, the model's name and that your account may use it",
+) -> AdapterFatal:
     """The end of the game when its first model call is refused for good."""
+    why = why.rstrip(". \n")  # the provider's own sentence may end with a stop
     return AdapterFatal(
-        f"{who} refused the first call to model {model!r}: {why}. Check the key or "
-        "login, the model's name and that your account may use it"
+        f"{who} refused the first call to model {model!r}: {why}. Check {check}"
     )
 
 
@@ -128,6 +163,22 @@ def check_key(list_models: Callable[[], Any], variable: str) -> None:
             ) from exc
 
 
+def model_missing(get_model: Callable[[], Any]) -> bool:
+    """Whether the provider, asked for one model by its name (a free call), answers
+    that it has none (404). Any other failure is no answer to that."""
+    try:
+        get_model()
+    except Exception as exc:  # the SDKs raise many error types
+        return not_found(exc)
+    return False
+
+
+def not_found(exc: Exception) -> bool:
+    """Whether a provider's error is its 404."""
+    status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    return status == 404
+
+
 #: Anthropic's words for an account with nothing left: no credit, or its own spend
 #: limit reached. It answers both with a plain 400.
 NOTHING_LEFT = re.compile(
@@ -142,6 +193,10 @@ QUOTA_CODE = re.compile(
     r"insufficient_quota|credit_balance_exhausted|organization_usage_limit_exceeded"
     r"|(?:organization|project|api_key)_spend_limit_exceeded"
 )
+
+
+#: Anthropic's code for the month's limit of the account's tier, in a 429 as well.
+TIER_LIMIT = "enforced_spend_limit_reached"
 
 
 def passes_by_itself(refusal: Any) -> bool:
@@ -166,8 +221,8 @@ def quota_used_up(
     """Whether a provider's API says that the account has nothing left: a 402 that does
     not pass by itself, a 429 with one of OpenAI's codes for it (``insufficient_quota``,
     ``credit_balance_exhausted``, ``organization_usage_limit_exceeded`` and
-    ``organization_``, ``project_`` or ``api_key_spend_limit_exceeded``) or a 400 in
-    Anthropic's words. ``quota_code``: whether that 429 can be believed. Alibaba (Qwen)
+    ``organization_``, ``project_`` or ``api_key_spend_limit_exceeded``) or Anthropic's
+    (``enforced_spend_limit_reached``), or a 400 in Anthropic's words. ``quota_code``: whether that 429 can be believed. Alibaba (Qwen)
     gives ``insufficient_quota`` and OpenAI's words for the tokens of one minute, so an
     address that is not OpenAI's own says nothing by it. Any other 429 is a rate limit,
     which passes. Gemini says a used-up day in the same words as a used-up minute, so
@@ -175,8 +230,14 @@ def quota_used_up(
     return (
         (status == 402 and not passes_by_itself(refusal))
         or (status == 429 and quota_code and QUOTA_CODE.search(said) is not None)
+        or (status == 429 and TIER_LIMIT in said)
         or (status == 400 and NOTHING_LEFT.search(said) is not None)
     )
+
+
+def _said(exc: Exception) -> str:
+    # The newer openai libraries keep the provider's code and type out of the text.
+    return f"{exc} {getattr(exc, 'code', '')} {getattr(exc, 'type', '')}"
 
 
 #: A refusal with one of these that does not end the game is a limit that passes.
@@ -191,21 +252,71 @@ def call_failed(
     status may pass, and the call is only missed. ``quota_code``: see
     :func:`quota_used_up`."""
     status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    said = _said(exc)
     refusal = getattr(exc, "response", None)
-    # The newer openai libraries keep the provider's code and type out of the text.
-    said = f"{exc} {getattr(exc, 'code', '')} {getattr(exc, 'type', '')}"
     if quota_used_up(status, said, refusal, quota_code=quota_code):
         return usage_limit("the model provider", f"HTTP {status}")
     if not answered and first_call_refused(status, said):
+        if CONVERSATION_STOPPED in said:
+            return refused_at_first(
+                "the model provider",
+                model,
+                str(exc),
+                "the provider's page about this code; the key is not the cause",
+            )
         return refused_at_first("the model provider", model, str(exc))
-    return call_missed(f"model call failed: {exc}", limited=status in LIMITED)
+    return call_missed(
+        f"model call failed: {exc}",
+        limited=status in LIMITED,
+        timed_out=no_answer_in_time(exc),
+    )
 
 
-def call_missed(text: str, *, limited: bool) -> AdapterError:
-    """The error for a call that may pass later; ``limited``: a rate limit refused it."""
+def no_answer_in_time(exc: BaseException) -> bool:
+    """Whether a call failed because the model did not answer in the time it had. The
+    providers' packages name it ``APITimeoutError`` or ``ReadTimeout``; a connection that
+    could not be made in time says nothing about the model."""
+    if getattr(exc, "status", None) == "DEADLINE_EXCEEDED":  # Google's own words
+        return True
+    named = {type(e).__name__ for e in (exc, exc.__cause__) if e is not None}
+    return not named & {"ConnectTimeout", "PoolTimeout"} and not named.isdisjoint(
+        {"APITimeoutError", "ReadTimeout", "TimeoutError"}
+    )
+
+
+def answered_late() -> AdapterError:
+    """The error for a decision whose time ran out before the model's answer."""
+    return call_missed("the model did not answer in time", timed_out=True)
+
+
+def call_missed(
+    text: str, *, limited: bool = False, timed_out: bool = False
+) -> AdapterError:
+    """The error for a call that may pass later; ``limited``: a rate limit refused it;
+    ``timed_out``: the model gave no answer in the time it had."""
     err = AdapterError(text)
     err.limited = limited
+    err.timed_out = timed_out
     return err
+
+
+#: How the error of an answer that a safeguard stopped begins (``aubg.still`` reads it).
+SAFEGUARDS = "the model's own safeguards stopped its answer"
+
+
+def safeguard_stop(details: Any = None) -> AdapterError:
+    """The error for an answer that the model's own safeguards, or its provider's
+    filter, stopped (the stop reason ``refusal``); *details*: the provider's words, or
+    its ``stop_details``."""
+    if not isinstance(details, str):
+        details = getattr(details, "category", None)
+    said = " ".join((details or "").removeprefix("API Error:").split())
+    if len(said) > 300:  # whole sentences
+        said = said[:300].rpartition(". ")[0] or said[:300]
+    said = said.removesuffix(".")
+    return AdapterError(
+        f"{SAFEGUARDS} (not the game server)" + (f": {said}" if said else "")
+    )
 
 
 @dataclass(frozen=True)
@@ -241,6 +352,21 @@ class Decision:
     # many times the call was retried. Leave None when unknown.
     first_token_s: float | None = None
     retries: int | None = None
+    #: The ``reasoning`` the model wrote in its answer, also when ``reasoning``
+    #: holds the provider's text.
+    own_reasoning: str = ""
+
+    def without_provider_reasoning(self) -> Decision:
+        """This decision with the model's own ``reasoning`` text only."""
+        if self.reasoning_kind in (None, ReasoningKind.self_report):
+            return replace(self, reasoning_compacted=None)
+        own = self.own_reasoning
+        return replace(
+            self,
+            reasoning=own,
+            reasoning_kind=ReasoningKind.self_report if own else None,
+            reasoning_compacted=None,
+        )
 
 
 class Adapter(Protocol):
@@ -252,7 +378,10 @@ class Adapter(Protocol):
     budget when it is one of the wire's budgets). An adapter that sends no effort
     has no ``effort``. ``limits_seen`` names the outcomes of a provider limit
     the adapter can see (:mod:`aubg.harness.limits`); the others are recorded
-    as not known."""
+    as not known. ``counts_every_call`` is true while the adapter's answers carry the
+    token counts of every model call it made, so the harness can say at the game's end
+    that no call is missing; leave it out when a call may go uncounted, such as one the
+    provider's library sent again by itself."""
 
     name: str
     provider: str
@@ -426,6 +555,7 @@ def decision_from_answer(
         notes=notes if isinstance(notes, str) else None,
         usage=usage,
         raw_text=raw_text,
+        own_reasoning=own_text,
     )
 
 

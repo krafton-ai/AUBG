@@ -2,15 +2,17 @@
 
 Reads each game's result with your own key and averages the games that count, so you
 can follow a model before its 10 games are in. It is not a ranking: the leaderboard
-shows the entry after its 10 games, and decides which games count.
+shows the entry after 10 counted games and AUBG's review, and decides which games count.
 
-The model comes from the run folder's usage records. No local file records the
-declared harness and reasoning effort, so games of one model under two harnesses or
-efforts (two entries on the leaderboard) are averaged together here; the note says so.
+The model is the one the start declared, else the one the run folder's usage records
+name. The declared harness and reasoning effort are not looked at (not every run folder
+has them), so games of one model under two harnesses or efforts (two entries on the
+leaderboard) are averaged together here; the note says so.
 """
 
 from __future__ import annotations
 
+import contextlib
 import sys
 from collections import Counter
 from collections.abc import Iterable, Sequence
@@ -18,17 +20,25 @@ from pathlib import Path
 from typing import Any
 
 from aubg.api import AubgClient, AubgError
-from aubg.store import RunStore, runs_root
+from aubg.store import PLAY_LOGS, RunStore, declared_model, entry_name, runs_root
 from aubg.wire.models import EndReason, Result, SessionState
 
 #: Counted games an entry needs on the leaderboard.
 ENTRY_GAMES = 10
-NOTE = "Not a ranking; the leaderboard shows the entry after 10 games."
-ENTRY_NOTE = (
-    "Harness and reasoning effort are not in the run folders: games of one model "
-    "under two of them are averaged together here, but are separate entries on the "
-    "leaderboard."
+NOTE = (
+    "Not a ranking; the leaderboard shows the entry after 10 counted games and our "
+    "review."
 )
+ENTRY_NOTE = (
+    "Harness and reasoning effort are not told apart: games of one model under two of "
+    "them are averaged together here, but are separate entries on the leaderboard."
+)
+UNKNOWN_MODEL_NOTE = (
+    "Games whose model is not recorded are averaged together and may be of different "
+    "models."
+)
+NO_NUMBERS = "no final place and kill count yet"
+NO_ACT = "ended before your agent's first act"
 #: (last place of the band, its points), as the Suites page lists them.
 PLACE_POINTS = (
     (2, 10), (4, 9), (5, 8), (7, 7), (14, 6), (20, 5), (27, 4), (33, 3), (47, 2),
@@ -70,7 +80,9 @@ def local_sessions(root: str | Path | None = None) -> list[str]:
     if not top.is_dir():
         return []
     return sorted(
-        p.name for p in top.iterdir() if p.is_dir() and _is_session_id(p.name)
+        p.name
+        for p in top.iterdir()
+        if p.is_dir() and p.name != PLAY_LOGS and _is_session_id(p.name)
     )
 
 
@@ -93,8 +105,11 @@ def pick(
     return ids
 
 
-def _model(store: RunStore) -> str | None:
-    """The model most of the game's local usage records name."""
+def game_model(store: RunStore) -> str | None:
+    """The model the game's start declared, else the one most of its local usage
+    records name."""
+    if (declared := declared_model(store)) is not None:
+        return declared
     named = Counter(
         m
         for rec in store.read_jsonl("usage.jsonl")
@@ -117,14 +132,32 @@ def _not_counted(r: Result) -> str | None:
         or not 1 <= o.placement <= 100
         or o.kills is None
     ):
-        return "no final place and kill count yet"
+        return NO_NUMBERS
     return None
 
 
+def _without_an_act(client: AubgClient, sid: str) -> bool:
+    """The session's record says exactly 0 acts, the leaderboard's own test. A record
+    that gives no count has not said 0."""
+    try:
+        view = client.session(sid)
+    except AubgError as err:
+        if err.status == 404:
+            return False
+        raise
+    return "acts_used" in view.model_fields_set and view.acts_used == 0
+
+
 def _entries(games: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The games by model, setting and environment version. Two spellings of a model that
+    the leaderboard joins are one here too, under the first one."""
     groups: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+    shown: dict[tuple[Any, ...], str | None] = {}
     for g in games:
-        key = (g.pop("model"), g.pop("setting"), g.pop("env_version"))
+        model = g.pop("model")
+        name = None if model is None else entry_name(model)
+        key = (name, g.pop("setting"), g.pop("env_version"))
+        shown.setdefault(key, model)
         groups.setdefault(key, []).append(g)
 
     def mean(rows: list[dict[str, Any]], field: str) -> float:
@@ -132,9 +165,9 @@ def _entries(games: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
 
     return [
         {
-            "model": model,
-            "setting": setting,
-            "env_version": env,
+            "model": shown[key],
+            "setting": key[1],
+            "env_version": key[2],
             "games": len(rows),
             "games_needed": ENTRY_GAMES,
             "mean_place": mean(rows, "place"),
@@ -142,8 +175,38 @@ def _entries(games: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
             "mean_points": mean(rows, "points"),
             "sessions": rows,
         }
-        for (model, setting, env), rows in groups.items()
+        for key, rows in groups.items()
     ]
+
+
+def env_moved(result: Result | None, root: str | Path | None = None) -> str | None:
+    """What to say when the newest earlier game in the same runs folder and setting was
+    played on another environment version, or None. Reads only what the folder holds."""
+    if result is None or result.env_version is None:
+        return None
+    earlier: list[tuple[float, Result]] = []
+    for path in runs_root(root).glob("*/result.json"):
+        name = path.parent.name
+        if name == result.session_id or not _is_session_id(name):
+            continue  # this game, or a folder that is no game's
+        kept = RunStore(name, root).saved_result()
+        if kept is None or kept.env_version is None or kept.setting != result.setting:
+            continue
+        # By its oldest file: ``aubg result`` writes an old game's result again.
+        with contextlib.suppress(OSError):
+            began = min(file.stat().st_mtime for file in path.parent.iterdir())
+            earlier.append((began, kept))
+    if not earlier:
+        return None
+    before = max(earlier, key=lambda game: game[0])[1]
+    if before.env_version == result.env_version:
+        return None
+    return (
+        f"The game environment changed: this game was played on version "
+        f"{result.env_version}, your game before it ({before.session_id}) on version "
+        f"{before.env_version}. The leaderboard does not mix versions. Your first game "
+        "with a model on the new one fixes the harness and effort that rank for it there."
+    )
 
 
 def own_games(
@@ -156,9 +219,15 @@ def own_games(
     apart: list[dict[str, Any]] = []
     used_here = 0
     for sid in dict.fromkeys(session_ids):
-        store = RunStore(sid, root)
+        store, saved = RunStore(sid, root), False
         try:
             r = client.result(sid)
+            why_not = _not_counted(r)
+            if why_not == NO_NUMBERS and (kept := store.saved_result()) is not None:
+                r, saved = r.model_copy(update={"outcome": kept.outcome}), True
+                why_not = _not_counted(r)
+            if why_not is None and _without_an_act(client, sid):
+                why_not = NO_ACT
         except AubgError as err:
             if err.status == 401:
                 raise  # the key itself: every other game would answer the same
@@ -171,7 +240,6 @@ def own_games(
                 why = f"could not be read ({err.code}); try again"
             apart.append({"session_id": sid, "why": why})
             continue
-        why_not = _not_counted(r)
         if not (r.rerun_eligible or r.reason is EndReason.infra_failure):
             used_here += 1
         if why_not is not None:
@@ -182,18 +250,21 @@ def own_games(
         assert place is not None and kills is not None
         counted.append(
             {
-                "model": _model(store),
+                "model": game_model(store),
                 "setting": r.setting.value,
                 "env_version": r.env_version,
                 "session_id": sid,
                 "place": place,
                 "kills": kills,
                 "points": game_points(place, kills),
+                # The server no longer has the numbers; the run folder does.
+                **({"from_saved_result": True} if saved else {}),
             }
         )
+    mixed = sum(g["model"] is None for g in counted) > 1
     return {
         "note": NOTE,
-        "entry_note": ENTRY_NOTE,
+        "entry_note": f"{ENTRY_NOTE} {UNKNOWN_MODEL_NOTE}" if mixed else ENTRY_NOTE,
         "entries": _entries(counted),
         "not_counted": apart,
         "key_games": {"left": left, "used_listed_here": used_here},

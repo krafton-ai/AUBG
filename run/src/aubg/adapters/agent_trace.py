@@ -68,6 +68,7 @@ from pathlib import Path
 from typing import Any
 
 from aubg import __version__
+from aubg.network import env_setting, proxy_secrets
 
 #: The trace folder; one file per game, named after its session.
 TRACE_DIR = Path("~/.cache/aubg/traces").expanduser()
@@ -143,7 +144,7 @@ def enabled(flag: bool | None = None) -> bool:
     (on unless it says off)."""
     if flag is not None:
         return flag
-    return os.environ.get(TRACE_ENV, "").strip().lower() not in _OFF
+    return env_setting(TRACE_ENV).strip().lower() not in _OFF
 
 
 def keep_log_enabled(flag: bool | None = None) -> bool:
@@ -151,7 +152,7 @@ def keep_log_enabled(flag: bool | None = None) -> bool:
     ``AUBG_KEEP_HARNESS_LOG`` (off unless it says on)."""
     if flag is not None:
         return flag
-    return os.environ.get(KEEP_LOG_ENV, "").strip().lower() in _ON
+    return env_setting(KEEP_LOG_ENV).strip().lower() in _ON
 
 
 def _inside(path: Path, top: Path) -> bool:
@@ -521,6 +522,8 @@ class AgentTrace:
         self._pending_dir: Path | None = None
         #: Why there is no message log, for ``kept.json`` (None: one is kept).
         self._message_log_missing: str | None = "never opened"
+        #: This part's logs were kept: an adapter closed twice has no more.
+        self._log_kept = False
         self._adapter = adapter
         self._model = model
         self._effort = effort
@@ -533,10 +536,15 @@ class AgentTrace:
         self._fd: int | None = None
         self._lock = threading.Lock()
         #: This game's login files, re-read when they change (a refreshed
-        #: login), and the participant key: no trace field may contain them.
+        #: login), the participant key and a proxy's password: no trace field may
+        #: contain them.
         self._login_files = {Path(f): -1.0 for f in login_files}
-        key = os.environ.get("AUBG_API_KEY", "")
-        self._env_values = frozenset([key] if len(key) >= 8 else []) | frozenset(redact)
+        key = env_setting("AUBG_API_KEY")
+        self._env_values = (
+            frozenset([key] if len(key) >= 8 else [])
+            | frozenset(redact)
+            | proxy_secrets()
+        )
         self._known = self._env_values
 
     def _refresh_known(self) -> None:
@@ -784,7 +792,7 @@ class AgentTrace:
         remove the pending folder. Does nothing unless :attr:`keep_log` is on; a
         game whose session never became known keeps nothing. Never stops the
         game."""
-        if not self.keep_log:
+        if not self.keep_log or (self._log_kept and self._pending_dir is None):
             return
         pending, self._pending_dir = self._pending_dir, None
         try:
@@ -819,6 +827,7 @@ class AgentTrace:
                 label = manifest["message_log"]  # an earlier part's miss stays
             manifest = {**manifest, "message_log": label}
             (dest / "kept.json").write_text(json.dumps(manifest, indent=1) + "\n")
+            self._log_kept = True
         except Exception as exc:  # noqa: BLE001 - never stop the game
             print(f"aubg: agent session log not kept: {exc}", file=sys.stderr)
         finally:

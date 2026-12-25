@@ -26,6 +26,7 @@ contact sheet of the chunk just played, so the match is one conversation.
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -47,11 +48,16 @@ from aubg.adapters.base import (
 from aubg.api import FIRST_FRAME_WAIT_S, AubgError
 from aubg.harness import zero_shot as zs
 from aubg.harness.loop import RunSummary, SampleHarness
-from aubg.media import is_jpeg, model_image
-from aubg.progress import machine_start_words, read_queued_words, report
+from aubg.media import is_jpeg, model_image, read_picture
+from aubg.progress import (
+    machine_start_words,
+    place_words,
+    read_queued_words,
+    report,
+)
 from aubg.store import RunStore
 from aubg.timing import ActTiming, SessionClock, usage_tokens
-from aubg.usage import merge_usage, write_rate_limits
+from aubg.usage import merge_usage
 from aubg.wire.models import (
     TERMINAL_STATES,
     ActReply,
@@ -199,6 +205,7 @@ def delivery_row(
 class ZeroShotHarness(SampleHarness):
     """``aubg play``'s default paused harness (``--harness-style zero-shot``)."""
 
+    one_conversation = True
     style = zs.STYLE
 
     def settings(self) -> zs.ZeroShotSettings:
@@ -238,7 +245,21 @@ class ZeroShotHarness(SampleHarness):
             return None
         wav = wav or self.client.file(obs.audio)
         name = zs.sound_name(d.obs.step + 1, obs.step)
-        (folder.parent / name).write_bytes(wav)
+        path = folder.parent / name
+        try:
+            path.write_bytes(wav)
+        except OSError as err:  # a full disk: this result names no sound
+            with contextlib.suppress(OSError):
+                path.unlink()
+            if not self._sound_lost:
+                self._sound_lost = True
+                report(
+                    "Cannot write the game's sound to %s (%s). The game goes on, and "
+                    "the agent gets no sound while it cannot.",
+                    folder,
+                    err.strerror or err,
+                )
+            return None
         self.trace.sound_file(wav, name)
         return name
 
@@ -260,7 +281,7 @@ class ZeroShotHarness(SampleHarness):
         return d.obs.decision_seconds_left - (self.clock() - d.at)
 
     def _frame_image(self, store: RunStore, obs: Observation) -> ImageInput:
-        png = self.client.file(obs.image)
+        png = read_picture(self.client.file, obs.image)
         store.save_bytes("obs", obs.image, png)
         self._frame_source = "jpeg" if is_jpeg(png) else "png"
         data, mime = model_image(png)
@@ -271,7 +292,7 @@ class ZeroShotHarness(SampleHarness):
 
     def _frames(self, store: RunStore, d: _Decision, call: ToolCall) -> ToolResult:
         def read(url: str) -> bytes:
-            data = self.client.file(url)
+            data = read_picture(self.client.file, url)
             store.save_bytes("frames", url, data)
             return data
 
@@ -281,7 +302,7 @@ class ZeroShotHarness(SampleHarness):
         af = reply.act_frames
         if not self._sheet_on() or af is None or not af.sheet:
             return None
-        sheet = self.client.file(af.sheet)
+        sheet = read_picture(self.client.file, af.sheet)
         store.save_bytes("frames", af.sheet, sheet)
         data, mime = model_image(sheet)
         return ImageInput(data, mime, zs.SHEET_LABEL)
@@ -384,6 +405,7 @@ class ZeroShotHarness(SampleHarness):
 
     def _run(self) -> RunSummary:
         sid = self.session_id = self._start()
+        self._wait_out_losses(sid)
         store = self._store(sid)
         store.mark_current()
         sc = SessionClock(self.clock)
@@ -391,18 +413,21 @@ class ZeroShotHarness(SampleHarness):
         summary = self.summary = RunSummary(session_id=sid)
         view = self.client.session(sid)
         rules = view.rules
+        self._wait_out_losses(sid, rules)
         settings = self.settings()
         system = zs.system_prompt(rules, settings, self._lessons())
         tools = zs.tool_specs(rules, settings)
         #: The last played act's frames by step (``step_frames="all"``); None
         #: until an act has played.
         self._act_frames: dict[int, str] | None = None
+        self._sound_lost = False  # said once a game
         self._frame_source = "png"  # the format of the last decision frame file
         folder = self._sound_dir()
         if folder is not None:  # a fresh folder per game: earlier games' files go
-            folder.mkdir(parents=True, exist_ok=True)
-            for old in folder.glob("*.wav"):
-                old.unlink()
+            with contextlib.suppress(OSError):  # told at the first sound it loses
+                folder.mkdir(parents=True, exist_ok=True)
+                for old in folder.glob("*.wav"):
+                    old.unlink()
         wait = min(self.cfg.observe_wait_s, rules.observation_max_wait_s)
         turns: list[Turn] = []
         ending = view.ending or view.state in TERMINAL_STATES
@@ -413,7 +438,9 @@ class ZeroShotHarness(SampleHarness):
         try:
             if ending:
                 raise _Ended
-            report("Waiting for the first frame.", phase="Waiting for the first frame.")
+            # The first wait may be long: say a place in the queue before it.
+            phase = place_words(view) or "Waiting for the first frame."
+            report("%s", phase, phase=phase)
             obs = self._await_frame(sid, min(wait, FIRST_FRAME_WAIT_S), first=True)
             report("First frame received.", phase="Preparing the next action.")
             d = _Decision(obs, self.clock())
@@ -436,7 +463,7 @@ class ZeroShotHarness(SampleHarness):
             # As on the real-time track: no turn can play any more, so end the
             # game as failed rather than miss every decision until the server
             # ends the match.
-            if not self._stays_open(sid, err, summary, summary.acts):
+            if not self._stays_open(sid, err, summary, summary.own_acts):
                 summary.errors.append(str(err))
                 summary.agent_failed = True
                 report("%s.", err, phase="Waiting for the game to end.")
@@ -444,33 +471,42 @@ class ZeroShotHarness(SampleHarness):
                 if not self._game_over(sid):
                     try:
                         self.client.end(sid)  # the end's usage follows the result
-                    except AubgError:
-                        pass  # it ended by itself meanwhile: its result says how
+                    except AubgError as end_err:
+                        if end_err.network_lost:
+                            raise  # still open, as far as anyone here knows
+                        # it ended by itself meanwhile: its result says how
                     self._wait_for_end(sid, wait)
         except TimeoutError as err:
             summary.errors.append(str(err))
 
         if summary.gave_up is None:
             report("Waiting for the result.", phase="Waiting for the result.")
-            summary.result = self._result(sid, required=ending)
+            try:
+                summary.result = self._result(sid, required=ending)
+            except BaseException as err:
+                with contextlib.suppress(OSError):
+                    self._keep_late(store, d)
+                self._result_unread(sid, store, summary, err)
+                raise
         if summary.result is not None:
-            store.write_json("result.json", summary.result.model_dump(mode="json"))
-            if d is not None:
-                # An agent that reports usage only when its turn ends
-                # (antigravity) hands over what no act carried.
-                late = getattr(self.adapter, "unreported_usage", None)
-                if callable(late):
-                    d.usage = merge_usage(d.usage, late())
-                self._unsend(store, d)
+            store.save_result(summary.result)
+            self._keep_late(store, d)
             # Only once the game has ended: an end sent while it still closes
             # would be the participant's end of a game that ended by itself.
             self._end_with_usage(sid, store)
-        total = self.ledger.total()
-        if total is not None:
-            store.write_json("usage_total.json", total.model_dump(exclude_none=True))
-        write_rate_limits(store, self.adapter)
-        self.say_model_notes(summary)
+        self._keep_end(store, summary)
         return summary
+
+    def _keep_late(self, store: RunStore, d: _Decision | None) -> None:
+        """Keep the usage of the calls no act carried when the game ended."""
+        if d is None:
+            return
+        # An agent that reports usage only when its turn ends (antigravity) hands
+        # over what no act carried.
+        late = getattr(self.adapter, "unreported_usage", None)
+        if callable(late):
+            d.usage = merge_usage(d.usage, late())
+        self._unsend(store, d)
 
     def _play_decision(
         self,
@@ -522,11 +558,12 @@ class ZeroShotHarness(SampleHarness):
             d.rounds += 1
             # Each provider response is priced before combining tool-only turns
             # with the eventual act. Missing usage remains an unpriced call.
+            self._count_answer(turn.usage)
             usage = turn.usage or Usage(calls=1, model=self.adapter.model)
             if self.cfg.prices is not None:
                 usage = self.cfg.prices.price(usage)
             d.usage = merge_usage(d.usage, usage)
-            if turn.reasoning:
+            if turn.reasoning and self.cfg.provider_reasoning:
                 d.summaries.append(turn.reasoning)
             turns.append(turn.assistant)
             self._turn_answered(turn)
@@ -637,7 +674,7 @@ class ZeroShotHarness(SampleHarness):
             # A lost reply can hide an applied act. Use the session check we
             # already make here to avoid sending that act's usage twice.
             try:
-                view = self.client.session(sid)
+                view = None if err.network_lost else self.client.session(sid)
             except AubgError:
                 view = None
             if err.status == 0 or err.status >= 500:

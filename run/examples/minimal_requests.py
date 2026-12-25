@@ -1,11 +1,27 @@
 """A minimal AUBG player using plain HTTP calls (httpx only, no aubg package).
 
-It walks forward until the match ends. Replace ``decide`` with your model and
+It plays one whole Synchronous game, which uses one of your key's ten games, and walks
+forward until the match ends. Replace ``check_model`` and ``decide`` with your model and
 ``AGENT`` with its name and your harness's.
 
     AUBG_BASE_URL="<base URL given with your key>" AUBG_API_KEY=... python minimal_requests.py
 
 Use the base URL exactly as given, path included; it ends in ``/v0``.
+
+Before you build on it:
+
+- Call your model once before you ask for a game (``check_model``). A wrong model key
+  then costs no game.
+- When your program fails in a game, do not end the game (``POST /end``): it would count
+  as played. Start the program again within about 25 minutes: the server answers the
+  start with the open game, and the program goes on in it. This holds for a Synchronous
+  game. An Asynchronous game does not wait.
+- When you play your games in a loop, stop it after a game without an act, and find the
+  cause first. This program ends with an error then.
+- Never send a system shortcut: Alt with Tab, Escape, Space or F4, Control with Escape,
+  or a Windows or menu key. The server refuses the first one. The second one in the same
+  game ends the game and revokes your key, and your other games are lost with it.
+  ``system_shortcut`` finds them, so that they are not sent.
 """
 
 from __future__ import annotations
@@ -15,6 +31,7 @@ import json
 import os
 import time
 import uuid
+from pathlib import Path
 from urllib.parse import urljoin
 
 import httpx
@@ -105,7 +122,7 @@ def call(
         except httpx.TransportError:
             time.sleep(2**attempt)
             continue
-        if r.status_code == 503 and code_of(r) == "maintenance":
+        if r.status_code == 503 and field(r, "code") == "maintenance":
             raise SystemExit(f"maintenance: {scrub(r.json().get('detail'))}")
         if r.status_code in RETRY:
             time.sleep(float(r.headers.get("Retry-After", 2**attempt)))
@@ -114,25 +131,131 @@ def call(
     raise RuntimeError("API request kept failing")
 
 
-def code_of(r: httpx.Response) -> str | None:
-    """The error code of an answer, or None when it has none."""
+def field(r: httpx.Response, name: str) -> object:
+    """One field of an answer's JSON object, or None when it has none."""
     try:
         body = r.json()
     except ValueError:
         return None
-    return body.get("code") if isinstance(body, dict) else None
+    return body.get(name) if isinstance(body, dict) else None
 
 
-# The public server refuses a start that names no model and harness (422).
+def reason(r: httpx.Response) -> str:
+    """The status, code and words of a refusal, without the key."""
+    return f"{r.status_code} {scrub(field(r, 'code'))}: {scrub(field(r, 'detail'))}"
+
+
+def accepted(r: httpx.Response) -> httpx.Response:
+    """The answer, or the end of the program with the server's reason: a refused
+    read (a revoked key, say) is refused again however often it is sent."""
+    if r.status_code >= 400:
+        raise SystemExit(f"refused: {reason(r)}")
+    return r
+
+
+# The public server refuses a start that names no model and harness (422). Add
+# "reasoning_budget" (such as "high") when your model has an effort setting.
 AGENT = {"model": "example", "harness": "minimal"}
 
+# For the cost of your games (docs/costs.md): the exact model that you call and who bills
+# it, such as {"provider": "openai", "model": "...", "billing": "api"}. When this is
+# filled in, each act takes along the token counts of the calls before it. ``decide`` adds
+# one entry to CALLS for each call, such as {"input_tokens": 9000, "output_tokens": 700},
+# or {} when the call gave no counts. Never estimate them.
+BILLED: dict = {}
+CALLS: list[dict] = []
 
-def decide(png: bytes, rules: dict) -> tuple[str, list[dict]]:
-    """Your model goes here. Return (reasoning, chunk)."""
+
+def keep_calls(sid: str, act: str = "") -> None:
+    """Keep the counts that no act took yet in a file, for the case that this program
+    stops and is started again in the same folder. ``act`` is the act on its way with
+    them: whether the server has it is not known until it answers."""
+    kept = Path(f"aubg-calls-{sid}.json")
+    try:
+        if BILLED and CALLS:
+            new = kept.with_suffix(".new")  # a stop while it writes keeps the old one
+            new.write_text(json.dumps({"calls": CALLS, "act": act}), "utf-8")
+            new.replace(kept)
+        else:
+            kept.unlink(missing_ok=True)
+    except OSError as err:  # a full disk, say: the game is worth more than its cost
+        print(f"the token counts are not kept: {err}")
+
+
+def kept_calls(sid: str) -> None:
+    """Take up the counts of a program that stopped. Its last act goes out again first:
+    the server plays the identical body once, and its counts must not count twice."""
+    kept = Path(f"aubg-calls-{sid}.json")
+    if not BILLED or not kept.is_file():
+        return
+    try:
+        last = json.loads(kept.read_text("utf-8"))
+    except (OSError, ValueError):
+        CALLS[:] = [{}]  # at least one call is not known: the cost shows as partial
+        return
+    if not last["act"] or send_act(sid, last["act"].encode()).status_code != 200:
+        CALLS[:] = last["calls"]
+    keep_calls(sid)
+
+
+def send_act(sid: str, body: bytes) -> httpx.Response:
+    while True:
+        r = call("POST", f"sessions/{sid}/act", body=body)
+        if r.status_code != 202:
+            return r  # 202: still playing; resend the identical body
+
+
+def usage() -> dict:
+    """The sum of CALLS. The board shows a cost that lacks a call as partial."""
+    counted = [c for c in CALLS if c]
+    total = {**BILLED, "calls": len(CALLS)}
+    for name in counted[0] if counted else ():
+        if all(name in c for c in counted):
+            total[name] = sum(c[name] for c in counted)
+    if len(counted) < len(CALLS):
+        words = f"{len(counted)} of {len(CALLS)} model calls reported usage"
+        total["price_source"] = words
+    return total
+
+
+# What the server refuses as system input: these key names in any letter case, and one
+# of these modifiers held in the same step as one of these keys.
+SYSTEM_KEYS = set(
+    "leftmeta rightmeta leftwin rightwin lwin rwin win windows meta super apps".split()
+)
+SHORTCUTS = [
+    ({"LeftAlt", "RightAlt"}, {"Tab", "Escape", "Space", "F4"}),
+    ({"LeftControl", "RightControl"}, {"Escape"}),
+]
+
+
+def system_shortcut(chunk: object) -> str:
+    """The system key or shortcut that a step of ``chunk`` holds, or ""."""
+    for step in chunk if isinstance(chunk, list) else []:
+        keys = step.get("keys") if isinstance(step, dict) else None
+        held = {k for k in keys if isinstance(k, str)} if isinstance(keys, list) else ()
+        for name in held:
+            if name.casefold() in SYSTEM_KEYS:
+                return name
+        for modifiers, others in SHORTCUTS:
+            if modifiers.intersection(held) and others.intersection(held):
+                return "+".join(sorted((modifiers | others).intersection(held)))
+    return ""
+
+
+def check_model() -> None:
+    """Call your model here once, with a short text, and let the error through when it
+    does not answer: no game has been asked for yet."""
+
+
+def decide(png: bytes, rules: dict, refused: str) -> tuple[str, list[dict]]:
+    """Your model goes here. Return (reasoning, chunk). ``refused`` says why the last
+    act was not played, or is empty: show it to your model, or it repeats the mistake."""
     return "walk forward", [{"keys": ["w"], "repeat": 20}]
 
 
 def main() -> None:
+    check_model()
     token = f"example-{uuid.uuid4().hex}"
     r = call(
         "POST",
@@ -141,32 +264,86 @@ def main() -> None:
             {"label": "example + minimal", "client_token": token, "agent": AGENT}
         ).encode(),
     )
-    sid = r.json()["session_id"]  # 202 new, 200 same token, 409 the open session
-    rules = call("GET", f"sessions/{sid}").json()["rules"]
+    # 202 a new game, 200 the same token again, 409 the game that is still open: go on
+    # in it. Any other answer opened no game.
+    sid = field(r, "session_id")
+    if not sid:
+        raise SystemExit(f"start refused: {reason(r)}")
+    began = r.status_code == 202  # not a game that was open already
+    rules = accepted(call("GET", f"sessions/{sid}")).json()["rules"]
     print("session", scrub(sid))
+    kept_calls(sid)
 
+    played = 0  # acts of your model in this run
+    idle = 0  # pictures in a row without one
+    shown = refused = ""  # the last picture's obs_id, and why the last act was refused
+    tries = 0  # refused acts for this picture
     while True:
-        obs = call("GET", f"sessions/{sid}/observation", wait=60).json()
+        obs = accepted(call("GET", f"sessions/{sid}/observation", wait=60)).json()
         if obs.get("done"):
             break
         if not obs.get("obs_id"):
             continue  # still queued or starting
-        png = call("GET", obs["image"]).content
-        reasoning, chunk = decide(png, rules)
-        body = json.dumps(
-            {"obs_id": obs["obs_id"], "reasoning": reasoning, "chunk": chunk}
-        ).encode()
-        while True:
-            r = call("POST", f"sessions/{sid}/act", body=body)
-            if r.status_code != 202:
-                break  # 202: still playing; resend the identical body
+        if obs["obs_id"] != shown:
+            shown, tries = obs["obs_id"], 0
+        if tries < 3:
+            png = call("GET", obs["image"]).content
+            try:
+                reasoning, chunk = decide(png, rules, refused)
+            finally:
+                keep_calls(sid)
+        elif idle >= rules["max_misses_in_row"]:
+            raise SystemExit(f"no act was accepted for {idle + 1} pictures: {refused}")
+        else:  # do not ask the model for ever: the shortest act, without input
+            reasoning = "three acts were refused; no input"
+            chunk = [{"repeat": rules["steps_per_act"][0]}]
+        shortcut = system_shortcut(chunk)
+        if shortcut:
+            tries += 1
+            refused = f"{shortcut} is a system key or shortcut: never use it"
+            print("not sent:", refused)
+            continue
+        act = {"obs_id": obs["obs_id"], "reasoning": reasoning, "chunk": chunk}
+        if BILLED:  # calls without a count wait for the next act, or for the end
+            act["usage"] = usage() if any(CALLS) else {"calls": 0}
+        body = json.dumps(act)
+        if any(CALLS):
+            keep_calls(sid, body)
+        r = send_act(sid, body.encode())
         if r.status_code == 200:
+            if any(CALLS):  # a refused act does not count, so its calls stay
+                CALLS.clear()
+                keep_calls(sid)
+            if tries < 3:
+                played, idle, refused = played + 1, 0, ""
+            else:
+                idle += 1
             if r.json().get("done"):
                 break
-        else:
-            print("refused:", r.status_code, scrub(r.json().get("detail")))
+            continue
+        tries += 1
+        keep_calls(sid)
+        # A refused key or a lost game does not come back, and neither does a server
+        # that refuses the act without input: stop and say why.
+        if r.status_code in (401, 403, 404) or tries > 4:
+            accepted(r)
+        refused = reason(r)
+        print("refused:", refused)
 
     print(scrub(json.dumps(call("GET", f"sessions/{sid}/result").json(), indent=2)))
+    # The calls that no act took along, or that there are none; the game is over already.
+    # A run that went on in an open game may not know every call, and claims nothing.
+    if BILLED and (CALLS or began):
+        call(
+            "POST", f"sessions/{sid}/end", body=json.dumps({"usage": usage()}).encode()
+        )
+        CALLS.clear()
+        keep_calls(sid)
+    if not played:  # this also ends a loop around main()
+        raise SystemExit(
+            "no act of your model was played in this run: find the cause before you "
+            "start the next game"
+        )
 
 
 def scrub(value: object) -> str:

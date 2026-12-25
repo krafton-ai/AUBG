@@ -18,7 +18,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import os
 import time
 from typing import Any
 
@@ -40,10 +39,16 @@ from aubg.adapters.base import (
     count_images,
     decision_from_answer,
     extract_json_object,
+    not_found,
     parse_arguments,
+    safeguard_stop,
 )
 from aubg.extra import install_hint
+from aubg.network import env_setting
 from aubg.wire.models import ReasoningKind, Usage
+
+#: The efforts of the Messages API, lowest first.
+LEVELS = ("low", "medium", "high", "xhigh", "max")
 
 
 class AnthropicAdapter:
@@ -65,6 +70,8 @@ class AnthropicAdapter:
     ) -> None:
         self.model = model
         self._effort = effort
+        #: ``aubg doctor`` without ``--effort``: any effort of the model will do.
+        self.any_effort = False
         self._max_tokens = max_tokens
         #: What stood before each thinking block that is still sent back (a digest),
         #: and before the answer to the newest request.
@@ -76,7 +83,7 @@ class AnthropicAdapter:
             except ImportError as exc:
                 raise AdapterError(install_hint("anthropic")) from exc
             client = anthropic.Anthropic(
-                api_key=api_key or os.environ.get("ANTHROPIC_API_KEY")
+                api_key=api_key or env_setting("ANTHROPIC_API_KEY") or None
             )
             # The SDK builds a client without any credential and fails at each call.
             if not any(
@@ -86,6 +93,7 @@ class AnthropicAdapter:
                 raise AdapterError("no model key: set ANTHROPIC_API_KEY")
         self._client = client
         self._answered = False  # whether the provider answered a model call yet
+        self._no_model = False  # whether it said that it has no model of this name
 
     def preflight(self) -> None:
         """Before a game is requested: refuse a key the provider refuses."""
@@ -95,6 +103,43 @@ class AnthropicAdapter:
             ),
             "ANTHROPIC_API_KEY",
         )
+        self._check_model()
+
+    def _check_model(self) -> None:
+        """Before a game is requested: refuse a model or an effort that this adapter's
+        calls would be refused for, by what the provider says the model can do. No
+        answer, or an endpoint that says nothing about it, stops nothing."""
+        if self.model == self.name:
+            return  # ``aubg doctor`` without ``--model``
+        try:
+            info = self._client.with_options(max_retries=0).models.retrieve(
+                self.model, timeout=KEY_CHECK_S
+            )
+            can = info.model_dump()["capabilities"]
+            adaptive = can["thinking"]["types"]["adaptive"]["supported"]
+            levels = {
+                name: level["supported"]
+                for name, level in can["effort"].items()
+                if isinstance(level, dict)
+            }
+        except Exception as exc:  # the SDK raises many error types
+            self._no_model = not_found(exc)
+            return
+        if adaptive is False:
+            raise AdapterError(
+                f"model {self.model!r} has no adaptive thinking, which this adapter "
+                "asks for in every call. Pick a newer model"
+            )
+        if levels.get(self._effort or "") is False and not self.any_effort:
+            has = ", ".join(name for name in LEVELS if levels.get(name)) or "none"
+            raise AdapterError(
+                f"model {self.model!r} has no effort {self._effort!r}. It has: {has}"
+            )
+
+    def model_missing(self) -> bool:
+        """For ``aubg doctor``: whether the provider has no model of this name, by its
+        answer to :meth:`preflight`."""
+        return self._no_model
 
     @property
     def effort(self) -> str | None:
@@ -135,7 +180,7 @@ class AnthropicAdapter:
         wall = time.monotonic() - t0
         self._answered = True
         if getattr(resp, "stop_reason", None) == "refusal":
-            raise AdapterError("the model declined this request")
+            raise safeguard_stop(getattr(resp, "stop_details", None))
 
         thoughts: list[str] = []
         texts: list[str] = []
@@ -285,7 +330,7 @@ class AnthropicAdapter:
         self._answered = True
         stop = getattr(resp, "stop_reason", None)
         if stop == "refusal":
-            raise AdapterError("the model declined this request")
+            raise safeguard_stop(getattr(resp, "stop_details", None))
         if stop == "max_tokens":
             # A tool call cut off at the token limit holds a partial input.
             raise AdapterError("the model's answer hit max_tokens")

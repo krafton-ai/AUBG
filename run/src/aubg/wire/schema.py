@@ -31,6 +31,12 @@ def json_schema() -> dict[str, Any]:
         [(m, "validation") for m in (*ALL_MODELS, *STREAM_MODELS)],
         ref_template="#/$defs/{model}",
     )
+    defs = top.get("$defs", {})
+    for model in STREAM_MODELS:
+        # The models default ``type``; on the wire a message without it is not read.
+        required = defs[model.__name__].setdefault("required", [])
+        if "type" not in required:
+            required.insert(0, "type")
     return {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "$id": SCHEMA_ID,
@@ -38,7 +44,7 @@ def json_schema() -> dict[str, Any]:
         "description": f"AUBG participant wire schema {WIRE_VERSION}, action space "
         f"{ACTION_SPACE}. Response objects may carry extra fields; request objects "
         "may not.",
-        "$defs": top.get("$defs", {}),
+        "$defs": defs,
     }
 
 

@@ -78,7 +78,10 @@ class CertificateAuthority:
 
     def __init__(self, root: Path) -> None:
         if x509 is None:
-            raise AdapterError("agent TLS isolation requires ./run[isolation]")
+            raise AdapterError(
+                "AUBG_AGENT_ISOLATION=required needs the client's `isolation` extra: "
+                'install it from the client\'s folder with `pip install -e "run[isolation]"`'
+            )
         # The game directory itself is created by the trusted adapter; never
         # reuse a previous game's CA directory or follow a planted symlink.
         if root.is_symlink() or not root.is_dir():

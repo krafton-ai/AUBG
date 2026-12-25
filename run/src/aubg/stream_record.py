@@ -19,7 +19,9 @@ every few seconds, and goes on with it when the game is played on by a new comma
                        10 seconds in which an open connection brought nothing
 ``longest_away_s``     the longest of these
 ``oldest_picture_s``   the oldest that the newest picture ever was: the time since
-                       it came, and how late the line was then
+                       it came, and how late the line was then. Without the
+                       time from the last picture to the server's end
+``end_wait_s``         that time, or until the client stopped; null before
 ``pictures``           pictures received
 ``drops``              the first losses: when, for how long, why
 ``started_at``         the first try, and ``updated_at`` the last write (UTC)
@@ -89,6 +91,7 @@ class StreamRecord:
         self._away: tuple[float, dict[str, Any] | None] | None = None
         #: When the newest picture came and how late the line was then.
         self._picture: tuple[float, float] | None = None
+        self._end_wait: float | None = None
         #: The least (our clock - the server's) of any ping: a ping on an empty line.
         self._floor_ms: float | None = None
         self._late_s = 0.0
@@ -228,7 +231,11 @@ class StreamRecord:
 
     def finish(self, state: str, code: str | None = None) -> None:
         """The client stops, for the reason *state* and *code* give."""
-        self._seconds["oldest_picture_s"] = self._oldest(self.now())
+        now = self.now()
+        if self._picture is not None:
+            self._end_wait = now - self._picture[0]
+        if state != "ended":  # a match that is over sends no more pictures
+            self._seconds["oldest_picture_s"] = self._oldest(now)
         self._picture = None
         if state != "ended":  # after the end, a slow goodbye is no loss
             self._settle()
@@ -259,6 +266,9 @@ class StreamRecord:
             "away_s": round(self._seconds["away_s"] + running, 3),
             "longest_away_s": round(max(self._seconds["longest_away_s"], running), 3),
             "oldest_picture_s": round(self._oldest(now), 3),
+            "end_wait_s": (
+                None if self._end_wait is None else round(self._end_wait, 3)
+            ),
             "drops": drops,
             "started_at": _utc(self._started),
             "updated_at": _utc(self._wall()),

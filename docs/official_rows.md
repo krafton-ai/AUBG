@@ -33,7 +33,7 @@ Code and Antigravity update themselves, so your version can be newer.
 ```bash
 export AUBG_BASE_URL="<base URL given with your key>"   # ends in /v0
 export AUBG_API_KEY="<your participant key>"
-export AUBG_AGENT_ISOLATION=required   # Linux; needs the "isolation" extra
+export AUBG_AGENT_ISOLATION=required   # Linux; needs the "isolation" extra; claude-code also socat
 aubg play --adapter claude-code --model claude-opus-5-5 --effort max \
   --step-frames all --label "claude-opus-5-5 + claude code (max)"
 ```

@@ -19,6 +19,15 @@ Retry rules (wire 0.1):
   half a minute. A session that has started keeps the ``max_retries`` budget, and so
   does a session after :meth:`AubgClient.leave_queue_wait` (a crash end's own
   requests);
+* the calls of a game named with :meth:`AubgClient.wait_out_losses` (the harness names
+  the Synchronous game it plays) are retried on the same failures for as long as the
+  server still holds the game, not ``max_retries`` times: a lost network must not end
+  a game that waits. An act is sent again with the same bytes. A 429, 502, 503 or 504
+  is waited out as long, also when the session view answers: the game's machine may not
+  be ready for a while, and the game goes on waiting. If the view still answers when
+  that time is over, the failure is raised as the server's own, not as a lost network.
+  An answer from elsewhere (:func:`_foreign`) to this call alone, while the view
+  answers, is raised after ``max_retries`` tries and one more;
 * a 202 to an act is answered by resending the byte-identical body; the server
   applies an act once per (obs_id, body), so this never acts twice;
 * 400/401/403/404/409/422 are never retried; they raise :class:`AubgError`
@@ -50,7 +59,17 @@ import httpx
 from pydantic import BaseModel
 
 from aubg import __version__
+from aubg.act import ActValidationError, check_system_input
+from aubg.network import (
+    SOCKS_HINT,
+    certificate_hint,
+    check_proxies,
+    direct_mounts,
+    is_loopback_host,
+    tls_context,
+)
 from aubg.progress import report
+from aubg.public_names import public_agent, public_usage
 from aubg.wire.models import (
     ActPending,
     ActReply,
@@ -74,6 +93,7 @@ from aubg.wire.models import (
     SessionView,
     Setting,
     StepFramesChoice,
+    StepInput,
     Track,
     Usage,
     parse_observation,
@@ -83,7 +103,14 @@ from aubg.wire.version import WIRE_VERSION, WIRE_VERSION_HEADER, at_least
 if TYPE_CHECKING:
     from aubg.realtime import RealtimeClient
 
-RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+#: A game's page on the public site.
+GAME_PAGE = "https://aubg.krafton.ai/game/?id={}"
+
+#: A call refused before it was read, only for now: never a reason to end a game.
+TOO_MANY = 429
+RETRY_STATUSES = frozenset({TOO_MANY, 500, 502, 503, 504})
+#: How long one try of ``GET /me`` waits for its answer.
+ME_TIMEOUT_S = 20.0
 #: The 503 that is never retried: the server is in maintenance (``Me.maintenance``).
 MAINTENANCE = "maintenance"
 #: How long a start keeps trying while the server answers that the participant's game
@@ -107,14 +134,27 @@ FIRST_FRAME_WAIT_S = 25.0
 #: silent; one that breaks sooner failed for another reason.
 SILENT_CUT_S = 10.0
 #: The answers a queued session waits out (with connection errors): the gateway or
-#: the server behind it is not answering.
+#: the server behind it is not answering. A running game waits out :data:`TOO_MANY` too.
 GATEWAY_STATUSES = frozenset({502, 503, 504})
+#: The longest pause between two tries of a running game's call: the decision that
+#: waits for it has a time limit.
+LOSS_RETRY_S = 10.0
+#: The shortest pause between two tries while a game waits, also after an answer with
+#: ``Retry-After: 0``: those tries go on for up to half an hour.
+WAIT_RETRY_MIN_S = 1.0
+#: How long an act of a running game asks the server to hold its call, and how much
+#: longer than asked any call of that game waits for an answer.
+SILENT_ANSWER_S = 30.0
 logger = logging.getLogger(__name__)
+
+#: A 403 without a ``code`` is not the API's own answer: a firewall or a proxy in
+#: between refused the request, and the API never saw it.
+REFUSED_ON_THE_WAY = "refused_on_the_way"
 
 _FALLBACK_CODES = {
     400: "bad_request",
     401: "key_invalid",
-    403: "quota_exhausted",
+    403: REFUSED_ON_THE_WAY,
     404: "not_found",
     409: "conflict",
     422: "invalid_act",
@@ -140,24 +180,16 @@ BASE_URL_HINT = (
     "that came with your key, path included: https://<host>/api/bench/v0."
 )
 
-#: Printed when no try got past a certificate check: usually a company network that
-#: puts its own certificate in place of the server's.
-CERTIFICATE_HINT = (
-    "The server's certificate could not be checked. If your network replaces "
-    "certificates (many company networks do), set SSL_CERT_FILE to a PEM file "
-    "with the public root certificates and your company's: copy the file that "
-    "`python -m certifi` names and add your company's to the copy."
-)
-SOCKS_HINT = (
-    "your proxy setting (such as ALL_PROXY) names a SOCKS proxy, which needs one more "
-    'package: pip install "httpx[socks]" (for an Asynchronous game also '
-    '"python-socks[asyncio]")'
-)
 
-
-def new_http(**kw: Any) -> httpx.Client:
-    """An ``httpx.Client``; a SOCKS proxy without its package is a ``ValueError``
-    with the install line, not an import error from inside httpx."""
+def new_http(url: str | None = None, **kw: Any) -> httpx.Client:
+    """An ``httpx.Client`` for requests to *url*, which use no proxy when it is on
+    this machine. A SOCKS proxy without its package, a proxy address or a
+    certificate file that cannot be used is a ``ValueError`` that says what to change,
+    not an error from inside httpx, which may repeat a proxy's password."""
+    if kw.get("transport") is None:
+        check_proxies()
+        kw.setdefault("verify", tls_context())
+        kw.setdefault("mounts", direct_mounts(url))
     try:
         return httpx.Client(**kw)
     except ImportError:
@@ -167,15 +199,21 @@ def new_http(**kw: Any) -> httpx.Client:
 class AubgError(Exception):
     """An error answer from the API, or a transport failure after retries.
 
-    ``status`` is the HTTP status (0 for a transport failure), ``code`` the
-    wire ``ErrorCode`` (or a fallback derived from the status), ``detail`` the
-    server's public wording, ``body`` the parsed error body and ``retry_after``
-    the ``Retry-After`` header in seconds (None without one).
+    ``status`` is the HTTP status (0 for a transport failure, and for an answer to a
+    waiting game's call that the server did not write), ``code`` the wire
+    ``ErrorCode`` (or a fallback derived from the status), ``detail`` the server's
+    public wording, ``body`` the parsed error body and ``retry_after`` the
+    ``Retry-After`` header in seconds (None without one).
     ``queue_wait_timeout`` is True when a queued session's request gave up after
-    :data:`QUEUED_OUTAGE_BUDGET_S` without an answer.
+    :data:`QUEUED_OUTAGE_BUDGET_S` without an answer. ``network_lost`` is True when
+    the last try got no answer at all, or when a running game's call gave up after its
+    whole wait (:meth:`AubgClient.wait_out_losses`): it says nothing about the game.
     """
 
     queue_wait_timeout: bool = False
+    network_lost: bool = False
+    #: True for an answer that the server did not write (:func:`_foreign`).
+    foreign: bool = False
     #: One sentence on what to do next, printed with the error.
     hint: str | None = None
 
@@ -193,6 +231,11 @@ class AubgError(Exception):
         self.detail = detail
         self.body = body or {}
         self.retry_after = retry_after
+
+    def adding(self, said: str) -> AubgError:
+        """The same error with one more sentence in its detail."""
+        detail = f"{self.detail}. {said}"
+        return AubgError(self.status, self.code, detail, self.body, self.retry_after)
 
     @classmethod
     def from_response(cls, resp: httpx.Response) -> AubgError:
@@ -213,6 +256,13 @@ class AubgError(Exception):
         code = body.get("code")
         if not isinstance(code, str) or not code:
             code = _FALLBACK_CODES.get(resp.status_code, f"http_{resp.status_code}")
+            if code == REFUSED_ON_THE_WAY:
+                detail = (
+                    "the request was refused on the way: this answer did not come from "
+                    "the AUBG API. The cause may be a text in the request, too many "
+                    "calls with your key within a few minutes, or a proxy or firewall "
+                    "of your network"
+                )
         retry_after: float | None = None
         try:
             retry_after = float(resp.headers.get("Retry-After", ""))
@@ -251,7 +301,7 @@ class AubgError(Exception):
         if self.code == "key_invalid":
             out["hint"] = KEY_INVALID_HINT
         if self.status == 0 and "CERTIFICATE_VERIFY_FAILED" in self.detail:
-            out["hint"] = CERTIFICATE_HINT
+            out["hint"] = certificate_hint(self.detail)
         if self.hint:
             out["hint"] = self.hint
         if self.security_event_id:
@@ -295,21 +345,10 @@ def _origin(url: str) -> tuple[str, str, int | None]:
     return u.scheme, host, port
 
 
-def _is_loopback_host(host: str) -> bool:
-    """Whether *host* (a wire host from :func:`_origin`) is this machine:
-    ``localhost`` or a loopback address (all of 127.0.0.0/8, or ``::1``)."""
-    if host == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
-
-
 def _refuse_clear_text(scheme: str, host: str) -> None:
     """Raise ValueError for a base URL that would send the key over a network in
     clear text: plain ``http`` or ``ws`` to a host that is not this machine."""
-    if scheme in ("http", "ws") and not _is_loopback_host(host):
+    if scheme in ("http", "ws") and not is_loopback_host(host):
         raise ValueError(
             "base_url must use https unless its host is this machine "
             "(localhost, 127.0.0.0/8 or ::1): use https://<host>/v0 "
@@ -371,21 +410,61 @@ def is_waking(err: AubgError) -> bool:
     return err.status == 503 and err.body.get("waking") is True
 
 
+def may_have_started(err: AubgError) -> bool:
+    """A failed start whose answer may be what was lost, so a game may be open. A
+    refusal that the server names, such as ``maintenance``, opened none."""
+    if is_waking(err) or err.code in (MAINTENANCE, "region_unavailable"):
+        return False
+    return err.status == 0 or err.status >= 500
+
+
 def _is_gateway_error(exc: Exception | None) -> bool:
     """No answer from the server: a connection error, or a 502/503/504 that is not
     ``maintenance`` (raised before this is asked) or ``waking``."""
     if isinstance(exc, httpx.TransportError):
         return True
-    return (
-        isinstance(exc, AubgError)
-        and exc.status in GATEWAY_STATUSES
-        and not is_waking(exc)
+    return isinstance(exc, AubgError) and (
+        exc.foreign or (exc.status in GATEWAY_STATUSES and not is_waking(exc))
     )
 
 
+def _foreign(resp: httpx.Response) -> bool:
+    """Whether *resp* is not the API's: a page of a company proxy or of a sign-in, a
+    redirect. The API answers every call but a file's with a JSON object, and never
+    with a web page. A refusal (401 or 403) stays a refusal."""
+    if resp.status_code in (401, 403):
+        return False
+    if "text/html" in resp.headers.get("Content-Type", "").lower():
+        return True
+    if resp.status_code == 200 and "/files/" in resp.request.url.path:
+        return False
+    try:
+        return not isinstance(resp.json(), dict)
+    except ValueError:
+        return True
+
+
+def _foreign_error(status: int) -> AubgError:
+    """The error for an answer that is not the server's. Its *status* goes into the
+    words alone: a 400 or 409 of a proxy is no refusal of the server's."""
+    err = AubgError(
+        0,
+        "bad_response",
+        f"HTTP {status}: this is not an answer the server gives: something on the "
+        "way, such as a company proxy, may have written it",
+    )
+    err.foreign = True
+    return err
+
+
 def _failure_words(exc: Exception | None) -> str:
+    if isinstance(exc, AubgError) and exc.foreign:
+        number = re.match(r"HTTP \d+", exc.detail)
+        return f"{number[0] if number else 'an answer'}, not from the server"
     if isinstance(exc, AubgError):
         return f"HTTP {exc.status}"
+    if isinstance(exc, httpx.ReadTimeout):
+        return "no answer in time"
     return "connection failed"
 
 
@@ -439,10 +518,57 @@ def _queue_wait_timeout(
     return err
 
 
+def _refuse_system_input(chunk: list[StepInput]) -> None:
+    """Raise what the server would answer to an act with a system key or shortcut,
+    so that a caller that handles the server's refusal handles this one too."""
+    try:
+        check_system_input(chunk)
+    except ActValidationError as err:
+        detail = f"{err.detail} (this act was not sent)"
+        raise AubgError(422, err.code.value, detail) from None
+
+
 def encode_act(req: ActRequest) -> bytes:
     """The exact bytes sent for an act; deterministic for one request."""
+    if (usage := public_usage(req.usage)) is not req.usage:
+        req = req.model_copy(update={"usage": usage})
     payload = req.model_dump(mode="json", exclude_none=True)
     return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+def without_reasoning(content: bytes) -> bytes | None:
+    """The same act with no reasoning text; None when it has none."""
+    act = json.loads(content)
+    if not (act.get("reasoning") or act.get("reasoning_compacted")):
+        return None
+    for name in ("reasoning_kind", "reasoning_compacted"):
+        act.pop(name, None)
+    act["reasoning"] = ""
+    return json.dumps(act, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+def bare_crash(crash: CrashReport) -> CrashReport:
+    """The report without its text, but with the server answer the message starts
+    with (``503 unavailable``): a game is given back for that answer."""
+    answer = re.match(r"\d{3} \w+", crash.message)
+    return crash.model_copy(update={"message": answer[0] if answer else ""})
+
+
+#: What a firewall may refuse in a name: a path upwards, an address or a tag.
+_SUSPECT = re.compile(r"\.\.[\\/]|://|\b\d{1,3}(?:\.\d{1,3}){3}\b|[<>]")
+
+
+def suspect_names(req: SessionCreate) -> list[str]:
+    """The free-text fields of a start that a firewall may have refused."""
+    names = {"label": req.label}
+    if (agent := req.agent) is not None:
+        names |= {
+            "agent.model": agent.model,
+            "agent.provider": agent.provider,
+            "agent.harness": agent.harness,
+            "agent.harness_version": agent.harness_version,
+        }
+    return [name for name, text in names.items() if text and _SUSPECT.search(text)]
 
 
 def new_client_token() -> str:
@@ -487,7 +613,7 @@ class AubgClient:
         _validate_api_key(api_key)
         self._api_key = api_key
         self._owns_http = http is None
-        self._http = http if http is not None else new_http()
+        self._http = http if http is not None else new_http(self.base_url)
         self.timeout_s = timeout_s
         self.max_retries = max(1, max_retries)
         self._sleep = sleep
@@ -500,6 +626,11 @@ class AubgClient:
         self._starting: set[str] = set()
         # Sessions that never wait out an outage again (leave_queue_wait).
         self._queue_wait_left: set[str] = set()
+        #: The game whose calls wait out a lost network, and for how many seconds.
+        self._held: tuple[str, float] | None = None
+        self._held_over = False
+        #: When the first of the calls without an answer was sent; None: answered.
+        self._away_since: float | None = None
         self.server_wire_version: str | None = None
         #: Requests sent again after a connection error or a retried status,
         #: starts included; it only grows, so a caller reads its change over a
@@ -566,12 +697,13 @@ class AubgClient:
         return err
 
     def _retry_delay(self, attempt: int, resp: httpx.Response | None) -> float:
-        delay = min(self._backoff_s * (2**attempt), 30.0)
+        # The exponent is capped too: a float has no room for 2**1024.
+        delay = min(self._backoff_s * 2 ** min(attempt, 10), 30.0)
         if resp is not None:
             ra = resp.headers.get("Retry-After")
             if ra:
                 try:
-                    delay = min(max(float(ra), 0.0), 60.0)
+                    delay = min(max(0.0, float(ra)), 60.0)  # NaN: 0
                 except ValueError:
                     pass
         return delay
@@ -656,6 +788,22 @@ class AubgClient:
         waking_since: float | None = None
         outage_since: float | None = None
         queue_timeout = False
+        held = self._held
+        if outage_budget_s > 0 or (
+            held is not None and held[0] not in httpx.URL(url).path.split("/")
+        ):
+            held = None
+        held_s = held[1] if held is not None else 0.0
+        # A game waits at the server: an answer from elsewhere is no answer.
+        waits = held is not None or outage_budget_s > 0
+        if held is not None:
+            # A connection that died says nothing: notice it within the decision.
+            asked_s = float((params or {}).get("wait", SILENT_ANSWER_S))
+            timeout = min(timeout, asked_s + SILENT_ANSWER_S)
+        lost_since: float | None = None
+        said_at: float | None = None
+        gave_up = open_seen = False
+        failures = 0  # foreign answers in a row, but for a gateway's 429/502/503/504
         cut = ""  # set when the network cut the last try
         while True:
             tries += 1
@@ -677,6 +825,7 @@ class AubgClient:
                         phase="Waiting for the start response.",
                     )
             resp: httpx.Response | None = None
+            busy = False
             try:
                 resp = self._http.request(
                     method,
@@ -695,31 +844,47 @@ class AubgClient:
                 # httpx reads a 3xx's Location even when it does not follow it;
                 # one it cannot parse (or a header it cannot encode) ends here.
                 # Its text is not copied: it may quote what was sent.
-                raise AubgError(
+                bad = AubgError(
                     0,
                     "bad_response",
                     "the request or the server's answer could not be read: an "
                     "invalid redirect Location or header",
-                ) from None
+                )
+                if not waits:
+                    raise bad from None
+                bad.foreign = True
+                last_exc = bad
             else:
                 wv = resp.headers.get(WIRE_VERSION_HEADER)
                 if wv:
                     self.server_wire_version = wv
-                if resp.status_code in accept:
+                foreign = waits and _foreign(resp)
+                busy = held is not None and resp.status_code == TOO_MANY
+                if not (foreign or busy or resp.status_code in GATEWAY_STATUSES):
+                    self._away_since = None
+                if resp.status_code in accept and not foreign:
                     return resp
-                if resp.status_code not in RETRY_STATUSES:
+                if resp.status_code not in RETRY_STATUSES and not foreign:
                     refused = AubgError.from_response(resp)
                     if refused.status == 404 and not self.base_url.endswith("/v0"):
                         refused.hint = BASE_URL_HINT
                     raise refused
-                last_exc = AubgError.from_response(resp)
+                last_exc = (
+                    _foreign_error(resp.status_code)
+                    if foreign and resp.status_code not in GATEWAY_STATUSES
+                    else AubgError.from_response(resp)
+                )
                 if last_exc.code == MAINTENANCE:
                     raise last_exc  # no game until it ends: tries would only wait
             cut = _cut_words(last_exc, self._clock() - sent)
             waking = (
                 starting and isinstance(last_exc, AubgError) and is_waking(last_exc)
             )
-            outage = outage_budget_s > 0 and _is_gateway_error(last_exc)
+            no_answer = busy or _is_gateway_error(last_exc)
+            if no_answer and self._away_since is None:
+                self._away_since = sent
+            outage = outage_budget_s > 0 and no_answer
+            lost = held_s > 0 and no_answer
             if waking:
                 now = self._clock()
                 if waking_since is None:
@@ -734,12 +899,54 @@ class AubgClient:
                 if now - outage_since >= outage_budget_s:
                     queue_timeout = True
                     break
+            elif lost and held is not None:
+                now = self._clock()
+                if lost_since is None:
+                    lost_since = now
+                if now - lost_since >= held_s:
+                    # A server that is there gets the caller's report of its failure.
+                    gave_up = resp is None or not self._session_answers(held[0])
+                    break
+                if resp is None:
+                    failures = 0
+                elif not (busy or resp.status_code in GATEWAY_STATUSES):
+                    failures += 1
+                if failures >= self.max_retries:
+                    if self._session_answers(held[0]):
+                        if open_seen:
+                            break  # the server is there: only this call is cut
+                        open_seen = True  # it may have come back just now
+                    else:
+                        failures, open_seen = 0, False
             else:
                 counted += 1
                 if counted >= self.max_retries:
                     break
             # A cut call waited already: ask again soon, or the first frame waits.
-            delay = self._retry_delay(0 if outage and cut else tries - 1, resp)
+            delay = self._retry_delay(
+                0 if (outage or lost) and cut else tries - 1, resp
+            )
+            if outage or lost:
+                delay = max(WAIT_RETRY_MIN_S, delay)
+            if lost:
+                if resp is None or "Retry-After" not in resp.headers:
+                    delay = min(delay, LOSS_RETRY_S)
+                # Each try is logged below: this says once a minute what it means.
+                if said_at is None or self._clock() - said_at >= 60.0:
+                    said_at = self._clock()
+                    report(
+                        "The server is not answering (%s). Your game is over and its "
+                        "result is kept there; this keeps trying to read it for "
+                        "about %d min more."
+                        if self._held_over
+                        else "The server is not answering (%s). The game goes on "
+                        "waiting for you there, about %d min more; this keeps trying.",
+                        cut or _failure_words(last_exc),
+                        max(0.0, held_s - (said_at - lost_since)) // 60
+                        if self._held_over and lost_since is not None
+                        else max(0.0, held_s - self.away_s) // 60,
+                        phase="Waiting for the server to answer.",
+                    )
             if outage and outage_since is not None:
                 report(
                     "The server is not answering (%s) while the game %s "
@@ -785,10 +992,57 @@ class AubgClient:
             self._sleep(delay)
         if queue_timeout:
             raise _queue_wait_timeout(last_exc, outage_budget_s, queued, cut)
+        if gave_up:
+            self._held = None  # the caller's next calls do not wait as long again
+            cut = f"the server did not answer for {held_s / 60:g} min" + (
+                f"; {cut}" if cut else ""
+            )
         if isinstance(last_exc, AubgError):
+            if gave_up:
+                foreign = last_exc.foreign
+                last_exc = AubgError(
+                    last_exc.status,
+                    last_exc.code,
+                    f"{last_exc.detail} ({cut})",
+                    last_exc.body,
+                    last_exc.retry_after,
+                )
+                last_exc.foreign = foreign
+                last_exc.network_lost = True
             raise last_exc
         detail = str(last_exc or "request failed")
-        raise AubgError(0, "connection_error", f"{detail} ({cut})" if cut else detail)
+        err = AubgError(0, "connection_error", f"{detail} ({cut})" if cut else detail)
+        err.network_lost = True
+        raise err
+
+    def wait_out_losses(
+        self, session_id: str, seconds: float, *, over: bool = False
+    ) -> None:
+        """From now on the calls about *session_id*, a Synchronous game that this client
+        plays, keep trying for *seconds* while the server does not answer (module
+        docstring): the time the server holds the game for a silent player. One game
+        at a time. It ends with :meth:`leave_queue_wait`, or once a call has waited
+        that long. *over*: the game is over and only its result is still to be read."""
+        self._held = (session_id, max(0.0, seconds))
+        self._held_over = over
+
+    @property
+    def away_s(self) -> float:
+        """How long the server has not answered this client; 0 when it does."""
+        return 0.0 if self._away_since is None else self._clock() - self._away_since
+
+    def _session_answers(self, session_id: str) -> bool:
+        """Whether the server answers a look at the running game. A maintenance answer
+        is raised, as any call's."""
+        try:
+            self.peek(session_id)
+        except AubgError as err:
+            if err.code == MAINTENANCE:
+                raise
+            return err.status != TOO_MANY and not _is_gateway_error(err)
+        except httpx.TransportError:
+            return False
+        return True
 
     def _note_state(self, session_id: str, state: SessionState | None) -> None:
         """Remember whether *session_id* is still queued or starting (module
@@ -805,10 +1059,13 @@ class AubgClient:
             self._starting.discard(session_id)
 
     def leave_queue_wait(self, session_id: str) -> None:
-        """Stop waiting out outages for *session_id* for good, even while it is
-        queued or starting: its later requests keep the ordinary ``max_retries`` budget, and a
-        later ``queued`` answer does not bring the wait back. A crash end calls
+        """Stop waiting out outages for *session_id* for good, also while it is
+        queued, starting or named with :meth:`wait_out_losses`: its later requests keep
+        the ordinary ``max_retries`` budget, and a later ``queued`` answer does not
+        bring the wait back. A crash end calls
         this first, so a run that already failed never waits for the server."""
+        if self._held is not None and self._held[0] == session_id:
+            self._held = None
         self._queue_wait_left.add(session_id)
         self._queued.discard(session_id)
         self._starting.discard(session_id)
@@ -851,12 +1108,23 @@ class AubgClient:
 
     # ---------------------------------------------------------------- endpoints
 
+    #: The last act whose text was refused on the way, by game and body: its next
+    #: rounds start without the text.
+    _refused_act: tuple[str, bytes] | None = None
+
     @property
     def is_local(self) -> bool:
         return self._api_origin[1] in {"localhost", "127.0.0.1", "::1"}
 
+    def game_page(self, session_id: str) -> str | None:
+        """The address of a game's page on the public site; None for a server on this
+        computer. Whether the page is there, the API does not say."""
+        return None if self.is_local else GAME_PAGE.format(session_id)
+
     def me(self) -> Me:
-        me = self._get_model("me", Me)
+        # A short read: a server that takes the connection and never answers must not
+        # hold ``aubg doctor`` and ``aubg me`` silent for the patience of an act.
+        me = self._get_model("me", Me, timeout_s=min(self.timeout_s, ME_TIMEOUT_S))
         self._me_wire_version = me.wire_version
         self._me_checked = True
         return me
@@ -883,7 +1151,8 @@ class AubgClient:
         """Create a session (202), or get the one this token already made (200).
 
         ``setting`` picks paused (``standard``, the default) or ``realtime``;
-        ``region`` and ``rtt_hint_ms`` steer where the game runs.
+        ``region`` is ``auto`` (the region of your key) or that region's name;
+        ``rtt_hint_ms`` is accepted and does not move the game.
         Both settings ask for every frame an act played by default
         (``step_frames="all"``; ``None`` uses the same default). Choose
         ``"sheet_last"`` to omit intermediate frames. A 409
@@ -903,7 +1172,7 @@ class AubgClient:
             label=label,
             client_token=token,
             track=track,
-            agent=agent,
+            agent=public_agent(agent),
             setting=setting,
             region=region,
             rtt_hint_ms=rtt_hint_ms or None,
@@ -957,6 +1226,11 @@ class AubgClient:
                     created.session_id,
                 )
                 return created
+            if err.code == REFUSED_ON_THE_WAY and (names := suspect_names(req)):
+                fields = " and ".join(f"`{name}`" for name in names)
+                raise err.adding(
+                    f"The text in {fields} may be the cause: use a plain name"
+                ) from None
             raise
         created = _parse_response(
             self._json(resp), SessionCreated.model_validate, resp.status_code
@@ -984,7 +1258,11 @@ class AubgClient:
             follow_redirects=False,
         )
         if resp.status_code != 200:
-            raise self._scrub(AubgError.from_response(resp))
+            err = self._scrub(AubgError.from_response(resp))
+            err.foreign = _foreign(resp)
+            raise err
+        if _foreign(resp):
+            raise _foreign_error(resp.status_code)
         view: SessionView = _parse_response(
             self._json(resp), SessionView.model_validate, resp.status_code
         )
@@ -1023,8 +1301,56 @@ class AubgClient:
         *,
         wait_s: float | None = None,
     ) -> ActReply | ActPending:
-        """One act round: returns the reply, or :class:`ActPending` on a 202."""
-        content = req if isinstance(req, bytes) else encode_act(req)
+        """One act round: returns the reply, or :class:`ActPending` on a 202.
+
+        An :class:`ActRequest` with a system key or shortcut is not sent
+        (:func:`_refuse_system_input`); bytes go out as they are.
+
+        A firewall in front of the API may refuse an act for a text in its
+        reasoning (:data:`REFUSED_ON_THE_WAY`). The act then goes out once more
+        without that text, so that the game goes on."""
+        if isinstance(req, bytes):
+            content = req
+        else:
+            _refuse_system_input(req.chunk)
+            content = encode_act(req)
+        if wait_s is None and self._held is not None and self._held[0] == session_id:
+            wait_s = SILENT_ANSWER_S  # then a 202, and the same act is sent again
+        tried = self._refused_act != (session_id, content)
+        if tried:
+            try:
+                return self._send_act(session_id, content, wait_s)
+            except AubgError as err:
+                if err.code != REFUSED_ON_THE_WAY:
+                    raise
+                obs_id = json.loads(content).get("obs_id")
+                if without_reasoning(content) is None:
+                    raise err.adding(f"It was the act for frame {obs_id}") from None
+            self._refused_act = (session_id, content)
+            logger.warning(
+                "The act for frame %s was refused on the way to the API, perhaps for "
+                "a text in its reasoning, such as a path with ../ or an address with "
+                "an IP number. It is sent again without its reasoning.",
+                obs_id,
+            )
+        try:
+            return self._send_act(
+                session_id, without_reasoning(content) or content, wait_s
+            )
+        except AubgError as err:
+            if err.code != REFUSED_ON_THE_WAY:
+                raise
+            if tried:  # both were refused now, so the text is not the cause
+                self._refused_act = None
+            obs_id = json.loads(content).get("obs_id")
+            raise err.adding(
+                f"It was the act for frame {obs_id}, and it was refused without its "
+                "reasoning too, so its text is not the cause"
+            ) from None
+
+    def _send_act(
+        self, session_id: str, content: bytes, wait_s: float | None
+    ) -> ActReply | ActPending:
         params = {"wait": _fmt_wait(wait_s)} if wait_s is not None else None
         long_wait = wait_s if wait_s is not None else 300.0
         resp = self._send(
@@ -1048,7 +1374,13 @@ class AubgClient:
         wait_s: float | None = None,
         on_pending: Callable[[ActPending], None] | None = None,
     ) -> ActReply:
-        """Send an act and resend the identical bytes on every 202 until it plays."""
+        """Send an act and resend the identical bytes on every 202 until it plays.
+
+        An act with a system key or shortcut is not sent: this raises the server's
+        own refusal, :class:`AubgError` 422 ``system_input``. After a dropped
+        connection the same bytes go out again, and the server counts each arrival
+        of such an act: the second one ends the game and revokes the key."""
+        _refuse_system_input(req.chunk)
         content = encode_act(req)
         while True:
             out = self.send_act(session_id, content, wait_s=wait_s)
@@ -1110,20 +1442,42 @@ class AubgClient:
         *reason*: ``agent_timeout`` when the harness ends an Asynchronous game
         after more than ``rules.max_misses_in_row`` missed decisions in a row.
         A server that refuses it (403 or 422) gets a plain end, so the game
-        always ends."""
+        always ends.
+
+        A firewall in front of the API may refuse the end for a text in *crash*
+        (:data:`REFUSED_ON_THE_WAY`). The end then goes out again without the text,
+        and without the report when that is refused too."""
+        usage = public_usage(usage)
+        full = EndRequest(usage=usage, crash=crash, reason=reason)
+        still_open = f"The game {session_id} may still be open"
         try:
-            return self._end(
-                session_id,
-                EndRequest(usage=usage, crash=crash, reason=reason),
-                only_if_queued,
-            )
+            return self._end(session_id, full, only_if_queued)
         except AubgError as err:
-            refused = (crash is not None and err.status == 422) or (
+            on_the_way = err.code == REFUSED_ON_THE_WAY
+            refused = (crash is not None and (err.status == 422 or on_the_way)) or (
                 reason is not None and err.status in (403, 422)
             )
             if not refused:
+                if on_the_way:
+                    raise err.adding(still_open) from None
                 raise
-        return self._end(session_id, EndRequest(usage=usage), only_if_queued)
+        if on_the_way and crash is not None:
+            logger.warning(
+                "The end of the game was refused on the way to the API, perhaps for "
+                "a text in the crash report. It is sent again without that text."
+            )
+            lean = full.model_copy(update={"crash": bare_crash(crash)})
+            try:
+                return self._end(session_id, lean, only_if_queued)
+            except AubgError as err:
+                if err.code != REFUSED_ON_THE_WAY and err.status != 422:
+                    raise
+        try:
+            return self._end(session_id, EndRequest(usage=usage), only_if_queued)
+        except AubgError as err:
+            if err.code != REFUSED_ON_THE_WAY:
+                raise
+            raise err.adding(still_open) from None
 
     def _end(
         self, session_id: str, body: EndRequest, only_if_queued: bool = False

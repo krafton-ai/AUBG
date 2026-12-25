@@ -14,7 +14,20 @@ from aubg.adapters.base import AdapterError
 EXCLUDED = {"site-packages", "dist-packages", "__pycache__"}
 
 
+def _inside(link: Path, source: Path) -> bool:
+    """Whether a link names a regular file that the copy of ``source`` holds anyway."""
+    real = Path(os.path.realpath(link))
+    tree = Path(os.path.realpath(source))
+    if not real.is_file() or not real.is_relative_to(tree):
+        return False
+    return EXCLUDED.isdisjoint(real.relative_to(tree).parts)
+
+
 def _files(source: Path) -> list[Path]:
+    """The regular files of ``source``. Debian's and Ubuntu's Python has two links in its
+    library. A link to a file in the same tree is copied as that file. One that leads
+    out of the tree (``sitecustomize.py`` to ``/etc``), into a left-out folder or to
+    nothing is left out: the sandbox never holds what it names."""
     if source.is_file():
         return [source]
     files = []
@@ -24,7 +37,11 @@ def _files(source: Path) -> list[Path]:
             raise AdapterError("runtime directory symlinks are not supported")
         for name in sorted(names):
             path = Path(directory) / name
-            if path.is_symlink() or not path.is_file():
+            if path.is_symlink():
+                if _inside(path, source):
+                    files.append(path)
+                continue
+            if not path.is_file():
                 raise AdapterError("runtime must contain only regular files")
             files.append(path)
     return files

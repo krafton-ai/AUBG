@@ -9,7 +9,6 @@ no summary comes back, the model's own ``reasoning`` field is used.
 from __future__ import annotations
 
 import base64
-import os
 import time
 from typing import Any
 
@@ -30,10 +29,13 @@ from aubg.adapters.base import (
     count_images,
     decision_from_answer,
     extract_json_object,
+    model_missing,
     parse_arguments,
+    safeguard_stop,
 )
 from aubg.extra import install_hint
 from aubg.harness.prompt import decision_schema
+from aubg.network import env_setting
 from aubg.wire.models import ReasoningKind, Usage
 
 
@@ -66,7 +68,7 @@ class OpenAIAdapter:
                 raise AdapterError(install_hint("openai")) from exc
             try:
                 client = openai.OpenAI(
-                    api_key=api_key or os.environ.get("OPENAI_API_KEY")
+                    api_key=api_key or env_setting("OPENAI_API_KEY") or None
                 )
             except openai.OpenAIError as exc:
                 raise AdapterError("no model key: set OPENAI_API_KEY") from exc
@@ -80,6 +82,14 @@ class OpenAIAdapter:
                 timeout=KEY_CHECK_S
             ),
             "OPENAI_API_KEY",
+        )
+
+    def model_missing(self) -> bool:
+        """For ``aubg doctor``: whether the provider has no model of this name."""
+        return model_missing(
+            lambda: self._client.with_options(max_retries=0).models.retrieve(
+                self.model, timeout=KEY_CHECK_S
+            )
         )
 
     @property
@@ -142,6 +152,8 @@ class OpenAIAdapter:
                     if text:
                         summaries.append(text)
         text = getattr(resp, "output_text", "") or ""
+        if not text:
+            _stopped_by_filter(resp)
 
         u = getattr(resp, "usage", None)
         in_d = getattr(u, "input_tokens_details", None)
@@ -246,9 +258,11 @@ class OpenAIAdapter:
             elif kind == "function_call":
                 args, error = parse_arguments(getattr(item, "arguments", None))
                 calls.append(ToolCall(item.call_id, item.name, args, error))
-        text = getattr(resp, "output_text", "") or ""
+        # A refusal has its own field; the turn then ends without an act, as always.
+        text = getattr(resp, "output_text", "") or _refusal(resp)
         status = getattr(resp, "status", None)
         if status == "incomplete":
+            _stopped_by_filter(resp)
             raise AdapterError("the model's answer was incomplete")
         return ModelTurn(
             assistant=AssistantTurn(text, calls, raw),
@@ -274,6 +288,23 @@ class OpenAIAdapter:
             model_wall_s=round(wall, 3),
             billing="api",
         )
+
+
+def _refusal(resp: Any) -> str:
+    """The model's words when it refused to answer, or ""."""
+    for item in getattr(resp, "output", None) or []:
+        parts = getattr(item, "content", None)
+        for part in parts if isinstance(parts, list) else []:
+            if getattr(part, "type", None) == "refusal":
+                return str(getattr(part, "refusal", None) or "refusal")
+    return ""
+
+
+def _stopped_by_filter(resp: Any) -> None:
+    """Raise when a refusal or OpenAI's content filter is why there is no answer."""
+    why = getattr(getattr(resp, "incomplete_details", None), "reason", None)
+    if said := _refusal(resp) or (why if why == "content_filter" else ""):
+        raise safeguard_stop(said)
 
 
 def _item_dict(item: Any) -> dict[str, Any]:

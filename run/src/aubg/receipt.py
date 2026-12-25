@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from aubg.public_names import public_model
+
 SCHEMA = "aubg-session-receipt/1"
 _BIN = {
     "codex": "_codex",
@@ -145,7 +147,10 @@ class Launch:
             "session_id": self.session_id,
             "track_id": track_id,
             "adapter": self.adapter,
-            "model": {"requested": self.model, "applied": applied},
+            "model": {
+                "requested": public_model(self.model),  # as the start declared it
+                "applied": public_model(applied) if applied else None,
+            },
             "cli": {"release": self.release, "sha256": self.sha256},
             "client": {"version": version, "tree_sha256": self.tree},
             "effort": {

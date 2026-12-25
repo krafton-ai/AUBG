@@ -21,6 +21,7 @@ from aubg.adapters import isolation_child, mcp_relay
 from aubg.adapters.base import AdapterError
 from aubg.adapters.isolation_proxy import EgressProxy
 from aubg.adapters.isolation_runtime import stage
+from aubg.network import env_setting
 
 SWITCH = "AUBG_AGENT_ISOLATION"
 WRAPPER_SUFFIX = "-isolated1"
@@ -66,7 +67,7 @@ class LeanRoute:
 
 
 def required() -> bool:
-    value = os.environ.get(SWITCH, "")
+    value = env_setting(SWITCH)
     if value not in {"", "required"}:
         raise AdapterError(f"{SWITCH} must be 'required' or unset")
     return value == "required"
@@ -215,7 +216,7 @@ class AgentBox:
             allowed = PROVIDERS[self.provider]
             # The trusted launcher selects the API; its address is not part of
             # the exported participant client or the agent's environment.
-            api = urlsplit(os.environ.get("AUBG_BASE_URL", ""))
+            api = urlsplit(env_setting("AUBG_BASE_URL"))
             if api.scheme == "https" and api.hostname and api.port in {None, 443}:
                 allowed |= {api.hostname}
             try:

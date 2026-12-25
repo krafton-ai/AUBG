@@ -32,6 +32,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
+from aubg import network
 from aubg.act import ActValidationError, prepare_act, truncate_utf8
 from aubg.adapters.base import (
     Adapter,
@@ -51,6 +52,7 @@ from aubg.harness.prompt import (
     system_prompt,
 )
 from aubg.harness.result import wait_for_result_async
+from aubg.harness.stop import run_game
 from aubg.progress import machine_start_words, queued_words, report
 from aubg.realtime import (
     Connector,
@@ -62,7 +64,6 @@ from aubg.realtime import (
 )
 from aubg.store import RunStore
 from aubg.timing import ActTiming, SessionClock, usage_tokens
-from aubg.usage import write_rate_limits
 from aubg.video import VideoDecoder, VideoUnavailable
 from aubg.wire.models import (
     TERMINAL_STATES,
@@ -125,6 +126,7 @@ class RealtimeHarness(SampleHarness):
         #: Acts refused before they were sent (the tool loop's local checks);
         #: the server's refusals are counted from the acks.
         self._local_refusals = 0
+        self._rtc: RealtimeClient | None = None
 
     # ------------------------------------------------------------------ setup
 
@@ -249,6 +251,8 @@ class RealtimeHarness(SampleHarness):
         self, rules: Rules, d: Decision
     ) -> tuple[ActRequest | None, str | None]:
         """Run the paused-form local checks on the model's answer."""
+        if not self.cfg.provider_reasoning:
+            d = d.without_provider_reasoning()
         usage = d.usage
         if usage is not None and self.cfg.prices is not None:
             usage = self.cfg.prices.price(usage)
@@ -318,6 +322,11 @@ class RealtimeHarness(SampleHarness):
             decoder = VideoDecoder()  # fail before a game is spent
         except VideoUnavailable as exc:
             raise RealtimeUnavailable(str(exc)) from exc
+        if not self.cfg.session_id and self._connect is None:
+            # The same, for the network.
+            doubt = await network.check_stream(self.client)
+            if doubt:
+                report("Before the game: %s The game is asked for all the same.", doubt)
         sid = self._start()
         store = self._store(sid)
         store.mark_current()
@@ -328,12 +337,13 @@ class RealtimeHarness(SampleHarness):
 
         view = await self._wait_playing(sid, summary)
         if view.ending:
-            summary.result = await self._ending_result(sid, view)
+            await self._read_result(sid, store, summary, self._ending_result(sid, view))
             return self._finish(store, summary)
         if view.state != SessionState.playing:
             report("Waiting for the result.", phase="Waiting for the result.")
-            summary.result = await self._result_async(
-                sid, required=view.state in TERMINAL_STATES
+            over = view.state in TERMINAL_STATES
+            await self._read_result(
+                sid, store, summary, self._result_async(sid, required=over)
             )
             return self._finish(store, summary)
         rules = view.rules
@@ -351,7 +361,7 @@ class RealtimeHarness(SampleHarness):
             )
             return self._finish(store, summary)
 
-        rtc = self.client.stream(
+        rtc = self._rtc = self.client.stream(
             sid,
             rules=rules.realtime,
             media=rules.media,
@@ -401,17 +411,27 @@ class RealtimeHarness(SampleHarness):
         if rtc.stats is not None:
             summary.latency = rtc.stats.latency
         report("Waiting for the result.", phase="Waiting for the result.")
-        summary.result = (
-            await self._ending_result(sid)
+        await self._read_result(
+            sid,
+            store,
+            summary,
+            self._ending_result(sid)
             if self._ending or self._end_requested
-            else await self._result_async(sid, required=rtc.ended is not None)
+            else self._result_async(sid, required=rtc.ended is not None),
         )
         if summary.result is not None:
             if summary.result.latency is not None:
                 summary.latency = summary.result.latency
-            if self._unsent is not None:
-                await asyncio.to_thread(self._end_with_usage, sid, store)
+            await asyncio.to_thread(self._end_with_usage, sid, store)
         return self._finish(store, summary)
+
+    def _all_calls_sent(self) -> bool:
+        """Also: the server took every act (a refused one may lose its counts)."""
+        return super()._all_calls_sent() and all(
+            self._rtc is not None
+            and isinstance(self._rtc.acks.get(act_id), StreamActAck)
+            for act_id, _ in self.ledger.entries
+        )
 
     def _summarize_receipts(self, rtc: RealtimeClient, summary: RunSummary) -> None:
         """Include receipts that arrived while the stream was closing."""
@@ -619,6 +639,7 @@ class RealtimeHarness(SampleHarness):
             last_action = summarize_chunk(
                 [e.model_dump(exclude_defaults=True) for e in req.chunk]
             )
+            self._count_answer(req.usage)
             if req.usage is not None:
                 self.ledger.add(last_act.act_id, req.usage)
                 store.log_usage(
@@ -666,6 +687,23 @@ class RealtimeHarness(SampleHarness):
             )
         return self._ending
 
+    async def _read_result(
+        self,
+        sid: str,
+        store: RunStore,
+        summary: RunSummary,
+        read: Awaitable[Result | None],
+    ) -> None:
+        try:
+            summary.result = await read
+        except BaseException as err:
+            self._count_restarts(summary)
+            if isinstance(err, AubgError):
+                await asyncio.to_thread(self._result_unread, sid, store, summary, err)
+            else:  # stopped: only the files, no call to the server
+                self._result_unread(sid, store, summary, err)
+            raise
+
     async def _ending_result(
         self, sid: str, view: SessionView | None = None
     ) -> Result | None:
@@ -673,6 +711,7 @@ class RealtimeHarness(SampleHarness):
             "Game is ending or already ended; waiting for the result.",
             phase="Waiting for the game to end.",
         )
+        self.ending_seen = True
         view = view or await in_daemon(self.client.session, sid)
         while view.state not in TERMINAL_STATES:
             await self._sleep(self.cfg.realtime_start_poll_s)
@@ -681,6 +720,7 @@ class RealtimeHarness(SampleHarness):
 
     async def _result_async(self, sid: str, *, required: bool = False) -> Result | None:
         if required:
+            self.ending_seen = True
             return await wait_for_result_async(
                 self.client.result, sid, clock=self.clock, sleep=self._sleep
             )
@@ -701,17 +741,16 @@ class RealtimeHarness(SampleHarness):
             return False
         return True
 
-    def _finish(self, store: RunStore, summary: RunSummary) -> RunSummary:
+    def _count_restarts(self, summary: RunSummary) -> None:
         restarts = getattr(self.adapter, "restarts", None)
         if isinstance(restarts, int):  # final: the game is over
             summary.agent_restarts = restarts
+
+    def _finish(self, store: RunStore, summary: RunSummary) -> RunSummary:
+        self._count_restarts(summary)
         if summary.result is not None:
-            store.write_json("result.json", summary.result.model_dump(mode="json"))
-        total = self.ledger.total()
-        if total is not None:
-            store.write_json("usage_total.json", total.model_dump(exclude_none=True))
-        write_rate_limits(store, self.adapter)
-        self.say_model_notes(summary)
+            store.save_result(summary.result)
+        self._keep_end(store, summary)
         return summary
 
 
@@ -731,7 +770,7 @@ def run_realtime_session(
         client, adapter, config, clock=clock, sleep=sleep, connect=connect
     )
     try:
-        return asyncio.run(harness.run_async())
+        return run_game(harness.run_async())
     finally:
         with contextlib.suppress(OSError):
             harness.keep_rerouted()

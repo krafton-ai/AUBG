@@ -1,20 +1,19 @@
-"""Round-trip time to each game region, for ``auto`` placement.
+"""Round-trip time to each game region, for your own information.
 
-A realtime game is placed in the region with the lowest round trip you report
-(``SessionCreate.rtt_hint_ms``). Each region publishes a ping URL; this module
-times plain HTTPS requests to it. Where the URLs come from, first match wins:
+A key plays in its own region only, so ``auto`` is that region. A measured round trip
+(``SessionCreate.rtt_hint_ms``) is accepted and does not move a game. This module times
+plain HTTPS requests to a region's ping URL. Where the URLs come from, first match wins:
 
 1. ``--ping-url REGION=URL`` options (``aubg regions``, ``aubg play``);
 2. ``AUBG_PING_URLS``, e.g. ``seoul=https://a.example/ping,oregon=https://b.example/ping``;
 3. ``AUBG_REGIONS_FILE``, a JSON object ``{"seoul": "https://...", ...}``.
 
-With none configured nothing is measured and placement uses load alone.
+With none configured nothing is measured.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import statistics
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -25,6 +24,7 @@ import httpx
 
 from aubg import __version__
 from aubg.api import new_http
+from aubg.network import env_setting
 from aubg.wire.models import Region
 
 ENV_URLS = "AUBG_PING_URLS"
@@ -52,16 +52,15 @@ def ping_urls(
     cli: Iterable[str] | None = None, env: Mapping[str, str] | None = None
 ) -> dict[str, str]:
     """Region name -> ping URL from the options, the environment or a file."""
-    env = os.environ if env is None else env
     if cli:
         found = _parse_pairs(cli)
         if found:
             return found
-    if env.get(ENV_URLS):
-        return _parse_pairs(env[ENV_URLS].split(","))
-    if env.get(ENV_FILE):
+    if urls := env_setting(ENV_URLS, env):
+        return _parse_pairs(urls.split(","))
+    if file := env_setting(ENV_FILE, env):
         try:
-            data = json.loads(Path(env[ENV_FILE]).read_text(encoding="utf-8"))
+            data = json.loads(Path(file).read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise RegionConfigError(f"cannot read {ENV_FILE}: {exc}") from exc
         if not isinstance(data, dict) or not all(

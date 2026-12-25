@@ -18,6 +18,7 @@ from aubg.adapters.base import (
     Turn,
     UserTurn,
 )
+from aubg.progress import report
 from aubg.store import RunStore
 from aubg.timing import usage_tokens
 from aubg.wire.models import ActRequest, Usage
@@ -154,11 +155,63 @@ class HarnessTrace:
 
 
 class SessionStore(RunStore):
-    """Observe both tracks' log writes without changing the compatibility records."""
+    """Observe both tracks' log writes without changing the compatibility records.
+
+    A write that fails (a full disk) loses that record, never the game: the server
+    counts a game whatever this computer could keep of it."""
 
     def __init__(self, sid: str, root: str | Path | None, trace: HarnessTrace):
         super().__init__(sid, root)
         self.trace = trace
+        self._said_lost = False
+
+    @property
+    def notes_path(self) -> Path:
+        return self.dir / "notes.txt"
+
+    def _lost(self, err: OSError) -> None:
+        if not self._said_lost:
+            self._said_lost = True
+            report(
+                "Cannot write to %s (%s). The game goes on, but its records on this "
+                "computer are incomplete.",
+                self.dir,
+                err.strerror or err,
+            )
+
+    def save_bytes(self, subdir: str, ref: str, data: bytes) -> Path:
+        try:
+            return super().save_bytes(subdir, ref, data)
+        except OSError as err:
+            self._lost(err)
+            return self.dir / subdir
+
+    def write_atomic(self, name: str, data: bytes) -> Path:
+        try:
+            return super().write_atomic(name, data)
+        except OSError as err:
+            self._lost(err)
+            return self.dir / name
+
+    def append_jsonl(self, name: str, record: dict[str, Any]) -> Path:
+        try:
+            return super().append_jsonl(name, record)
+        except OSError as err:
+            self._lost(err)
+            return self.dir / name
+
+    def append_bytes(self, name: str, data: bytes) -> int | None:
+        try:
+            return super().append_bytes(name, data)
+        except OSError as err:
+            self._lost(err)
+            return None
+
+    def mark_current(self) -> None:
+        try:
+            super().mark_current()
+        except OSError as err:
+            self._lost(err)
 
     @staticmethod
     def _references(record: dict[str, Any]) -> dict[str, Any]:

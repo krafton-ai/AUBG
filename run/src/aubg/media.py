@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 import struct
 import wave
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from aubg.extra import install_hint
@@ -27,6 +28,21 @@ def is_png(data: bytes) -> bool:
 
 def is_jpeg(data: bytes) -> bool:
     return data[:3] == b"\xff\xd8\xff"
+
+
+def whole_picture(data: bytes) -> bool:
+    """Whether ``data`` is a PNG or JPEG file with its end. Not a full decode: it
+    finds a file that is empty, cut or something else."""
+    if is_png(data):
+        return data[-8:-4] == b"IEND"
+    return is_jpeg(data) and data.rstrip(b"\0").endswith(b"\xff\xd9")
+
+
+def read_picture(read: Callable[[str], bytes], ref: str) -> bytes:
+    """The picture file ``ref``, read once more when it came broken: a broken
+    file cannot be shown to a model, and would end the game."""
+    data = read(ref)
+    return data if whole_picture(data) else read(ref)
 
 
 def png_size(data: bytes) -> tuple[int, int]:

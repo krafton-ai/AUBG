@@ -19,6 +19,9 @@ Layout::
         timing.json            the anchor of the per-act ``timing`` stamps
         usage.jsonl            one line per act with model usage
         last_reply.json        the latest act reply
+        result.json            the result; an empty answer never replaces one with numbers
+        declared.json          the model, harness and effort the start declared
+        play.lock              held by the ``aubg play`` that has the game
         notes.txt              the sample harness's notes file
 
 ``AUBG_RUNS_DIR`` overrides the root.
@@ -27,20 +30,35 @@ Layout::
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import re
 import sys
 import tempfile
 import time
+import unicodedata
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from aubg.api import AubgError
+from aubg.network import env_setting
 from aubg.progress import report
-from aubg.wire.models import ActReply
+from aubg.wire.models import ActReply, Result
 
 DEFAULT_ROOT = "aubg-runs"
+#: The folder ``aubg play --detach`` keeps its log files in, beside the run folders.
+PLAY_LOGS = "play-logs"
+#: The lock file in a run folder, held by the ``aubg play`` that plays the game.
+PLAY_LOCK = "play.lock"
+#: The sound of an Asynchronous game's stream, unpacked.
+AUDIO = "audio/stream.s16le"
+#: A game's result, as the server gave it.
+RESULT = "result.json"
+#: What a start declared, for the game's summary (:func:`note_declared`).
+DECLARED = "declared.json"
 _SAFE = re.compile(r"[^A-Za-z0-9._-]+")
 #: File suffix of a streamed video frame, by ``RealtimeRules.video_codec``.
 FRAME_SUFFIX = {"jpeg": ".jpg", "h264": ".h264"}
@@ -58,7 +76,7 @@ REPLACE_WAIT_S = 0.02
 def runs_root(root: str | Path | None = None) -> Path:
     if root is not None:
         return Path(root)
-    return Path(os.environ.get("AUBG_RUNS_DIR") or DEFAULT_ROOT)
+    return Path(env_setting("AUBG_RUNS_DIR") or DEFAULT_ROOT)
 
 
 def local_name(ref: str, fallback: str = "file") -> str:
@@ -91,6 +109,17 @@ def _beside(p: Path) -> tuple[Path, Path]:
     """Where the content of ``p`` waits until ``p`` holds it, and where it stays when
     Windows refuses ``p``."""
     return p.with_name(f".{p.name}.tmp"), p.with_name(f"{p.stem}-new{p.suffix}")
+
+
+def _private(path: str, flags: int) -> int:
+    return os.open(path, flags, 0o600)
+
+
+def has_numbers(result: Result) -> bool:
+    o = result.outcome
+    if o is None or not o.available:
+        return False
+    return o.placement is not None or o.kills is not None
 
 
 class RunStore:
@@ -179,10 +208,14 @@ class RunStore:
 
     def append_jsonl(self, name: str, record: dict[str, Any]) -> Path:
         p = self.path(name)
-        with p.open("a", encoding="utf-8") as f:
-            f.write(
-                json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
-            )
+        line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+        # The reasoning is in it: a new file is for this user only, as the trace is.
+        with open(p, "a+b", opener=_private) as f:
+            if f.seek(0, os.SEEK_END):
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":  # a line a full disk cut: it spoils no other
+                    line = "\n" + line
+            f.write(line.encode())
         return p
 
     def log_act(self, record: dict[str, Any]) -> Path:
@@ -190,6 +223,32 @@ class RunStore:
 
     def log_usage(self, record: dict[str, Any]) -> Path:
         return self.append_jsonl("usage.jsonl", record)
+
+    def append_bytes(self, name: str, data: bytes) -> int | None:
+        """Append to a binary record; where in the file it starts."""
+        with self.path(name).open("ab") as f:
+            offset = f.tell()
+            f.write(data)
+        return offset
+
+    def save_result(self, result: Result) -> Result | None:
+        """Keep the server's *result*. When the server no longer has the numbers and
+        the saved result does, nothing is written, and the answer is *result* with the
+        saved numbers: its state and reason stay the server's (#596)."""
+        if not has_numbers(result) and (kept := self.saved_result()) is not None:
+            return result.model_copy(update={"outcome": kept.outcome})
+        self.write_json(RESULT, result.model_dump(mode="json"))
+        return None
+
+    def saved_result(self) -> Result | None:
+        """This game's saved result, when it has the numbers."""
+        try:
+            kept = Result.model_validate_json((self.dir / RESULT).read_bytes())
+        except (OSError, ValueError):
+            return None
+        return (
+            kept if kept.session_id == self.session_id and has_numbers(kept) else None
+        )
 
     def save_last_reply(self, reply: ActReply) -> Path:
         return self.write_json("last_reply.json", reply.model_dump(mode="json"))
@@ -220,7 +279,7 @@ class RunStore:
         if not p.exists():
             return []
         out = []
-        for line in p.read_text("utf-8").splitlines():
+        for line in p.read_text("utf-8", errors="replace").splitlines():
             try:
                 rec = json.loads(line)
             except ValueError:
@@ -273,6 +332,120 @@ def current_session(root: str | Path | None = None) -> str | None:
         return None
     sid = p.read_text("utf-8").strip()
     return sid or None
+
+
+# --------------------------------------------------------------- one play a game
+
+
+@contextlib.contextmanager
+def play_lock(run: RunStore) -> Iterator[None]:
+    """Hold *run* for one ``aubg play``, until the block or the process ends. Raises
+    :class:`AubgError` while another one on this computer has it: both would pay for
+    model calls, and the acts of one would be late for the other's frames. A folder
+    that takes no lock stops no game."""
+    try:
+        fd = os.open(run.path(PLAY_LOCK), os.O_RDWR | os.O_CREAT, 0o666)
+    except OSError:
+        yield
+        return
+    try:
+        try:
+            if sys.platform == "win32":
+                from aubg.adapters.windows import lock
+
+                lock(fd)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as err:
+            if err.errno in (errno.EAGAIN, errno.EACCES, errno.EDEADLK):
+                raise _already_playing(run.session_id, os.read(fd, 20)) from None
+        else:
+            with contextlib.suppress(OSError):  # a full disk: held all the same
+                os.ftruncate(fd, 0)
+                os.write(fd, str(os.getpid()).encode())
+        yield
+    finally:
+        os.close(fd)
+
+
+def _already_playing(sid: str, owner: bytes) -> AubgError:
+    pid = owner.decode("ascii", "ignore").strip()
+    who, stop = "Another aubg play", "Stop it first"
+    if pid.isdigit():
+        who += f" (process {pid})"
+        stop += f" ({stop_command(int(pid))})"
+    return AubgError(
+        0,
+        "already_playing",
+        f"{who} on this computer plays game {sid} already, so this one did not start. "
+        f"{stop} if you want to go on with this command.",
+    )
+
+
+def stop_command(pid: int) -> str:
+    """How to stop a process in this system's own shell."""
+    return f"taskkill /F /PID {pid}" if sys.platform == "win32" else f"kill {pid}"
+
+
+# ----------------------------------------------------------------- what was declared
+
+
+def note_declared(
+    session_id: str,
+    model: str | None,
+    root: str | Path | None = None,
+    *,
+    harness: str | None = None,
+    reasoning_budget: str | None = None,
+) -> None:
+    """Keep the model a start declared, for ``aubg result --all``, and with a
+    *harness* the names for :func:`declared_names`. A game keeps the names of its first
+    start: a later one that only comes back to it changes nothing on the server. The
+    game has started: a folder that cannot be written changes nothing."""
+    if not model or declared_model(RunStore(session_id, root)):
+        return
+    names = {"model": model, "harness": harness, "reasoning_budget": reasoning_budget}
+    record = json.dumps({k: v for k, v in names.items() if v}) + "\n"
+    with contextlib.suppress(OSError):
+        RunStore(session_id, root).write_atomic(DECLARED, record.encode())
+
+
+def declared_model(run: RunStore) -> str | None:
+    try:
+        model = json.loads((run.dir / DECLARED).read_text("utf-8"))["model"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return model if isinstance(model, str) and model else None
+
+
+def entry_name(name: str) -> str:
+    """*name* as the leaderboard compares it: case and spacing do not count."""
+    return " ".join(unicodedata.normalize("NFKC", name).split()).casefold()
+
+
+def declared_names(root: str | Path | None = None) -> list[dict[str, str]]:
+    """The ``model``, ``harness`` and, where one was given, ``reasoning_budget`` that
+    each start in this runs directory declared, newest first. A game whose record has
+    no harness (an older one, or ``aubg play``) is left out."""
+    found: list[tuple[float, dict[str, str]]] = []
+    for path in runs_root(root).glob(f"*/{DECLARED}"):
+        try:
+            record = json.loads(path.read_text("utf-8"))
+            names = {
+                k: record[k]
+                for k in ("model", "harness", "reasoning_budget")
+                if record.get(k)
+            }
+            written = path.stat().st_mtime
+        except (OSError, ValueError, AttributeError):
+            continue
+        if {"model", "harness"} <= names.keys() and all(
+            isinstance(v, str) for v in names.values()
+        ):
+            found.append((written, names))
+    return [names for _, names in sorted(found, key=lambda f: f[0], reverse=True)]
 
 
 # ------------------------------------------------------------ pending start

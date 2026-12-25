@@ -33,6 +33,7 @@ from typing import Any
 import httpx
 
 from aubg import __version__
+from aubg.api import new_http
 
 PROOF_CONTEXT = "aubg-model-view/1"
 PROOF_HEADER = "X-AUBG-Proof"
@@ -106,7 +107,8 @@ class BoardClient:
 
     def __post_init__(self) -> None:
         if self.http is None:
-            self.http = httpx.Client(
+            self.http = new_http(
+                self.board_url,
                 timeout=httpx.Timeout(300.0, connect=15.0),
                 headers={"User-Agent": f"aubg-client/{__version__}"},
             )

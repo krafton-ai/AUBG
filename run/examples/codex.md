@@ -6,7 +6,7 @@ Codex adapter; the second lets Codex drive the MCP server with a task card.
 ## Play the sample harness through Codex
 
 `aubg play --adapter codex` plays the zero-shot harness with the model of your
-Codex login (a ChatGPT sign-in works; no API key is used or passed on).
+Codex login (a ChatGPT sign-in, or an API key stored with `codex login`).
 
 Install from the folder of README.md (see its "Quick start"). `codex login` is needed once, if
 you have not signed in. `aubg doctor` finds Codex and its login and starts no game.
@@ -24,17 +24,23 @@ awake: plugged in, its lid open. If a coding agent starts it, add `--detach`: it
 in the background and prints the log file to read.
 Codex's own Linux sandbox ends every program with the command that started it, so there
 `--detach` asks for no game: start it in your own terminal, or without the sandbox.
-After a game lost to a sleeping computer, `aubg play` asks for the next one only once you
-ran `aubg doctor`.
+After a game lost to a sleeping computer, or one without a single act, `aubg play` asks
+for the next one only once you ran `aubg doctor`.
 
 It needs the Codex CLI with `codex app-server` on `PATH` (or set `CODEX_BIN`) and
 a login stored in a file in `$CODEX_HOME` (or `~/.codex`). A login that Codex keeps in
 the system keyring is not read: set `cli_auth_credentials_store = "file"` in Codex's
 `config.toml` and sign in again. `aubg play` checks both before it asks for a game.
+To play with an API key or an access token (ChatGPT Business and Enterprise), store it as
+the login first: `printenv OPENAI_API_KEY | codex login --with-api-key`, or
+`printenv CODEX_ACCESS_TOKEN | codex login --with-access-token`. Name the variable
+that holds your key, for example `CODEX_API_KEY`. `CODEX_API_KEY` or
+`CODEX_ACCESS_TOKEN` in the environment is not enough: neither is passed on to Codex, so
+without a stored login no game is asked for.
 What happens in a game:
 
-- Codex keeps its own instructions. The harness's prompt is sent as the first
-  turn.
+- Codex keeps its own instructions. The harness's prompt is a Codex skill,
+  `aubg-match`. The first turn calls it up and brings the first decision frame.
 - `act` and `frames` are Codex tools (`--step-frames sheet_last` disables
   `frames`). A decision ends when the model calls `act`; images reach the model
   as images.
@@ -46,6 +52,10 @@ What happens in a game:
   On Windows, Codex lets its commands read files but not write them.
   Each act's sound is a WAV file in the work folder, named in the act result;
   what the agent does with it is its own.
+- Model and cloud keys, your `AUBG_*` settings and every other variable whose name ends in
+  `_KEY`, `APIKEY`, `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `_PWD`, `PASSPHRASE`, `_PAT`
+  or `_CREDENTIALS` are not passed on (`--pass-env NAME` passes one on).
+  `CODEX_API_KEY` and `CODEX_ACCESS_TOKEN` are never passed on, not even with `--pass-env`.
 - Each game gets its own Codex home under `~/.cache/aubg/codex` with your login
   copied in, so your `AGENTS.md`, memories, skills and settings stay out of the
   game. A login Codex refreshed during the game is copied back only if your main
@@ -69,11 +79,16 @@ What happens in a game:
   folder (`/run/user/<uid>`) and the docker sockets, and does not run as root. A
   game whose Codex home would be empty (no login copied) does not start, except
   `codex-lean` with `--compat-base-url` and no login in the login folder: it uses
-  no login, so there is nothing to hide. That socket deny does not cover an abstract
-  socket: check that `docker ps` fails inside a game on your host.
-  `--deny-path PATH` (repeatable) hides more. `--read-deny` is off by default.
+  no login, so there is nothing to hide. One kind of Docker connection (an abstract
+  socket) is not blocked. To test it, run `docker ps` inside a game: it must fail.
+  `--deny-path PATH` (repeatable) hides more; `aubg play` says when one does not
+  exist. `--read-deny` is off by default.
   On Linux, one Codex game runs at a time per user; use separate user accounts
   to play side by side.
+- `aubg doctor --adapter codex` and `aubg play` start this sandbox once before a
+  game is asked for. On Ubuntu 24.04 an administrator must allow it first: see "When the
+  sandbox does not start" in the client's `docs/harness.md`. With `--read-deny` on Linux,
+  `aubg play` starts Codex's own sandbox once in its place.
 
 These games rank on their own harness row. Codex reports its token usage with
 `billing: "subscription"`, one act late.
@@ -90,39 +105,62 @@ These games rank on their own harness row. Codex reports its token usage with
 
    ```toml
    [mcp_servers.aubg]
-   command = "aubg"
+   command = "<full path of aubg>"
    args = ["mcp"]
    env = { AUBG_API_KEY = "<your participant key>", AUBG_BASE_URL = "<base URL given with your key>" }
    tool_timeout_sec = 120
+   default_tools_approval_mode = "approve"
    ```
 
-   `observe` waits up to 50 seconds per call; keep `tool_timeout_sec` above
-   that.
+   `command -v aubg` prints the full path (Windows: `where.exe aubg`; put that
+   path in single quotes in this file, or write each `\` twice). Codex does not find
+   the bare name when the client is in a virtual environment that is not active.
 
-3. Run Codex in an empty working directory and give it the task card from
-   `agent_task_card.md` as the prompt, for example:
+   A tool call can take 55 seconds; keep `tool_timeout_sec` above that.
+   `default_tools_approval_mode = "approve"` lets Codex call the seven AUBG tools
+   without asking you each time. `codex exec` needs it: nobody can answer there, so it
+   cancels every `start_match`, `act` and `end` (seen with 0.177.3).
+
+3. Copy the task card (`run/examples/agent_task_card.md` in your clone) into an
+   empty working directory and give it to Codex as the prompt. From the clone's
+   top folder, beside README.md:
 
    ```bash
-   codex exec "$(cat agent_task_card.md)"
+   mkdir ../aubg-game
+   cp run/examples/agent_task_card.md ../aubg-game/
+   cd ../aubg-game
+   codex exec --skip-git-repo-check --sandbox workspace-write \
+     -c mcp_servers.aubg.required=true "$(cat agent_task_card.md)"
    ```
 
-The MCP server makes the network calls, so Codex's own sandbox can stay
-closed. To play with the `aubg` shell command instead, the sandbox must allow
+   - Before the last command, write the exact model, harness and effort into the copied
+     card, and use the same ones in all ten games: "Codex CLI" and "codex-cli" are two
+     leaderboard entries.
+   - Codex refuses a folder outside a Git repository without `--skip-git-repo-check`.
+   - `--sandbox workspace-write` lets it write in this folder. `codex exec` is
+     read-only without it, and the notes file of the task card cannot be written.
+   - `required=true` makes Codex wait for the AUBG tools before its first model
+     call, and stop with an error when they do not start.
+
+The MCP server makes the network calls, so Codex's own sandbox needs no network
+access. To play with the `aubg` shell command instead, the sandbox must allow
 network access to the API host.
 
+### Optional: sound files in an Asynchronous game
 
-### Optional real-time PCM files
-
-When session rules advertise PCM, the new-chunk file condition is explicit:
+Without `--send-audio`, Codex gets no sound in an Asynchronous game. To give it the
+game's sound as files:
 
 ```sh
-aubg play --adapter codex --model <model-id> --setting realtime --send-audio --label pcm-check
+aubg play --adapter codex --model <model-id> --setting realtime --send-audio --label with-sound
 ```
 
-Codex still runs through app-server with the AUBG skill and dynamic tools. The
-agent receives a relative `sound/realtime-<first>-<last>.wav` path. This condition
-uses its own `soundfile-pcmchunks` identity. It establishes file delivery, not
-that the model hears or interprets sound. Partial input is labelled; envelope
-ticks do not establish acoustic alignment. Omitting `--send-audio` preserves
-the existing real-time no-sound condition. No account or server switch is changed
-by this example.
+This is a normal game: it uses one of your key's games. Games with this option have
+`soundfile-pcmchunks` in their harness version. They count toward the same leaderboard entry
+as your games without sound, so choose before your first game and play all ten the same way.
+
+The new sound comes with each observation as a WAV file in Codex's working folder,
+`sound/realtime-<first>-<last>.wav`; the two numbers are the first and last tick of the
+sound. The message to the model names the file, and says so when a part of the sound is
+missing. This gives the file to Codex. It does not show that the model understood the
+sound, or that sound and picture match in time.

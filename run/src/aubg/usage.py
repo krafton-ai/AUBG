@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -37,31 +38,58 @@ _INT_FIELDS = (
 _FLOAT_FIELDS = ("audio_seconds_in", "usd_estimate", "model_wall_s", "gpu_seconds")
 
 
+#: Said in ``price_source`` when some calls of a sum have no token counts; the board then
+#: shows the game's cost as partial (docs/costs.md).
+_COVERED = re.compile(r"(\d+) of (\d+) model calls reported usage")
+
+
+def _calls(usage: Usage) -> int:
+    """A record without a call count stands for one call; 0 (a scripted act) stays 0."""
+    return 1 if usage.calls is None else usage.calls
+
+
+def _measured(usage: Usage) -> int:
+    """How many of its calls have both their input and their output tokens in it."""
+    if said := _COVERED.fullmatch(usage.price_source or ""):
+        return int(said[1])
+    if usage.input_tokens is None or usage.output_tokens is None:
+        return 0
+    return _calls(usage)
+
+
 def merge_usage(a: Usage | None, b: Usage | None) -> Usage | None:
-    """Sum calls without representing missing token counts or dollars as zero."""
+    """Sum calls without representing missing token counts or dollars as zero. The counted
+    calls keep their sum: when others have none, ``price_source`` says how many it covers."""
     if a is None:
         return b
     if b is None:
         return a
+    calls = _calls(a) + _calls(b)
+    measured = _measured(a) + _measured(b)
+    short = 0 < measured < calls
     out: dict[str, Any] = {}
     for name in _INT_FIELDS + _FLOAT_FIELDS:
         x, y = getattr(a, name), getattr(b, name)
+        strict = name == "usd_estimate" or (
+            name in ("input_tokens", "output_tokens") and not measured
+        )
         missing = x is None or y is None
-        strict = name in ("input_tokens", "output_tokens", "usd_estimate")
         out[name] = (
             None
             if (missing and strict) or (x is None and y is None)
             else (x or 0) + (y or 0)
         )
-    # A record without a call count stands for one call; 0 (a scripted act) stays 0.
-    out["calls"] = (1 if a.calls is None else a.calls) + (
-        1 if b.calls is None else b.calls
-    )
+    out["calls"] = calls
+    # The tokens are the counted calls': a call without counts does not name their model.
+    counted = [u for u in (a, b) if _measured(u)] if short else [a, b]
     for name in ("provider", "model", "price_source", "billing"):
-        x, y = getattr(a, name), getattr(b, name)
+        x, y = getattr(counted[0], name), getattr(counted[-1], name)
         out[name] = x if x == y else (x if y is None else (y if x is None else "mixed"))
     if out["billing"] == "mixed":
         out["billing"] = None
+    if short:
+        out["usd_estimate"] = None
+        out["price_source"] = f"{measured} of {calls} model calls reported usage"
     return Usage(**out)
 
 

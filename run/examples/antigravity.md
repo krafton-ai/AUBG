@@ -22,8 +22,8 @@ It plays on Linux, macOS and Windows. On Windows the login needs one more step
 is busy. Keep the `aubg play` process running until the game ends, and keep the computer
 awake: plugged in, its lid open. If a coding agent starts it, add `--detach`: it runs on
 in the background and prints the log file to read.
-After a game lost to a sleeping computer, `aubg play` asks for the next one only once you
-ran `aubg doctor`.
+After a game lost to a sleeping computer, or one without a single act, `aubg play` asks
+for the next one only once you ran `aubg doctor`.
 
 It needs `agy` on `PATH` or in `~/.local/bin` (or set `AGY_BIN`) and a login in
 `~/.gemini/antigravity-cli/antigravity-oauth-token` (set `AGY_GEMINI_DIR` for
@@ -32,7 +32,9 @@ Antigravity subscription should pay for the games. The adapter accepts only
 that kind of login (`"auth_method": "consumer"` in the file) and refuses a
 Gemini API key, a Gemini Enterprise or a pay-as-you-go cloud login, whose use
 is billed by the token. Where `agy` keeps the login in the system keyring
-instead of that file, the adapter finds no login.
+instead of that file, the adapter finds no login, and signing in again does not help by
+itself. On a Mac that keyring is the Keychain. The setting [below](#on-windows) should make
+`agy` keep the login in the file there too; we have not tried it on a Mac.
 
 `--model` is an Antigravity model, for example `gemini-4-neon` or
 `gemini-4-carbon` (the names `agy` shows, such as `Gemini 4 Neon`, work too),
@@ -40,7 +42,8 @@ and `--effort` one of `low`, `medium` (the default), `high`, `xhigh` and `max`.
 The adapter picks the model the session offers at that effort (`gemini-4-neon`
 at `high` is `Gemini 4 Neon (High)`); a model offers only some efforts (Gemini
 4 Carbon: `low`, `medium` and `high`), and an effort it does not offer stops
-the game before it starts, naming the models it does offer.
+the game before it starts, naming the models it does offer. For this `aubg play` opens
+a session of `agy` and ends it again before it asks for a game; no prompt is sent.
 
 What happens in a game:
 
@@ -48,7 +51,9 @@ What happens in a game:
   first message, then the first decision frame. A decision ends when the model
   calls `act`.
 - `act` and `frames` are the tools the model uses (`--step-frames sheet_last`
-  disables `frames`). Images reach the model as images.
+  disables `frames`). A frame that comes as a message reaches the model as an image.
+  Antigravity saves the full-size frame in the result of `act` as a file and names
+  the file there; the model opens it to see the frame.
 - Antigravity's basic tools stay on: commands in the game's work folder, reading
   and viewing files, writing and editing files in the work folder, and web
   search. Anything else is off. Each act's sound is a WAV file in the work
@@ -57,8 +62,10 @@ What happens in a game:
   with only your login copied in, so your settings, skills, plugins and memory
   stay out of the game. A login refreshed during the game is copied back, the
   older file kept as `antigravity-oauth-token.bak-aubg`. Model
-  and cloud keys and your `AUBG_*` settings are not passed on. The folder is
-  deleted when the game ends or you stop it.
+  and cloud keys and your `AUBG_*` settings are not passed on, and no other variable
+  whose name ends in `_KEY`, `APIKEY`, `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `_PWD`,
+  `PASSPHRASE`, `_PAT` or `_CREDENTIALS` is either (`--pass-env NAME` passes one on).
+  The folder is deleted when the game ends or you stop it.
   One that was killed outright leaves its `game-*` folder, with that copy of your
   login, until your next Antigravity game removes it. A login that
   game refreshed goes back first to the folder it came from, unless you signed in there
@@ -71,7 +78,14 @@ What happens in a game:
   logins, git and GitHub logins and other games' folders are hidden. Antigravity
   needs the network to reach its model, so commands the model runs have the
   network too. The game's own login is readable inside the sandbox, as
-  Antigravity needs it.
+  Antigravity needs it, and so is every other file you can read.
+- **Without `bwrap`, and always on macOS, there is no sandbox:** commands the model runs can
+  read, change and send any file you can. To keep all your files out of reach, play from a
+  separate user account that holds nothing else ("When no sandbox runs" in the client's
+  `docs/harness.md`).
+- `aubg doctor --adapter antigravity` and `aubg play` start this sandbox once before a
+  game is asked for. On Ubuntu 24.04 an administrator must allow it first: see "When the
+  sandbox does not start" in the client's `docs/harness.md`.
 
 These games rank on their own harness row. Antigravity reports token usage with
 `billing: "subscription"`. Antigravity waits at most 3 minutes for one tool call,
@@ -104,6 +118,7 @@ again.
 - The game tools are reached through a port that only this computer can connect to, with a
   new secret for each game. The secret is in the game's folder.
 - There is no sandbox. Another program that runs as you is not stopped, as on macOS: it can
-  read the game's folder and your own login. A command the model runs can do the same.
+  read the game's folder and your own login. A command the model runs can do the same, and
+  can read, change and send any other file you can.
 - When the game ends, all programs the agent started end too, also when the client is killed.
   If you do not play again after a killed game, delete its `game-*` folder by hand.

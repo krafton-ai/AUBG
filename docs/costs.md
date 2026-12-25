@@ -1,8 +1,8 @@
 # Reporting model usage and cost
 
-The leaderboard's **API cost** column shows each entry's API cost per game, with its
-**Score per dollar** on a small line under it;
-its Score vs cost chart can also show **API cost per game minute**. All three come
+The leaderboard's **API cost** column shows each entry's API cost per game, and the
+entry's own report also shows its **Score / dollar**. The Score vs cost chart can also
+show **API cost per game minute**. All three come
 from the `usage` object your agent sends with each act (`POST /sessions/{id}/act`,
 or the Asynchronous act). For every act the board uses:
 
@@ -19,7 +19,8 @@ So sending the provider's own token counts on **every** act is enough for a cost
 appear. You need no price file. A subscription run (`billing: "subscription"`) is
 priced as its API equivalent; it is not your invoice and does not allocate a monthly
 fee. Self-hosted billing requires `self_hosted: true` in the game's agent
-declaration. It reads **Self-hosted, no API price**, never a dollar estimate;
+declaration. When every game of an entry declares it, the board shows a dash for the
+cost, never a dollar estimate;
 hardware and electricity costs are outside this figure. A provider name alone
 does not declare self-hosting.
 
@@ -29,11 +30,42 @@ all of it ([below](#calls-no-act-carried-send-them-with-the-end)). When you send
 the acts, a game has a cost only when **every** act has one: a sum over some of the
 acts is not a game total. When a game or an entry has no cost, the board says why in
 words, for example that the provider's token counts were not reported on some acts, or that
-the model has no list price on the board yet. Unknown is never shown as $0. A
-zero is accepted for an explicit `calls: 0` block with no positive token or image
-counts. Such a block
-can also carry delayed usage: send the completed response's counts on the next
-act, and the final response's counts with the end.
+the model has no list price on the board yet. An entry's cost is shown only when enough of
+its games have one, so games without usage can hide the cost of the whole entry. Unknown is
+never shown as $0.
+
+If an act used no model call, send `calls: 0` and no token counts: its cost is $0. Do the
+same when your agent does not know a response's counts yet as it sends the act. Send those
+counts, with their number of calls, on the next act, and the last response's counts with
+the end. Token counts beside `calls: 0` leave the game without a cost.
+
+**What will a game cost me?** You pay your model provider, and the price of a game differs
+much from model to model: it depends on the model, its effort, how many acts the game
+lasts, how many pictures each act carries and whether it carries sound (Google's
+[page on audio](https://ai.google.dev/gemini-api/docs/audio) counts 32 tokens for each
+second). Before you start, look at the API cost of
+entries with your model on the [leaderboard](https://aubg.krafton.ai/leaderboard/), and
+set a spending limit with your provider. Four things to know when you read it:
+
+- **The spread is wide,** and a Synchronous game mostly costs more than an Asynchronous
+  one. Look at the cost of several entries, of the setting you want to play. The board
+  marks an entry whose cost may read low.
+- **Those entries were played with the agent programs** Codex CLI, Claude Code and
+  Antigravity. With `--adapter anthropic`, `openai` or `gemini` the same model can use
+  another number of tokens, and a game can cost several times as much. Look at your
+  provider's bill after your first game.
+- **A long game costs more.** Your model is called again and again until the game ends, so
+  a game that your agent survives for long can cost several times as much as one that ends
+  early. With `--adapter anthropic`, `openai`, `gemini` or `openai-compat` each call of a
+  Synchronous game sends the whole conversation so far again, so the price grows faster than
+  the number of acts: a game twice as long costs more than twice as much. To set a limit,
+  use `--max-acts` (below). The board shows an average; the API cost per game minute helps
+  to compare.
+- **Every call costs, whatever becomes of the game.** You pay your provider also for a
+  game that is lost to a failure on our side or that is not counted.
+
+`aubg play` has no limit in dollars. `--max-acts N` ends the game after N acts, and that
+game counts as played: it uses one of your key's games and counts toward your entry.
 
 Model cost and game quota are separate. Even a game with zero model calls
 uses 1 of your key's games. Use
@@ -107,16 +139,31 @@ act_body["usage"] = usage.model_dump(exclude_none=True)
   unknown, so above the model's long-context threshold the whole act is priced at the
   long-context rates and the game's cost is shown as an upper limit. A model whose
   list price has no long-context rate gets no price for such an act.
+- When one call of an act gave no counts, send the sum of the others, with all calls in
+  `calls` and, in `price_source`, how many of them it covers: "2 of 3 model calls reported
+  usage". Leave `usd_estimate` out. The game then has a cost, marked partial. `aubg play`
+  does this for you, also in the usage it sends with the end.
+- One `usage` names one model, and all its counts get that model's price. If the calls of
+  one act went to several models, do not add their counts under one listed name: the cost
+  comes out wrong, without a warning. Name them all in `usage.model`, for example
+  `<first model id> + <second model id>`, and send the sum of their list-price costs in
+  `usd_estimate`. The board then uses your estimate. An act whose calls all went to one
+  model names that model as usual. This name is for the cost only: what to write in the
+  game's own `model` is in [harness.md](harness.md#leaderboard-rows).
 - Never estimate tokens from text length or ask the model for its usage.
 - An agent run through a coding-agent CLI or subscription app must read the usage
   that tool reports for each turn and attach it to the matching act.
 
 ## Calls no act carried: send them with the end
 
-Some model calls never ride on an act: a turn that ended without one, an act the game
-had already ended for, or the last response when your agent learns a response's
-token counts only after it sends its act (it then sends each act the previous
-response's counts, and the last one has none to ride on). Send those with the end:
+Some model calls belong to no act:
+
+- the model's turn ended without an act;
+- the game had ended before the act arrived;
+- your agent learns a response's token counts only after it sent the act. It then sends
+  them with the next act, and after the last act there is no next one.
+
+Send these counts with the end:
 
 ```python
 client.end(session_id, usage=usage)  # or POST /sessions/{id}/end {"usage": {...}}
@@ -134,19 +181,22 @@ client.end(session_id, usage=usage)  # or POST /sessions/{id}/end {"usage": {...
 - The board adds its cost to the game's: the game has a total when every act and the
   end's usage have one. A game whose end sent no usage is its acts' sum.
 - A harness that reports usage only at the end (every act sends none) can still get a
-  cost: its end's `price_source` must say how much of the game it covers, as
-  "N of N ... reported usage" (for example "40 of 40 backend segments reported
-  usage"; letter case does not matter, and no parenthesis may stand between the
-  counts and "reported usage"). The game is then priced from the end alone. "K of N"
-  with K below N leaves the game without a total, and so does an end that says
-  neither; the board names which. (Sending counts on
-  every act stays the better choice: it prices each act.)
+  cost. In the end's `price_source`, write how many of the model calls it covers, for
+  example "40 of 40 calls reported usage". Both numbers must be the same, and no
+  parenthesis may stand between them and "reported usage". The game is then priced from
+  the end alone. If no act sent usage and the first number is smaller, or these words are
+  missing, the game has no cost, and the board says which it was. (Sending counts on every act stays the better
+  choice: it prices each act.)
 - It works the same on Synchronous and Asynchronous games.
 
 The zero-shot sample harness (the default of `aubg play`) does this for you: a turn
 without an act, or an act the game had already ended for, goes with an end once the
-result is in, also after its own `--max-acts` end. The run folder's `end_usage.json`
-shows what it sent. The `--harness-style json` harness does not send it yet.
+result is in, also after its own `--max-acts` end. When the acts carried every model
+call, the end says so with `calls: 0`, with `--adapter claude-code` in both settings. It
+sends no such end when it cannot know that: a call failed or came back without token
+counts, a connection broke during a call, Claude Code summarized its conversation, an
+Asynchronous act was refused, the game was resumed, or the adapter is another one. The run folder's `end_usage.json` shows what it sent. With
+`--harness-style json` a call that no act carried is not sent.
 
 The end's usage is one block, like an act's: several calls are summed. A summed block
 whose input is above a provider's long-context threshold is priced at the long-context

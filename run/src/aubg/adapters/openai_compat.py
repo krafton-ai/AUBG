@@ -11,7 +11,7 @@ The key, if the endpoint needs one, is read from ``OPENAI_COMPAT_API_KEY``.
 from __future__ import annotations
 
 import base64
-import os
+import ipaddress
 import time
 from typing import Any
 
@@ -34,12 +34,24 @@ from aubg.adapters.base import (
     decision_from_answer,
     extract_json_object,
     first_call_refused,
+    no_answer_in_time,
     parse_arguments,
     quota_used_up,
     refused_at_first,
     usage_limit,
 )
+from aubg.api import new_http
+from aubg.network import env_setting
 from aubg.wire.models import ReasoningKind, Usage
+
+
+def _own_network(host: str) -> bool:
+    """Whether *host* is this machine or one of its own network: a private address, or
+    a name without a dot."""
+    try:
+        return ipaddress.ip_address(host).is_private
+    except ValueError:
+        return "." not in host
 
 
 class OpenAICompatAdapter:
@@ -61,17 +73,43 @@ class OpenAICompatAdapter:
         self_hosted: bool = True,
         **_: Any,
     ) -> None:
-        url = base_url or os.environ.get("OPENAI_COMPAT_BASE_URL")
+        url = base_url or env_setting("OPENAI_COMPAT_BASE_URL")
         if not url:
             raise AdapterError("set --compat-base-url or OPENAI_COMPAT_BASE_URL")
         self.model = model
         self.provider = provider
         self.base_url = url.rstrip("/")
-        self._key = api_key or os.environ.get("OPENAI_COMPAT_API_KEY")
+        try:
+            at = httpx.URL(self.base_url)
+        except httpx.InvalidURL:
+            at = httpx.URL("")
+        if at.scheme not in ("http", "https") or not at.host:
+            # No whole address in the text: the progress lines leave addresses out.
+            raise AdapterError(
+                "the address of your model server (--compat-base-url or "
+                "OPENAI_COMPAT_BASE_URL) must begin with http or https, then :// and "
+                "the server's name"
+            )
+        self._key = api_key or env_setting("OPENAI_COMPAT_API_KEY")
         self._max_tokens = max_tokens
-        self._http = http or httpx.Client()
+        self._http = http or new_http(self.base_url)
         self._self_hosted = self_hosted
         self._answered = False  # whether the endpoint answered a model call yet
+
+    @property
+    def notice(self) -> str | None:
+        """What to tell the player before a game: a server that is not their own usually
+        needs a key, and none is sent."""
+        try:
+            host = httpx.URL(self.base_url).host
+        except httpx.InvalidURL:  # the first call says what is wrong with it
+            return None
+        if self._key or not host or _own_network(host):
+            return None
+        return (
+            "OPENAI_COMPAT_API_KEY is not set, so the calls to your model server carry "
+            "no key. If it needs one, set that variable: this adapter reads no other."
+        )
 
     def _refused(self, resp: httpx.Response) -> AdapterError:
         status = resp.status_code
@@ -122,7 +160,9 @@ class OpenAICompatAdapter:
                 timeout=inp.timeout_s,
             )
         except httpx.HTTPError as exc:
-            raise AdapterError(f"model call failed: {exc}") from exc
+            raise call_missed(
+                f"model call failed: {exc}", timed_out=no_answer_in_time(exc)
+            ) from exc
         wall = time.monotonic() - t0
         if resp.status_code != 200:
             raise self._refused(resp)
@@ -245,7 +285,9 @@ class OpenAICompatAdapter:
                 timeout=inp.timeout_s,
             )
         except httpx.HTTPError as exc:
-            raise AdapterError(f"model call failed: {exc}") from exc
+            raise call_missed(
+                f"model call failed: {exc}", timed_out=no_answer_in_time(exc)
+            ) from exc
         wall = time.monotonic() - t0
         if resp.status_code != 200:
             raise self._refused(resp)

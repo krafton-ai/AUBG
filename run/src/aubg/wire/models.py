@@ -26,10 +26,15 @@ from pydantic import (
 )
 
 #: Said wherever a participant names something the boards show: the application's
-#: nickname, a session's label and the declared model, harness and harness version.
+#: nickname and the declared model, harness and harness version.
 PUBLIC_NAME_NOTICE = (
     "Shown publicly. Do not enter personal information "
     "(such as your real name, email or phone number)."
+)
+#: Said wherever a participant writes a session's label.
+LABEL_NOTICE = (
+    "Kept in the game's record, not shown on the public pages. Do not enter personal "
+    "information (such as your real name, email or phone number)."
 )
 
 SessionId = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
@@ -218,8 +223,9 @@ class AgentInfo(_Request):
     )
     harness_version: str | None = Field(
         default=None,
-        description="Your harness build (a hash or version); a new value starts a "
-        f"new leaderboard row. {PUBLIC_NAME_NOTICE}",
+        description="Your harness build (a hash or version). Every version counts "
+        "toward the same leaderboard entry; a rank needs a version in every game. "
+        f"{PUBLIC_NAME_NOTICE}",
     )
     self_hosted: bool | None = None
     #: The model's reasoning effort setting for the whole run (score-vs-cost chart).
@@ -250,7 +256,7 @@ class SessionCreate(_Request):
         min_length=1,
         max_length=120,
         description="Your model and harness, such as 'my-model + my-harness v1'; "
-        f"never a person's name. {PUBLIC_NAME_NOTICE}",
+        f"never a person's name. {LABEL_NOTICE}",
     )
     client_token: str = Field(pattern=r"^[A-Za-z0-9._:-]{8,128}$")
     track: Track = Track.t1
@@ -258,7 +264,8 @@ class SessionCreate(_Request):
     client: ClientInfo | None = None
     setting: Setting = Setting.standard
     region: RegionChoice = "auto"
-    #: Client-measured round trip to each region's ping URL, for ``auto`` placement.
+    #: Client-measured round trip to each region's ping URL. Accepted; it does not
+    #: move a game: ``auto`` is the region of your key.
     rtt_hint_ms: dict[Region, float] | None = None
     #: Optional: what act replies carry (:class:`SessionMedia`).
     media: SessionMedia | None = None
@@ -362,7 +369,14 @@ class Rules(_Response):
     track: Track = Track.t1
     setting: Setting = Setting.standard
     map: str
-    opponents: Opponents | None = None
+    #: Read as the object; a server may also send a text (``_v0_opponents``), which
+    #: the published schema must allow.
+    opponents: Opponents | None = Field(
+        default=None,
+        description="Opponents, or a text that begins with their count, such as "
+        "'99 bots', or null.",
+        json_schema_extra=lambda schema: schema["anyOf"].insert(1, {"type": "string"}),
+    )
     client_language: str
     action_space: str
     steps_per_act: tuple[int, int]
@@ -457,7 +471,8 @@ class SessionView(_Response):
     #: The id the game's records and its game page carry (``bs-N`` for a paused
     #: game, ``rt-...`` for a real-time one), once a game machine took it; null
     #: means use ``session_id`` (before a game machine took it, or when both ids are
-    #: the same). The game page opens from either id.
+    #: the same). On the public site the game page opens from this id, or from
+    #: ``session_id`` while this is null.
     board_id: str | None = None
     #: Words for the participant about how an ended game was settled, when the
     #: server has something to say: for example that the client stopped, the game
@@ -487,8 +502,9 @@ class Maintenance(_Response):
     #: server has none.
     next_start: str | None = None
     next_end: str | None = None
-    #: The scheduled window in words, such as "00:00-01:00 UTC every day"; null when
-    #: the server has none.
+    #: The hours of a scheduled window in words, such as "09:00-10:00 KST (00:00-01:00
+    #: UTC)". Not every day has one: ``next_start`` names the next. Null when the server
+    #: has none.
     daily: str | None = None
     #: The operator's note on this maintenance, or null.
     note: str | None = None
@@ -519,6 +535,9 @@ class Me(_Response):
     #: The key's id (``gk-...``), to name in a mail about the key instead of the key
     #: itself; null when the server does not report it.
     key_id: str | None = None
+    #: The newest released client, such as ``0.1.2``; null when the server does not
+    #: say. It only informs: the server refuses no client by its version.
+    client_latest: str | None = None
 
 
 # ------------------------------------------------------------------ observations
@@ -813,8 +832,9 @@ class ApplicationCreate(_Request):
     region: Region | None = None
     #: The version of the participant terms the applicant accepts, as the site shows
     #: it with the terms. Under those terms the video, reasoning and actions of the
-    #: key's games are shown publicly, live and after the game. Leave it out to apply
-    #: without accepting: the games are then not shown.
+    #: key's games are shown publicly, live and after the game. A site that requires
+    #: the terms takes the acceptance only from a person, on the site: it files an
+    #: application sent through the API without one, and its ticket says where to accept.
     accepted_terms: str | None = Field(default=None, pattern=r"^[A-Za-z0-9._-]{1,64}$")
     #: ``true``: the applicant confirms being 14 or older; under-14s may not
     #: participate. A site that requires it refuses an application without ``true``.

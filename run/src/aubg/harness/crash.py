@@ -14,22 +14,34 @@ summary (``summary.crash``: the words for the participant, with the server's
 script that plays games in a loop still stops at a crash, and the game is not left
 running. ``aubg play`` prints the words and the full error, and exits 1.
 
+A lost network is not a crash. The calls of the game keep trying for as long as the
+server holds it (:meth:`aubg.api.AubgClient.wait_out_losses`); when they give up, no
+end is sent, since nothing says that the game is over: :class:`HarnessCrashed` is
+raised with ``summary.gave_up`` in place of ``summary.crash``, and the game can be
+resumed if the server still has it. A crash whose end cannot be sent leaves the game
+open in the same way, and its words say how to resume it.
+
 The server gives a game back only when its own records confirm the report (it
 failed, with a 5xx answer, the request the client stopped on), within a per-key
 allowance.
 
 Some API errors are raised as before, without an end: the game is already over
 (409 ``not_playing``, or its view says it ended), the server is in maintenance (it
-stops the game itself, as its own end), or the key or the session is refused (401,
-403, 404: an end would be refused too).
+stops the game itself, as its own end), the key or the session is refused (401,
+403, 404: an end would be refused too), or the game plays in the other setting (409
+``wrong_setting``: this command cannot play it, and the game is not at fault).
 
 The message never carries what follows a word that may introduce a credential
 (``Authorization``, ``Bearer``, ``token``, ``password``…): it is cut there.
 
 An error before the game started (a refused start, a session already open) is raised
 as before: there is no game to end. So is every error of a command that resumed a game
-and has had no act accepted (a runs folder it cannot write to, a missing program): the
-game stays open, and the right command plays on. Ctrl-C is not a crash.
+and has had no act accepted (such as a missing program): the game stays open, and the
+right command plays on.
+
+Ctrl-C is not a crash, and neither is a terminate signal: the game stays open. A second
+Ctrl-C can break into the clean-up of the first one, and Python then raises another error
+("release unlocked lock"); :func:`user_stop` finds the stop behind it.
 """
 
 from __future__ import annotations
@@ -42,6 +54,7 @@ from typing import TYPE_CHECKING
 
 from aubg import __version__
 from aubg.api import MAINTENANCE, AubgError
+from aubg.harness.result import mark_result_unread, result_unread
 from aubg.progress import report
 from aubg.wire.models import CrashReport
 
@@ -118,30 +131,58 @@ def crash_report(exc: BaseException, *, acts: int) -> CrashReport:
 
 
 class HarnessCrashed(RuntimeError):
-    """The harness crashed after its game started, and the game was ended with a
-    crash report. ``summary``: the run so far; ``summary.crash`` holds the words
-    for the participant. The original error is the ``__cause__``."""
+    """The harness stopped after its game started. It crashed, and the game was ended
+    with a crash report: ``summary.crash`` holds the words for the participant. Or it
+    lost the network and left the game open: ``summary.gave_up`` says so, and
+    ``summary.crash`` is None. ``summary``: the run so far. The original error is the
+    ``__cause__``."""
 
     def __init__(self, summary: RunSummary) -> None:
-        super().__init__(summary.crash or "the harness crashed")
+        super().__init__(summary.crash or summary.gave_up or "the harness crashed")
         self.summary = summary
+
+
+def user_stop(exc: BaseException) -> BaseException | None:
+    """The Ctrl-C (or the exit of a terminate signal) that was being handled when
+    *exc* was raised, or None: *exc* is then an error of its own."""
+    seen: set[int] = set()
+    err: BaseException | None = exc
+    while err is not None and id(err) not in seen:
+        if isinstance(err, KeyboardInterrupt | SystemExit):
+            return err
+        seen.add(id(err))
+        err = err.__context__
+    return None
 
 
 def run_guarded(harness: SampleHarness) -> RunSummary:
     """``harness.run()``; a crash after the game started ends the game with a
-    crash report, then raises :class:`HarnessCrashed`."""
+    crash report, and a lost network leaves it open. Both raise
+    :class:`HarnessCrashed`. An error that came out of the user's stop is raised
+    as that stop."""
     try:
         return harness.run()
     except Exception as exc:
+        if (stop := user_stop(exc)) is not None:
+            if result_unread(exc):
+                mark_result_unread(stop)
+            raise stop from None
         sid = harness.session_id
         summary = harness.summary
         if sid is None or (summary is not None and summary.result is not None):
             raise  # no game yet, or its result is read: nothing to end
-        if harness._not_played_on(summary.acts if summary is not None else 0):
+        if harness._not_played_on(summary.own_acts if summary is not None else 0):
             raise  # the command failed, not the game: the right one plays on
         # The run already failed: its own requests from here keep the ordinary
         # budget, never the wait a queued session gets through a server outage.
         harness.client.leave_queue_wait(sid)
+        if (
+            isinstance(exc, AubgError)
+            and exc.network_lost
+            and not exc.queue_wait_timeout
+            and not harness.ending_seen
+        ):
+            raise HarnessCrashed(_left_open(harness, sid, exc)) from exc
         if isinstance(exc, AubgError) and _not_ours_to_end(harness, sid, exc):
             raise
         raise HarnessCrashed(_crashed(harness, sid, exc)) from exc
@@ -152,20 +193,39 @@ def run_guarded(harness: SampleHarness) -> RunSummary:
 
 #: API answers after which the client does not end the game (module docstring).
 _NO_END_STATUSES = frozenset({401, 403, 404})
+_NO_END_CODES = frozenset({MAINTENANCE, "not_playing", "wrong_setting"})
 
 
 def _not_ours_to_end(harness: SampleHarness, sid: str, err: AubgError) -> bool:
-    if err.status in _NO_END_STATUSES or err.code in (MAINTENANCE, "not_playing"):
+    if err.status in _NO_END_STATUSES or err.code in _NO_END_CODES:
         return True
-    return harness._game_over(sid)
+    return harness.ending_seen or harness._game_over(sid)
 
 
-def _crashed(harness: SampleHarness, sid: str, exc: Exception) -> RunSummary:
+def _summary(harness: SampleHarness, sid: str) -> RunSummary:
     from aubg.harness.loop import RunSummary
 
     summary = harness.summary
     if summary is None or summary.session_id != sid:
         summary = RunSummary(session_id=sid, setting=harness.cfg.setting)
+    return summary
+
+
+def _left_open(harness: SampleHarness, sid: str, err: AubgError) -> RunSummary:
+    """The server did not answer for as long as it holds a silent game: no end."""
+    summary = _summary(harness, sid)
+    summary.gave_up = f"{err.code}: {err.detail}"
+    summary.errors.append(summary.gave_up)
+    with contextlib.suppress(OSError):  # a full disk must not hide the loss
+        harness.say_model_notes(summary)
+    report("%s", summary.gave_up, phase="The server does not answer.")
+    return summary
+
+
+def _crashed(harness: SampleHarness, sid: str, exc: Exception) -> RunSummary:
+    from aubg.harness.loop import resume_words
+
+    summary = _summary(harness, sid)
     crash = crash_report(exc, acts=summary.acts)
     said = f"Your client crashed at act {crash.act}: {crash.error}"
     if crash.message:
@@ -177,8 +237,12 @@ def _crashed(harness: SampleHarness, sid: str, exc: Exception) -> RunSummary:
         ).end_note
     except Exception as err:  # the end itself failed: say so, never raise
         summary.errors.append(f"the crash end was not sent: {type(err).__name__}")
-        note = (
-            "The game could not be ended: it ends by itself after its missed decisions."
+        note = "The game could not be ended. " + resume_words(
+            sid,
+            None,
+            harness.cfg.setting,
+            harness.rules,
+            harness.client.away_s,
         )
     if note is None:
         note = (

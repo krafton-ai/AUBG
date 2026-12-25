@@ -91,21 +91,26 @@ from datetime import datetime
 from pathlib import Path
 from typing import IO, Any
 
-from aubg.adapters import isolation
+from aubg.adapters import agent_cli, isolation
 from aubg.adapters.agent_cli import (
     MCP_SERVER,
+    SANDBOX_TRY,
     SHOWN_VERSION,
     McpBridge,
     McpConn,
+    StartGate,
     TraceLog,
     bwrap,
     check_command,
     existing,
     finish_left_games,
+    games_folder,
     inside,
     install_root,
     new_game,
+    no_sandbox_words,
     note_login,
+    passed_names,
     popen,
     private_dirs,
     private_root,
@@ -117,6 +122,8 @@ from aubg.adapters.agent_cli import (
     scrubbed_env,
     secret_files,
     stop_program,
+    try_isolated,
+    try_sandbox,
     write_private,
 )
 from aubg.adapters.agent_trace import (
@@ -126,6 +133,7 @@ from aubg.adapters.agent_trace import (
     agy_harness_tool,
 )
 from aubg.adapters.base import (
+    ENDS_GAME,
     AdapterError,
     AdapterFatal,
     AssistantTurn,
@@ -136,8 +144,11 @@ from aubg.adapters.base import (
     ToolCall,
     ToolResultsTurn,
     UserTurn,
+    answered_late,
     usage_limit,
 )
+from aubg.adapters.tool_socket import check_tool_socket
+from aubg.network import env_setting
 from aubg.progress import report
 from aubg.wire.models import ReasoningKind, Usage
 
@@ -205,7 +216,8 @@ HIDDEN = (
 #: Environment variables Antigravity never gets: a model or cloud key, or a
 #: switch to another login (``AGY_*``: a gateway, Application Default
 #: Credentials), would bill something other than the login; this tool's own
-#: settings are not its.
+#: settings are not its. Any other key goes too (``agent_cli.SECRET_ENDS``):
+#: Antigravity signs in with its login file.
 ENV_DROP = (
     "AUBG_",
     "AGY_",
@@ -387,26 +399,52 @@ class AntigravityAdapter(TracedAdapter):
         timeout_scale: float = 1.0,
         trace: bool | None = None,
         keep_harness_log: bool | None = None,
+        pass_env: tuple[str, ...] = (),
     ) -> None:
         if effort is not None and effort not in EFFORTS:
             raise AdapterError(
                 f"Antigravity takes the effort {', '.join(EFFORTS)}, not {effort!r}"
             )
+        #: Variables the player passes on purpose (``--pass-env``).
+        self._pass_env = passed_names(pass_env, ENV_DROP, ENV_DROP_EXACT)
         self.model = model
         if isolation.required():
             self.harness_wrapper += isolation.WRAPPER_SUFFIX
         self._effort = effort
+        #: What :meth:`_try_session` makes its own adapter with.
+        self._made_with: dict[str, Any] = {
+            "effort": effort,
+            "agy_bin": agy_bin,
+            "login_home": login_home,
+            "games_dir": games_dir,
+            "sandbox": sandbox,
+            "web_search": web_search,
+            "timeout_scale": timeout_scale,
+            "pass_env": pass_env,
+        }
+        #: ``aubg doctor`` without ``--model``: any model of the login will do.
+        self._any_model = False
+        #: ``aubg doctor`` without ``--effort``: any effort of the model will do.
+        self.any_effort = False
         self._agy = (
             agy_bin
-            or os.environ.get("AGY_BIN")
+            or env_setting("AGY_BIN")
             or shutil.which("agy")
             or str(Path.home() / ".local" / "bin" / "agy")
         )
         self._login_home = Path(
-            login_home or os.environ.get("AGY_GEMINI_DIR") or Path.home() / ".gemini"
+            login_home or env_setting("AGY_GEMINI_DIR") or Path.home() / ".gemini"
         ).expanduser()
         login_file = self._login_home / APP_DIR / LOGIN_FILE
         login = _login(login_file)
+        if login is None and sys.platform == "darwin":
+            raise AdapterError(
+                f"no Antigravity login in {login_file}: on a Mac `agy` keeps the "
+                "sign-in in the Keychain, and this adapter reads only that file, so "
+                "signing in again does not help by itself. The Windows part of "
+                "client/run/examples/antigravity.md names the setting with which `agy` "
+                "keeps it in the file; we have not tried it on a Mac"
+            )
         if login is None:
             raise AdapterError(
                 f"no Antigravity login in {login_file}: run `agy` once and sign in "
@@ -426,7 +464,9 @@ class AntigravityAdapter(TracedAdapter):
                 f"(auth_method {method!r}); this adapter plays on an Antigravity "
                 "subscription only: sign in with Google in `agy`"
             )
-        root = isolation.games_root(Path(games_dir or GAMES_DIR).expanduser())
+        root = isolation.games_root(
+            Path(games_dir).expanduser() if games_dir else games_folder(GAMES_DIR)
+        )
         private_root(root, tighten=games_dir is None)
         self._games_dir = root
         self._alive: Any = None  # the game folder's GAME_ALIVE lock
@@ -494,6 +534,7 @@ class AntigravityAdapter(TracedAdapter):
             )
         )
         self._reader_thread: threading.Thread | None = None
+        self._gate = StartGate()
         self._proc: subprocess.Popen[bytes] | None = None
         self._stderr: IO[bytes] | None = None
         self._inbox: queue.Queue[tuple[str, Any] | None] = queue.Queue()
@@ -578,7 +619,12 @@ class AntigravityAdapter(TracedAdapter):
         paths = [Path(os.path.expanduser(p)) for p in HIDDEN]
         paths += sorted(Path.home().glob(".claude*"))
         return existing(
-            [*paths, self._login_home, self._games_dir, self.agent_trace.root]
+            [
+                *paths,
+                self._login_home,
+                *agent_cli.games_folders(GAMES_DIR, self._games_dir),
+                self.agent_trace.root,
+            ]
         )
 
     def argv(self) -> list[str]:
@@ -595,8 +641,10 @@ class AntigravityAdapter(TracedAdapter):
                 read_only=(self._ctl,),
                 cwd=self.workdir,
             )
-        if not self._sandbox:
-            return cmd
+        return self._boxed(cmd) if self._sandbox else cmd
+
+    def _boxed(self, cmd: list[str]) -> list[str]:
+        """``cmd`` in the game's sandbox."""
         hidden = self._hidden()
         return bwrap(
             cmd,
@@ -607,10 +655,17 @@ class AntigravityAdapter(TracedAdapter):
             chdir=self.workdir,
         )
 
+    @property
+    def no_sandbox(self) -> str | None:
+        """What to tell the player when no sandbox is around the agent program."""
+        if self._sandbox or isolation.required():
+            return None
+        return no_sandbox_words(writes=True)
+
     def env(self) -> dict[str, str]:
-        """Antigravity's environment: no model or cloud key, the game's own
-        home, the login kept in its file."""
-        env = scrubbed_env(ENV_DROP, ENV_DROP_EXACT)
+        """Antigravity's environment: no key of the player's, the game's
+        own home, the login kept in its file."""
+        env = scrubbed_env(ENV_DROP, ENV_DROP_EXACT, self._pass_env)
         env["HOME"] = str(self._home)
         if sys.platform == "win32":  # what a program there reads for ``~``
             env["USERPROFILE"] = str(self._home)
@@ -624,9 +679,10 @@ class AntigravityAdapter(TracedAdapter):
         return [{"name": MCP_SERVER, "command": command, "args": args, "env": []}]
 
     def _start(self, inp: ConverseInput) -> None:
-        self._bridge.set_tools(inp.tools)
-        self._bridge.listen()
-        self._log_baseline()
+        with self._gate.starting():
+            self._bridge.set_tools(inp.tools)
+            self._bridge.listen()
+            self._log_baseline()
         self._launch()
 
     def _log_baseline(self) -> None:
@@ -640,8 +696,7 @@ class AntigravityAdapter(TracedAdapter):
             if stat.S_ISREG(st.st_mode):
                 self._log_read.setdefault(path.name, st.st_size)
 
-    def _launch(self) -> None:
-        """Start agy and open its session (the tool server already listens)."""
+    def _start_program(self) -> None:
         # Antigravity's own messages go to the trace log, or to a file whose end
         # an exit error quotes.
         self._stderr = (self._dir / "stderr.txt").open("wb")
@@ -662,6 +717,11 @@ class AntigravityAdapter(TracedAdapter):
             target=self._read, args=(self._gen, self._proc.stdout), daemon=True
         )
         self._reader_thread.start()
+
+    def _launch(self) -> None:
+        """Start agy and open its session (the tool server already listens)."""
+        with self._gate.starting():
+            self._start_program()
         init = self._request(
             "initialize",
             {
@@ -717,6 +777,8 @@ class AntigravityAdapter(TracedAdapter):
                 "agy lists no models for this login: run `agy` and check that it "
                 "signs in and offers a model"
             )
+        if self._any_model:
+            return
         base = slug(self.model)
         full = base
         if self._effort and not base.endswith(f"-{self._effort}"):
@@ -738,6 +800,9 @@ class AntigravityAdapter(TracedAdapter):
                 if effort in (slug(str(o.get("value"))), slug(str(o.get("name")))):
                     level = (str(thought.get("id")), str(o.get("value")))
             pick = find(base) if level is not None else None
+        if pick is None and self.any_effort:
+            if any(slug(text).startswith(base) for pair in listed for text in pair):
+                return
         if pick is None:
             names = ", ".join(sorted({n or m for m, n in listed}))
             raise self._fail(
@@ -844,7 +909,7 @@ class AntigravityAdapter(TracedAdapter):
             if left <= 0:
                 raise TimeoutError
             try:
-                item = self._inbox.get(timeout=left)
+                item = agent_cli.next_message(self._inbox, left)
             except queue.Empty as exc:
                 raise TimeoutError from exc
         if item is None:
@@ -975,10 +1040,12 @@ class AntigravityAdapter(TracedAdapter):
 
     def _stderr_tail(self) -> str:
         try:
-            tail = (self._dir / "stderr.txt").read_bytes()[-400:]
+            said = (self._dir / "stderr.txt").read_bytes()
         except OSError:
             return ""
-        text = tail.decode("utf-8", "replace").strip()
+        text = said.decode("utf-8", "replace").strip()
+        if len(text) > 400:  # a help text ends it; the reason stands first
+            text = f"{text.splitlines()[0][:200]} ... {text[-200:]}"
         return f": {text}" if text else ""
 
     # ------------------------------------------------------------ events
@@ -1210,7 +1277,7 @@ class AntigravityAdapter(TracedAdapter):
                 kind, item = self._get(deadline)
             except TimeoutError as exc:
                 self._interrupt()
-                raise AdapterError("the model did not answer in time") from exc
+                raise answered_late() from exc
             if kind == "call":
                 conn, rid, _params = item
                 self._bridge.refuse(conn, rid, _NO_FRAME_YET)
@@ -1268,10 +1335,38 @@ class AntigravityAdapter(TracedAdapter):
 
     def preflight(self) -> None:
         """Before a game is asked for: the program is installed (the login was
-        checked when the adapter was made)."""
+        checked when the adapter was made), the sandbox starts, and ``agy`` opens a
+        session with the model at its effort."""
         if not isolation.required():
             require_program(self._agy, "Antigravity", "AGY_BIN")
             check_command(self._agy, self.command()[1:], "Antigravity", "AGY_BIN")
+            if self._sandbox:
+                try_sandbox(self._boxed(SANDBOX_TRY))
+            self._try_session()
+            return
+        try_isolated(
+            "antigravity", self._agy, "Antigravity", "AGY_BIN", self._dir.parent
+        )
+
+    def _try_session(self) -> None:
+        """Open a session as a game does and end it, without a prompt: which models and
+        efforts a login has, and whether this ``agy`` takes our command line, only
+        ``agy`` can say, and in the game it would say so after the start. It is an
+        adapter of its own, so nothing of the try is left in the game's folders."""
+        from aubg.harness.stop import quick_presses_wait  # noqa: PLC0415 - a circle
+
+        tried = type(self)(
+            self.model, **self._made_with, trace=False, keep_harness_log=False
+        )
+        tried._any_model = self.model == self.name
+        tried.any_effort = self.any_effort
+        try:
+            check_tool_socket(tried)  # its own words for a home path that is too long
+            tried._start(ConverseInput("", [], [], timeout_s=0))
+        finally:
+            # A second quick Ctrl-C would leave the try's copy of the sign-in behind.
+            with quick_presses_wait():
+                tried.close()
 
     def converse(self, inp: ConverseInput) -> ModelTurn:
         t0 = time.monotonic()
@@ -1283,10 +1378,11 @@ class AntigravityAdapter(TracedAdapter):
         if self._proc is None:
             try:
                 self._start(inp)
-            except AdapterError as err:  # no session: no later turn can play
-                if self._fatal is None:
-                    self._fatal = err
+            except AdapterFatal as err:
+                self._fatal = err
                 raise
+            except AdapterError as err:  # no session: no later turn can play
+                raise self._fail(f"{err}{ENDS_GAME}") from err
         new = inp.turns[self._seen :]
         self._seen = len(inp.turns)
         results = [t for t in new if isinstance(t, ToolResultsTurn)]
@@ -1319,7 +1415,7 @@ class AntigravityAdapter(TracedAdapter):
                     return self._model_turn([], said, t0)
         except TimeoutError as exc:
             self._interrupt()
-            raise AdapterError("the model did not answer in time") from exc
+            raise answered_late() from exc
 
     def _call(self, item: Any, t0: float, said: _Said) -> ModelTurn:
         """A tool call: take what Antigravity said before it, then hand it over."""
@@ -1402,6 +1498,7 @@ class AntigravityAdapter(TracedAdapter):
         """Stop Antigravity, copy a refreshed login back, close the trace and
         remove the game's folders (the work folder's sound files are in the run
         folder)."""
+        self._gate.shut()
         self._stop()
         self._bridge.close()
         self._copy_login_back()

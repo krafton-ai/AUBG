@@ -301,7 +301,7 @@
             }
           ],
           "default": null,
-          "description": "Your harness build (a hash or version); a new value starts a new leaderboard row. Shown publicly. Do not enter personal information (such as your real name, email or phone number).",
+          "description": "Your harness build (a hash or version). Every version counts toward the same leaderboard entry; a rank needs a version in every game. Shown publicly. Do not enter personal information (such as your real name, email or phone number).",
           "title": "Harness Version"
         },
         "model": {
@@ -1161,6 +1161,18 @@
     },
     "Me": {
       "properties": {
+        "client_latest": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Client Latest"
+        },
         "key_id": {
           "anyOf": [
             {
@@ -2026,10 +2038,14 @@
               "$ref": "#/$defs/Opponents"
             },
             {
+              "type": "string"
+            },
+            {
               "type": "null"
             }
           ],
-          "default": null
+          "default": null,
+          "description": "Opponents, or a text that begins with their count, such as '99 bots', or null."
         },
         "optional_act_fields": {
           "items": {
@@ -2169,7 +2185,7 @@
           "type": "string"
         },
         "label": {
-          "description": "Your model and harness, such as 'my-model + my-harness v1'; never a person's name. Shown publicly. Do not enter personal information (such as your real name, email or phone number).",
+          "description": "Your model and harness, such as 'my-model + my-harness v1'; never a person's name. Kept in the game's record, not shown on the public pages. Do not enter personal information (such as your real name, email or phone number).",
           "maxLength": 120,
           "minLength": 1,
           "title": "Label",
@@ -2663,6 +2679,7 @@
         }
       },
       "required": [
+        "type",
         "act_id",
         "seen_tick",
         "reasoning",
@@ -2713,6 +2730,7 @@
         }
       },
       "required": [
+        "type",
         "act_id",
         "seen_tick",
         "received_tick",
@@ -2755,6 +2773,7 @@
         }
       },
       "required": [
+        "type",
         "act_id",
         "code",
         "detail"
@@ -2784,6 +2803,9 @@
           "type": "string"
         }
       },
+      "required": [
+        "type"
+      ],
       "title": "StreamEnd",
       "type": "object"
     },
@@ -2811,6 +2833,7 @@
         }
       },
       "required": [
+        "type",
         "state"
       ],
       "title": "StreamEnded",
@@ -2841,6 +2864,7 @@
         }
       },
       "required": [
+        "type",
         "session_id",
         "server_time",
         "start_tick",
@@ -2867,6 +2891,7 @@
         }
       },
       "required": [
+        "type",
         "id",
         "t_server_ms"
       ],
@@ -2888,6 +2913,7 @@
         }
       },
       "required": [
+        "type",
         "id"
       ],
       "title": "StreamPong",
@@ -2910,6 +2936,7 @@
         }
       },
       "required": [
+        "type",
         "tick",
         "latency"
       ],

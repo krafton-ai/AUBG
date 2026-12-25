@@ -11,11 +11,17 @@ already created comes back.
 
 from __future__ import annotations
 
+import contextlib
 from pathlib import Path
 from typing import Any
 
 from aubg.api import AubgClient, AubgError, is_waking, new_client_token
-from aubg.store import clear_pending_start, pending_start_token, save_pending_start
+from aubg.store import (
+    clear_pending_start,
+    note_declared,
+    pending_start_token,
+    save_pending_start,
+)
 from aubg.wire.models import SessionCreated
 
 #: The most one tool-call start waits for a waking game machine: under common tool
@@ -37,22 +43,55 @@ def start_from_tool(
     runs_root: str | Path | None = None,
     **start: Any,
 ) -> SessionCreated:
-    """Start, waiting at most :data:`TOOL_START_WAIT_S` for a waking machine.
+    """The game of :func:`start_or_join`."""
+    return start_or_join(
+        client, label, client_token=client_token, runs_root=runs_root, **start
+    )[0]
+
+
+def start_or_join(
+    client: AubgClient,
+    label: str,
+    *,
+    client_token: str | None = None,
+    runs_root: str | Path | None = None,
+    **start: Any,
+) -> tuple[SessionCreated, bool]:
+    """Start, waiting at most :data:`TOOL_START_WAIT_S` for a waking machine. The
+    game, and whether it is one that the key had open already.
 
     Raises :class:`AubgError` as :meth:`AubgClient.start` does; a ``waking`` one
     (:func:`is_waking`) means call again, and its token is kept for that call.
     """
     token = client_token or pending_start_token(label, runs_root) or new_client_token()
+    start = {"client_token": token, "waking_wait_s": TOOL_START_WAIT_S, **start}
+    came_back = False
     try:
-        created = client.start(
-            label, client_token=token, waking_wait_s=TOOL_START_WAIT_S, **start
-        )
+        try:
+            created = client.start(label, attach_existing=False, **start)
+        except AubgError as err:
+            open_id = err.body.get("session_id")
+            if err.status != 409 or not open_id:
+                raise
+            created = client.start(label, **start)
+            # Another id: the open game ended meanwhile, and this one is new.
+            came_back = created.session_id == open_id
     except AubgError as err:
         if is_waking(err):
             save_pending_start(label, token, runs_root)
         raise
-    clear_pending_start(runs_root)
-    return created
+    with contextlib.suppress(OSError):  # the game has started: its id comes first
+        clear_pending_start(runs_root)
+    # An open game keeps the names of its own start, which may be others than these.
+    if (agent := start.get("agent")) is not None and not came_back:
+        note_declared(
+            created.session_id,
+            agent.model,
+            runs_root,
+            harness=agent.harness,
+            reasoning_budget=agent.reasoning_budget,
+        )
+    return created, came_back
 
 
 def waking_reply(

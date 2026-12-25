@@ -6,7 +6,8 @@ after it arrives. This client keeps the latest frame and tick, answers every
 ``ping`` at once (the server measures your round trip from it), sends acts and
 collects their acks, and reconnects within the session when the socket drops.
 
-It needs the optional ``websockets`` package (the client's ``realtime`` extra).
+It needs the optional ``websockets`` package (the client's ``realtime`` extra). For
+h264 video, pass ``video_decoder=aubg.video.VideoDecoder()`` to get decoded pictures.
 
 Everything it receives and sends lands in the run folder (``aubg.store``): the
 latest frame as ``frames/latest.jpg``, one ``acts.jsonl`` line per act, ack and
@@ -34,11 +35,18 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 
 from aubg import __version__
-from aubg.api import _redact, _refuse_clear_text, _validate_api_key
+from aubg.api import (
+    _redact,
+    _refuse_clear_text,
+    _refuse_system_input,
+    _validate_api_key,
+)
 from aubg.extra import install_hint
+from aubg.network import BLOCKED, SOCKS_HINT, blocked_words, stream_proxy, tls_context
 from aubg.progress import report
+from aubg.public_names import public_usage
 from aubg.realtime_audio import AudioWindow, PcmBuffer
-from aubg.store import RunStore
+from aubg.store import AUDIO, RunStore
 from aubg.stream_record import StreamRecord
 from aubg.video import VideoDecodeError, VideoDecoder
 from aubg.wire.models import (
@@ -67,6 +75,9 @@ from aubg.wire.stream import (
     parse_server_message,
     unpack_media,
 )
+from aubg.wire.version import WIRE_VERSION_HEADER
+
+log = logging.getLogger(__name__)
 
 #: Close codes after which reconnecting cannot help.
 FATAL_CLOSE_CODES = {
@@ -81,6 +92,12 @@ MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 LONGEST_GAME_S = 3600.0
 #: The longest pause between two tries.
 MAX_PAUSE_S = 10.0
+#: How long closing the stream waits for the server's answer. After a stop nobody reads
+#: the pictures: once their queue is full, the package reads nothing more from the socket,
+#: that answer included, and would wait its own 10 seconds.
+CLOSE_TIMEOUT_S = 2.0
+#: The longest pause between two looks at a game that is still queued or starting.
+START_PAUSE_S = 2.0
 
 
 class RealtimeUnavailable(ImportError):
@@ -88,7 +105,8 @@ class RealtimeUnavailable(ImportError):
 
 
 class StreamError(RuntimeError):
-    """The stream cannot go on. ``code`` is a wire ``ErrorCode`` or a local one."""
+    """The stream cannot go on. ``code`` is a wire ``ErrorCode`` or a local one.
+    ``way_on`` says what to do now; only the error's text carries it."""
 
     def __init__(
         self,
@@ -98,8 +116,9 @@ class StreamError(RuntimeError):
         *,
         security_event_id: str | None = None,
         session_id: str | None = None,
+        way_on: str = "",
     ) -> None:
-        super().__init__(f"{code}: {detail}")
+        super().__init__(f"{code}: {detail}" + (f". {way_on}" if way_on else ""))
         self.code = code
         self.detail = detail
         self.close_code = close_code
@@ -107,6 +126,23 @@ class StreamError(RuntimeError):
         #: reporting a false positive, and the game it was in.
         self.security_event_id = security_event_id
         self.session_id = session_id
+
+
+class StreamBlocked(StreamError):
+    """An answer to the handshake that is not the AUBG server's; *how* names it."""
+
+    def __init__(self, host: str, how: str) -> None:
+        super().__init__(BLOCKED, blocked_words(host, how))
+        self.how = how
+
+
+class StreamBusy(ConnectionRefusedError):
+    """The handshake was answered, and there is no room now: worth another try.
+    ``ours`` is False when the answer (*how*) may be a gateway's on the way."""
+
+    def __init__(self, how: str, ours: bool = True) -> None:
+        super().__init__(f"the server is busy or restarting ({how}); retrying")
+        self.how, self.ours = how, ours
 
 
 class Connection(Protocol):
@@ -307,12 +343,16 @@ async def websockets_connector(url: str, headers: dict[str, str]) -> Connection:
     handshake is redirected to another origin. A ``wss`` stream trusts the same
     certificates as the API's HTTP requests (httpx's), not the system store that
     websockets reads by default: some Python installs have an empty one, and the
-    game was then asked for and never seen.
+    game was then asked for and never seen. It takes the proxy those requests take
+    (:mod:`aubg.network`).
 
     An answer that says nothing about the game or the key is an :class:`OSError`,
     which :meth:`RealtimeClient.run` tries again: 429, any 5xx (a restart, a gateway
     in front of the server, a server that is busy) and a connection dropped during
-    the handshake. Any other refusal is final, a :class:`StreamError`."""
+    the handshake. Any other refusal is a :class:`StreamError`. The server's own is
+    final. One from the way there (``websocket_blocked``, ``proxy_...``,
+    ``handshake_failed``) is final before the game's stream was open; after that
+    :meth:`RealtimeClient.run` tries it again."""
     api_key = next(
         (
             value.removeprefix("Bearer ")
@@ -332,10 +372,16 @@ async def websockets_connector(url: str, headers: dict[str, str]) -> Connection:
         InvalidProxyMessage,
         InvalidProxyStatus,
         InvalidStatus,
+        InvalidURI,
         ProxyError,
     )
 
-    tls = {"ssl": httpx.create_ssl_context()} if urlsplit(url).scheme == "wss" else {}
+    host = urlsplit(url).hostname or ""
+    try:
+        proxy = stream_proxy(url)
+        tls = {"ssl": tls_context()} if urlsplit(url).scheme == "wss" else {}
+    except ValueError as exc:
+        raise RealtimeUnavailable(str(exc)) from None
     try:
         return await connect(
             url,
@@ -346,28 +392,31 @@ async def websockets_connector(url: str, headers: dict[str, str]) -> Connection:
             max_size=MAX_MESSAGE_BYTES,
             compression=None,  # media is compressed already
             open_timeout=20,
+            close_timeout=CLOSE_TIMEOUT_S,
+            proxy=proxy,
             # The server's own ping/pong carries the RTT; keep the library's
             # keepalive too, it costs nothing.
             **tls,
         )
     except InvalidStatus as exc:
         status = exc.response.status_code
+        # The server's ErrorBody names why: key_missing, key_expired, ...
+        try:
+            body = json.loads(getattr(exc.response, "body", None) or b"")
+        except ValueError:
+            body = None
+        body = _redact(body, secrets) if isinstance(body, dict) else {}
+        ours = _from_aubg(exc.response, body)
         if status == 429 or status >= 500:
-            raise ConnectionRefusedError(
-                f"the server is busy or restarting ({status}); retrying"
-            ) from None
+            raise StreamBusy(f"HTTP {status}", ours) from None
+        if not ours:
+            raise StreamBlocked(host, f"HTTP {status}") from None
         code = {401: "key_invalid", 404: "not_found", 409: "wrong_setting"}.get(
             status, f"http_{status}"
         )
         detail = f"the server refused the stream ({status})"
         ids: dict[str, str] = {}
         if status == 401:
-            # The server's ErrorBody names which: key_missing, key_expired, ...
-            try:
-                body = json.loads(getattr(exc.response, "body", None) or b"")
-            except ValueError:
-                body = None
-            body = _redact(body, secrets) if isinstance(body, dict) else {}
             named = body.get("code")
             if isinstance(named, str) and named.startswith("key_"):
                 code = named
@@ -381,6 +430,10 @@ async def websockets_connector(url: str, headers: dict[str, str]) -> Connection:
                     if isinstance(body.get(k), str) and body[k]
                 }
         raise StreamError(code, detail, **ids) from None
+    except InvalidURI:  # sent on to a page, such as a network's sign-in
+        raise StreamBlocked(host, "it sent the connection to another page") from None
+    except ImportError:  # a SOCKS proxy without its package
+        raise RealtimeUnavailable(SOCKS_HINT) from None
     except (InvalidMessage, InvalidProxyMessage) as exc:
         # Accepted and then dropped, or cut in the middle of the answer.
         raise ConnectionResetError(
@@ -389,6 +442,11 @@ async def websockets_connector(url: str, headers: dict[str, str]) -> Connection:
     except InvalidProxyStatus as exc:
         status = exc.response.status_code
         said = f"your proxy did not open the connection ({status})"
+        if status == 407:
+            said += (
+                "; it asks for a user and a password: write them in the proxy address, "
+                "as http://user:password@host:port"
+            )
         if status == 429 or status >= 500:
             raise ConnectionRefusedError(f"{said}; retrying") from None
         raise StreamError(f"proxy_{status}", said) from None
@@ -400,6 +458,22 @@ async def websockets_connector(url: str, headers: dict[str, str]) -> Connection:
         raise StreamError(
             "handshake_failed", f"the answer is not a stream's: {exc}"
         ) from None
+
+
+def _on_the_way(err: StreamError) -> bool:
+    """Whether a handshake ended at the user's proxy or network, not at the server."""
+    return err.code in (BLOCKED, "handshake_failed") or err.code.startswith("proxy_")
+
+
+def _from_aubg(response: Any, body: dict[str, Any]) -> bool:
+    """Whether a refused handshake's answer is the AUBG server's to a WebSocket. A 404
+    or 200 without its error code is not, whatever header it carries: something on the
+    way took the upgrade out and the server saw an ordinary request."""
+    if isinstance(body.get("code"), str):
+        return True
+    return response.status_code not in (200, 404) and (
+        WIRE_VERSION_HEADER in response.headers
+    )
 
 
 def _close_reason(exc: BaseException) -> str:
@@ -459,6 +533,8 @@ class RealtimeClient:
     """
 
     _timing: _StreamTiming | None = None
+    #: :meth:`run` was started.
+    _began = False
 
     def _begin_call(self, frame: Frame) -> _ModelCall | None:
         if self._timing is None:
@@ -515,6 +591,11 @@ class RealtimeClient:
 
         self.hello: StreamHello | None = None
         self.frame: Frame | None = None
+        #: The tick of the frame :meth:`wait_frame` last returned.
+        self._handed_tick: int | None = None
+        #: The last act's ``seen_tick`` when it was that default, and "warned" said.
+        self._defaulted_tick: int | None = None
+        self._warned_old_tick = False
         self._capture: deque[Frame] | None = None
         self.audio: tuple[int, bytes] | None = None
         self.stats: StreamStats | None = None
@@ -563,33 +644,44 @@ class RealtimeClient:
     # -------------------------------------------------------------- connection
 
     async def run(self) -> StreamEnded | None:
-        """Read the stream until the game ends; reconnect when it drops.
+        """Read the stream until the game ends; reconnect when it drops. While the
+        game is still queued or starting, look again until it plays.
 
         Returns the ``ended`` message (None when closed locally). Raises
         :class:`StreamError` on an unrecoverable close (bad key, unknown
-        session, not a playing realtime session), or when no connection came for as
-        long as a game can last.
+        session, not a realtime session), or when the server gave no answer for as
+        long as a game can last. The queue has no limit in time.
         """
+        self._began = True
         self._failures = 0
         self._last_there = self._clock()
+        looks = 0
         self.record.begin()
         state, code = "failed", "crashed"
         try:
             while not self._closing and self.ended is None:
-                self._check_origin()  # before the key goes into a handshake
                 began = self.record.now()
                 try:
-                    ws = await self._connect(self.url, dict(self._headers))
-                except StreamError:
-                    raise
-                except (OSError, asyncio.TimeoutError) as exc:
+                    ws = await self.handshake()
+                except (StreamError, OSError, asyncio.TimeoutError) as exc:
+                    if isinstance(exc, StreamError):
+                        if self.hello is None or not _on_the_way(exc):
+                            raise
+                        # The way was open in this game, so this can pass: a sign-in
+                        # to the network that ran out, for example.
+                        said = exc.detail
+                        if isinstance(exc, StreamBlocked):
+                            said = (
+                                "something in your network answered in the server's "
+                                f"place ({exc.how})"
+                            )
+                        exc = ConnectionRefusedError(f"{said}; retrying")
                     self.record.failed_try(self._why(exc), since=began)
                     self._failures = await self._backoff(self._failures, exc)
                     continue
                 self._ws = ws
                 self._ws_index = self._sockets
                 self._sockets += 1
-                self._connected.set()
                 try:
                     await self._read(ws)
                 except StreamError:
@@ -597,6 +689,7 @@ class RealtimeClient:
                 except Exception as exc:  # classified below; others propagate
                     if not (_is_closed(exc) or isinstance(exc, OSError)):
                         raise
+                    self._connected.clear()  # before any pause below
                     closed = _close_code(exc)
                     if closed == CLOSE_ENDED or self.ended is not None:
                         state = "ended"
@@ -610,9 +703,17 @@ class RealtimeClient:
                         if self.hello is not None:  # it played: the game is over
                             state = "ended"
                             break
-                        raise StreamError(
-                            "not_playing", "the game is not playing", closed
-                        ) from exc
+                        # Before the first frame: queued or starting, for as long
+                        # as the queue takes; a game that is over closes 4000. The
+                        # server answers, so this is no failure and no loss.
+                        if looks == 0:
+                            report("The game is not playing yet; waiting for it.")
+                        pause = self.reconnect_backoff_s * 2 ** min(looks, 16)
+                        looks += 1
+                        self._failures = 0
+                        await self._sleep(min(pause, START_PAUSE_S))
+                        self._last_there = self._clock()
+                        continue
                     if closed in FATAL_CLOSE_CODES:
                         raise StreamError(
                             FATAL_CLOSE_CODES[closed],
@@ -654,6 +755,11 @@ class RealtimeClient:
             for ev in self._ack_events.values():
                 ev.set()
             self.record.finish(state, code)
+
+    async def handshake(self) -> Connection:
+        """Open one connection and hand it to the caller: no retry, nothing read."""
+        self._check_origin()  # before the key goes into a handshake
+        return await self._connect(self.url, dict(self._headers))
 
     def _check_origin(self) -> None:
         """Raise :class:`aubg.api.ForeignOriginError` unless :attr:`url` still has
@@ -722,13 +828,21 @@ class RealtimeClient:
                 continue
             if isinstance(parsed, StreamPing):
                 # The answer first: the server measures the time to it.
-                await self._send_text(StreamPong(id=parsed.id).model_dump_json())
-                self.pings_answered += 1
+                try:
+                    await self._send_text(StreamPong(id=parsed.id).model_dump_json())
+                except StreamError:
+                    # The connection closed behind this ping. Read on: what came
+                    # before the close is still here (the game's end, perhaps), and
+                    # then the close itself, which says whether to connect again.
+                    pass
+                else:
+                    self.pings_answered += 1
                 self.record.ping(parsed.t_server_ms)
             elif isinstance(parsed, StreamHello):
                 got_hello = True
                 # It works again: a later loss is counted from here.
                 self._failures = 0
+                self._connected.set()
                 self.record.connected()
                 if self._video_decoder is not None:
                     self._video_decoder.reset()
@@ -772,11 +886,10 @@ class RealtimeClient:
                 and self.rules.audio_codec == "pcm_s16le"
             ):
                 self._pcm.append(tick, payload)
-                if self.store is not None:
-                    path = self.store.path("audio", "stream.s16le")
-                    with path.open("ab") as stream:
-                        offset = stream.tell()
-                        stream.write(payload)
+                if (
+                    self.store is not None
+                    and (offset := self.store.append_bytes(AUDIO, payload)) is not None
+                ):
                     self.store.append_jsonl(
                         "audio/chunks.jsonl",
                         {
@@ -859,7 +972,9 @@ class RealtimeClient:
     async def _send_text(self, text: str, *, act_id: str | None = None) -> None:
         ws = self._ws
         if ws is None:
-            raise StreamError("not_connected", "the stream is not connected")
+            raise StreamError(
+                "not_connected", "the stream is not connected", way_on=self._way_on()
+            )
         async with self._send_lock:
             try:
                 if self._timing is not None and act_id is not None:
@@ -868,20 +983,54 @@ class RealtimeClient:
             except Exception as exc:
                 if _is_closed(exc) or isinstance(exc, OSError):
                     raise StreamError(
-                        "not_connected", "the stream closed", _close_code(exc)
+                        "not_connected",
+                        "the stream closed",
+                        _close_code(exc),
+                        way_on=self._way_on(),
                     ) from None
                 raise
+
+    def _way_on(self) -> str:
+        """What a caller whose message was not sent does now."""
+        if self.ended is not None:
+            return "Stop: the game is over"
+        if self.done:
+            return "Stop: run() has stopped, and what it returned or raised says why"
+        if not self._began:
+            return (
+                "Start run() in a task of its own first, then `await wait_connected()`"
+            )
+        return (
+            "The game goes on without you: `await wait_connected()`, then decide on a "
+            "new frame. When `wait_connected()` gives False, stop"
+        )
 
     # ------------------------------------------------------------------- calls
 
     async def wait_connected(self, timeout_s: float | None = None) -> bool:
-        if self._connected.is_set():
-            return True
-        try:
-            await asyncio.wait_for(self._connected.wait(), timeout_s)
-        except asyncio.TimeoutError:
-            return False
-        return True
+        """True once the game's stream is there; False when the game ended, the
+        stream stopped for good or ``timeout_s`` passed first."""
+        await asyncio.sleep(0)  # as in :meth:`wait_frame`
+        loop = asyncio.get_running_loop()
+        until = None if timeout_s is None else loop.time() + timeout_s
+        # Again when a stream that had just come is gone before this task runs: False
+        # tells the caller to stop, and the game may still be on.
+        while not self._connected.is_set() and not self.done:
+            left = None if until is None else until - loop.time()
+            if left is not None and left <= 0:
+                break
+            waits = [
+                asyncio.ensure_future(event.wait())
+                for event in (self._connected, self._done)
+            ]
+            try:
+                await asyncio.wait(
+                    waits, timeout=left, return_when=asyncio.FIRST_COMPLETED
+                )
+            finally:
+                for wait in waits:
+                    wait.cancel()
+        return self._connected.is_set() and self.ended is None
 
     def audio_window(self, *, after_tick: int = -1, through_tick: int) -> AudioWindow:
         """NEW PCM through the observed tick; no inferred silence or stretching.
@@ -926,9 +1075,13 @@ class RealtimeClient:
     ) -> Frame | None:
         """The latest frame newer than ``after_tick``; None when the game ended,
         the stream stopped or ``timeout_s`` passed first."""
+        # An answer that is there at once must not hold the event loop: a caller that
+        # asks again until ``done`` would keep ``run`` from ever finishing.
+        await asyncio.sleep(0)
         while True:
             f = self.frame
             if f is not None and (after_tick is None or f.tick > after_tick):
+                self._handed_tick = f.tick
                 return f
             if self.ended is not None or self.done:
                 return None
@@ -950,11 +1103,36 @@ class RealtimeClient:
         act_id: str | None = None,
         log_extra: dict[str, Any] | None = None,
     ) -> StreamAct:
-        """Send one act. ``seen_tick`` defaults to the latest frame's tick.
+        """Send one act. ``seen_tick`` is the tick of the frame you decided on; your
+        act delay is counted from it. It defaults to the frame :meth:`wait_frame`
+        last returned, or to the newest frame if you never called that. If you read
+        :attr:`frame` yourself or decide on an older frame, pass ``seen_tick``.
 
         ``log_extra`` adds fields to this act's local ``acts.jsonl`` row only
-        (for example the harness's ``timing``); it is never sent."""
-        tick = seen_tick if seen_tick is not None else self.tick
+        (for example the harness's ``timing``); it is never sent.
+
+        While the line is away and after the game this raises :class:`StreamError`
+        ``not_connected``. When :attr:`ended` is set, stop; else wait with
+        :meth:`wait_connected` and decide on a new frame.
+
+        An act with a system key or shortcut is not sent: this raises
+        :class:`aubg.api.AubgError` 422 ``system_input``, as ``AubgClient.act``."""
+        tick = seen_tick
+        if tick is None:
+            tick = getattr(self, "_handed_tick", None)
+            if tick is None:
+                tick = self.tick
+            else:
+                newer = (self.tick or 0) > tick
+                if newer and tick == self._defaulted_tick and not self._warned_old_tick:
+                    self._warned_old_tick = True
+                    log.warning(
+                        "Several acts name frame %s as the one they were decided on, "
+                        "though newer frames came. If you read `frame` yourself, "
+                        "pass seen_tick: your act delay is counted from it.",
+                        tick,
+                    )
+                self._defaulted_tick = tick
         act = StreamAct(
             act_id=act_id or uuid.uuid4().hex[:16],
             seen_tick=max(0, tick or 0),
@@ -962,8 +1140,9 @@ class RealtimeClient:
             chunk=chunk,
             reasoning_kind=reasoning_kind,
             reasoning_compacted=reasoning_compacted,
-            usage=usage,
+            usage=public_usage(usage),
         )
+        _refuse_system_input(act.chunk)
         self._ack_events.setdefault(act.act_id, asyncio.Event())
         text = act.model_dump_json(exclude_none=True)
         if getattr(self, "_timing", None) is None:
@@ -1012,6 +1191,7 @@ class RealtimeClient:
     async def wait_ack(
         self, act_id: str, timeout_s: float | None = None
     ) -> StreamActAck | StreamActRefused | None:
+        await asyncio.sleep(0)  # as in :meth:`wait_frame`
         if act_id in self.acks:
             return self.acks[act_id]
         ev = self._ack_events.setdefault(act_id, asyncio.Event())

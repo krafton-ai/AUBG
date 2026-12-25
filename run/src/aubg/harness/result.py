@@ -14,6 +14,18 @@ from aubg.wire.models import Result
 
 _WAIT_S = 300.0
 _POLL_S = 2.0
+#: How long the read of a result keeps trying while the server does not answer.
+RESULT_LOSS_S = _WAIT_S
+
+
+def mark_result_unread(err: BaseException) -> None:
+    """*err* stopped the read of the result of a game that is over."""
+    err.__dict__["aubg_result_unread"] = True
+
+
+def result_unread(err: BaseException) -> bool:
+    """Whether *err* left a game that is over: nothing of it can be resumed."""
+    return err.__dict__.get("aubg_result_unread", False) is True
 
 
 class _ResultWait:
