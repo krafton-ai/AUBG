@@ -58,9 +58,13 @@ def unanswered(err: AubgError) -> bool:
 
 def says_nothing_of_the_act(err: AubgError) -> bool:
     """The error is no verdict on an act: an earlier try of the same bytes may have
-    been played, and the server gives its one reply again when it is asked later."""
+    been played, and the server gives its one reply again when it is asked later. An
+    answer that the server did not write, such as a firewall's 403, is no verdict, and
+    neither is a refusal of the act without its reasoning (``maybe_played``)."""
     return (
         unanswered(err)
+        or err.foreign
+        or err.maybe_played
         or err.status == TOO_MANY
         or err.code == MAINTENANCE
         or is_waking(err)

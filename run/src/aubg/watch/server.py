@@ -6,14 +6,15 @@ while it is still queued). Your key never reaches the browser: this process
 calls the API.
 
 Local safety: the server binds the loopback address only; requests must name
-it in ``Host`` (blocks DNS-rebinding pages); ``/api/*`` needs the page's random
-token in a custom header (a cross-site form or ``fetch`` cannot send it without
+it in ``Host``, with any port, since an ssh tunnel may use another one (this blocks
+DNS-rebinding pages, which name their own host); ``/api/*`` needs the page's random token in a custom header (a cross-site form or ``fetch`` cannot send it without
 a preflight this server never grants) and ``/frame`` needs it in the query.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import secrets
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,6 +27,11 @@ from aubg.watch.state import StateSource
 LOOPBACK = "127.0.0.1"
 DEFAULT_PORT = 8765
 TOKEN_HEADER = "X-Aubg-Watch"
+_LOOPBACK_HOST = re.compile(r"(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?")
+WRONG_HOST = (
+    "wrong host: open this page as http://127.0.0.1:<port>/ or http://localhost:<port>/, "
+    "also through an ssh tunnel"
+)
 _MIME = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
 
 
@@ -46,9 +52,6 @@ class WatchServer(ThreadingHTTPServer):
     @property
     def url(self) -> str:
         return f"http://{LOOPBACK}:{self.port}/"
-
-    def allowed_hosts(self) -> set[str]:
-        return {f"{LOOPBACK}:{self.port}", f"localhost:{self.port}"}
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -83,7 +86,7 @@ class _Handler(BaseHTTPRequestHandler):
         self._send(status, json.dumps(obj).encode(), "application/json")
 
     def _host_ok(self) -> bool:
-        return self.headers.get("Host", "") in self.server.allowed_hosts()
+        return _LOOPBACK_HOST.fullmatch(self.headers.get("Host", "")) is not None
 
     def _token_ok(self, given: str | None) -> bool:
         return bool(given) and secrets.compare_digest(str(given), self.server.token)
@@ -92,7 +95,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802 - http.server naming
         if not self._host_ok():
-            self._json(HTTPStatus.FORBIDDEN, {"detail": "wrong host"})
+            self._json(HTTPStatus.FORBIDDEN, {"detail": WRONG_HOST})
             return
         parts = urlsplit(self.path)
         if parts.path == "/":
@@ -117,7 +120,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 - http.server naming
         if not self._host_ok():
-            self._json(HTTPStatus.FORBIDDEN, {"detail": "wrong host"})
+            self._json(HTTPStatus.FORBIDDEN, {"detail": WRONG_HOST})
             return
         parts = urlsplit(self.path)
         if parts.path != "/api/stop":

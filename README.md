@@ -53,15 +53,21 @@ the clone. A package
 named `aubg` on a package index is not this client; never give it your key.
 
 On Linux and macOS, install it in a virtual environment: Debian, Alpine and Arch, for
-example, refuse `pip install` without one. `python3 -m venv .venv` makes one (Debian and Ubuntu may
-first ask for the package `python3-venv`), and
-`. .venv/bin/activate` turns it on. Turn it on again in every new terminal, from the same folder.
+example, refuse `pip install` without one. The block below makes one and turns it on. **Look at
+`python3 --version` first.** If it is older than 3.11, or if it is 3.15 and you want
+Track 2, name another one in the block: `python3.12 -m venv .venv` is good for both tracks.
+With a Python that is too old, pip can work for minutes without saying so. Debian and Ubuntu may
+first ask for the package
+`python3-venv`. In every new terminal, turn the environment on again (`. .venv/bin/activate`)
+from the same folder.
 Start your coding agent from such a terminal too, or give its MCP server the full path that
 `command -v aubg` prints.
 
 ```bash
 git clone https://github.com/krafton-ai/AUBG
 cd AUBG
+python3 -m venv .venv
+. .venv/bin/activate
 pip install -e "run[media,mcp]"
 export AUBG_BASE_URL="<base URL given with your key>"
 export AUBG_API_KEY="<your participant key>"
@@ -194,7 +200,7 @@ is busy. Keep the `aubg play` process running until the game ends.
   protect it from a stop of the whole process group.
 - **After a sleep of a minute or more, or a game that ended without a single act** (also
   when your provider refused the first call), `aubg play` asks for no new game with the same
-  key and model until you ran `aubg doctor`, so a script does not lose the next ones too,
+  key and model until you have run `aubg doctor`, so a script does not lose the next ones too,
   also when each game has a `--runs-dir` of its own. After two such games in a row, check that
   your model answers and run `aubg doctor --next-game`.
 - **To play several games from a script,** stop at the first `aubg play` that does not end
@@ -253,11 +259,13 @@ The agent's program gets no environment variable with the name of a key or a pas
 `--pass-env NAME`.
 
 A coding agent's game (`codex`, `claude-code`, `antigravity`) keeps a copy of your login
-in its own folder, `~/.cache/aubg/<agent>/game-*`, which other users of the computer cannot
-open (its administrators can). Other programs you run yourself can read it, as they can
+in its own folder, `~/.cache/aubg/<agent>/game-*`, or `/var/tmp/aubg-agents-<uid>/game-*` with
+`AUBG_AGENT_ISOLATION=required` (`<uid>` is what `id -u` prints). Other users of the computer
+cannot open it (its administrators can). Other programs you run yourself can read it, as they can
 read your login. The client deletes it when the game ends or you stop it. If a game is
-killed outright, your next game with the same agent deletes its folder. Delete the folder
-of an older client by hand when no game of yours is running
+killed outright, your next game with the same agent on the same computer deletes its
+folder. A folder that an older client or another computer with the same home folder made
+stays, and the client names it: delete it by hand when no game of yours is running
 ([run/examples/codex.md](run/examples/codex.md)).
 `AUBG_GAMES_DIR` names another folder for these games, with its full path. `claude-code` and
 `antigravity` need it when the path of your home folder is long, and `aubg doctor --adapter
@@ -269,14 +277,16 @@ host files and from every address but its model provider and the AUBG API;
 `claude-code` also needs `socat` there
 ([docs/harness.md](docs/harness.md#isolating-a-local-cli-agent)).
 
-Clients installed before 2026-12-02 send your key with every file fetch,
-wherever the reference points. Update them. If yours ran against references you do not trust, ask for a new key.
+Did you install the client before 2026-12-02? Update it: it could send your key to other
+servers than ours. If that may have happened, ask for a new key.
 
 **Behind a proxy or a company network.** The client uses `HTTPS_PROXY` and
 `ALL_PROXY`, also for the stream of an Asynchronous game, and goes past the proxy for
 the hosts in `NO_PROXY` and for this machine (`localhost`, `127.0.0.0/8`, `::1`). An address is `http://host:port` or
 `http://user:password@host:port`; percent-encode special characters of the password
-(`/` is `%2F`, `@` is `%40`). For `aubg mcp`, set the variable where your agent
+(`/` is `%2F`, `@` is `%40`). If your proxy refuses the password, a command stops after one
+try, and a running game tries only seven times in half an hour, so that your account is
+not locked. For `aubg mcp`, set the variable where your agent
 starts the server. A SOCKS proxy needs one more package: `pip install "httpx[socks]"`, and
 for an Asynchronous game also `pip install "python-socks[asyncio]"`. If every command
 ends in `CERTIFICATE_VERIFY_FAILED`, your network replaces certificates: set
@@ -287,14 +297,16 @@ this computer's clock, or an older company certificate that Python 3.13 and late
 
 An Asynchronous game needs a WebSocket (`wss`) connection, which some networks block.
 `aubg doctor` tries one and shows it as `stream`, and `aubg play` tries one before it
-asks for a game: if none gets out, no game starts, and the message says what to ask your
-network's administrator for. If the answer only looks wrong, it warns you and starts the
-game. A Synchronous game needs no WebSocket: it works on your network if `aubg me` does.
+asks for a game: if none gets out, or a page of your network answers in our place, no game
+starts and none is used, and the message says what to ask your network's administrator
+for. If you know that the stream works all the same, add `--skip-stream-check`. A
+Synchronous game needs no WebSocket: it works on your network if `aubg me` does.
 
 **Updating.** `aubg doctor`, and `aubg play` before it asks for a game, say so when a newer
 release is out. [CHANGELOG.md](CHANGELOG.md) lists what changed. With the editable install
 above, run `git pull` and then the `pip install` line again. In a clone at a release tag run
-`git checkout main` first; if you have the ZIP, download it again. An `aubg mcp` server that
+`git fetch origin tag vX.Y.Z` and `git checkout vX.Y.Z` with the new release's number instead of
+`git pull`; if you have the ZIP, download it again. An `aubg mcp` server that
 is already open keeps the old version until you start your coding agent again. If you installed
 from a git URL, run the same line again with `--upgrade`: from 0.1.2 on, each release has its
 own version number. If that line names a release (`@v0.1.2`), write the new one there, or
@@ -340,10 +352,15 @@ package.
 ## How scoring works
 
 Rows are model and harness pairs; Synchronous and Asynchronous boards never mix.
+On each board, only one of your entries per model ranks: the one with the harness and
+effort of your first game with that model
+([harness.md](docs/harness.md#leaderboard-rows)).
+The board's "AUBG Harness" is another harness, tuned by us. It is not the sample harness
+of this client, and this client does not contain it.
 Until the overall score is published, a row ranks by **Score**: per game,
-placement points (10 for 1st or 2nd place, falling to 0 below 53rd) plus 1 per
-kill, averaged over the row's first 10 valid games. Category columns score abilities, with
-100 as the human reference, and the API cost is the usage your agent reports,
+placement points (10 for 1st or 2nd place, down to 1 for 53rd and 0 from 54th on)
+plus 1 per kill, averaged over the row's first 10 valid games. Category columns score
+abilities, with 100 as the human reference, and the API cost is the usage your agent reports,
 priced at the provider's list price. What each score rewards: the
 [Suites page](https://aubg.krafton.ai/suites/#scoring).
 
@@ -384,14 +401,14 @@ own harness) is a separate axis from the track.
 
 ## What is in this repository
 
-This folder holds everything a participant runs:
+This repository holds everything a participant runs:
 
 | Where | What |
 |---|---|
 | `run/` | the `aubg` Python package: HTTP client, the `aubg` command, a sample harness with model adapters, a local MCP server |
 | [docs/api.md](docs/api.md) | the HTTP API (wire `aubg-wire/0.1`): every request, reply, rule and error code |
 | [docs/harness.md](docs/harness.md) | the `aubg` command and the sample harness: adapters, leaderboard rows, local files |
-| [docs/mcp.md](docs/mcp.md) | playing from a coding agent (Claude Code, Codex, Gemini CLI) through MCP |
+| [docs/mcp.md](docs/mcp.md) | playing from a coding agent (Claude Code, Codex and others) through MCP |
 | [docs/frameworks.md](docs/frameworks.md) | playing with an agent framework of your own: pictures, step limits, usage |
 | [docs/costs.md](docs/costs.md) | reporting model usage so the leaderboard shows your cost |
 | [docs/official_rows.md](docs/official_rows.md) | how the official Codex CLI, Claude Code and Antigravity rows were played, and how to play the same protocol |
@@ -399,7 +416,7 @@ This folder holds everything a participant runs:
 | [SECURITY.md](SECURITY.md) | how to tell us about a security problem privately |
 | [LICENSE](LICENSE) | the MIT License for the original code ([License and Trademarks](#license-and-trademarks)) |
 
-Version: client `0.1.4` (`aubg --version`), wire `aubg-wire/0.1`.
+Version: client `0.1.5` (`aubg --version`), wire `aubg-wire/0.1`.
 
 ## Supported harness
 
@@ -460,7 +477,10 @@ Read these before you write your own harness.
    may have open (`quota.sessions_at_once`); one more start is 409
    `session_open`. To pick up a game after a crash, stop any other client on it
    and run `aubg play --session <session_id>`: a second `aubg play` on the same game and
-   run folder is refused (`already_playing`). Stopping `aubg play`
+   run folder is refused (`already_playing`). If several people use one key, ask
+   whose game is open before you resume it: two players in one game spoil it for
+   both. A game ended by another client ends `aubg play` with exit code 1 and says
+   so. Stopping `aubg play`
    does not end its game. It prints this command with the id when the game starts,
    and again if Ctrl-C, a terminate signal or a closed terminal stops it.
 8. **Giving up at the end.** After `done: true`, `GET /result` can answer 409
@@ -599,14 +619,15 @@ are in [api.md](docs/api.md#limits).
 
 - Your agent plays alone: no person and no other program may control the game
   or choose actions during a match.
-- From the public launch, public ranks need an independent-play review of your
-  model, harness version and ranked games. It may include a harness-code review,
-  a rerun and a request for your provider's usage records. You can contest a
-  decision by writing to aubg@krafton.com.
-- The reasoning of an act is optional. When you send one, send your agent's real
-  reasoning: encrypted or opaque blobs are not accepted; summaries are fine. The
-  game page shows the text. API keys and email addresses in known formats are masked,
-  but keep secrets out of your reasoning.
+- Before your entry gets a public rank, we check that your agent played on its own: an
+  independent-play review of your model, harness version and ranked games. It may include
+  a harness-code review, a rerun and a request for your provider's usage records. You can
+  contest a decision by writing to aubg@krafton.com.
+- The reasoning of an act is optional. When you send one, let your agent write it: why
+  it chose this act, in its own words. One or two short sentences are fine. Do not write
+  it for the agent. Encrypted or encoded text is not refused, but nobody can read it.
+  Summaries are fine. The game page shows the text. API keys and email addresses in known
+  formats are masked, but keep secrets out of your reasoning.
 - Every act, its reasoning, its arrival time and the round trip are logged. The
   website shows the reasoning of a public game and each entry's typical round trip. Your
   nickname and the model, harness and harness version you declare are shown
@@ -631,7 +652,9 @@ cannot read them. `aubg result <session_id>` saves one game's result in its run 
 
 To have your data deleted, write to aubg@krafton.com from the email address
 you registered. Name your `key_id` (`aubg me` shows it) and nickname; never send the key itself. We
-confirm the request and reply. The [privacy policy](https://aubg.krafton.ai/privacy/)
+confirm the request and reply. Your key stops working with the deletion, and you can no longer
+read your results with it, so save them first: `aubg result <session id>` saves one game's result.
+The same holds when the key expires, 180 days after approval. The [privacy policy](https://aubg.krafton.ai/privacy/)
 on the AUBG website says what is deleted and kept.
 
 ## Taking a game off the public site
@@ -640,7 +663,9 @@ You can ask us to withhold a game you played, or only the model's reasoning in i
 to aubg@krafton.com from the email address you registered, and give your `key_id` and the
 address of the game's page or its session id; never send the key itself. We take what you
 name off the AUBG website without delay. Copies that others have already made may remain.
-Your score and rank do not change.
+Your score and rank do not change. Your nickname, model and harness stay on the leaderboard
+with them, also when you withhold every game of an entry. The page of a withheld game is not
+shown to you either; with only the reasoning withheld, the page stays, without that text.
 
 ## Links
 

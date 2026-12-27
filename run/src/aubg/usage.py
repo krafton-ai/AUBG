@@ -110,7 +110,7 @@ class PriceTable:
 
     @classmethod
     def load(cls, path: Path) -> PriceTable:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
         models = {
             name: ModelPrice(**{k: float(v) for k, v in p.items()})
             for name, p in data.get("models", {}).items()

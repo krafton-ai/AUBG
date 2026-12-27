@@ -110,5 +110,6 @@ def play_notice(
     return (
         f"Shown publicly: {name}the reasoning of each act, which is "
         f"{_SENT.get(adapter, _SUMMARY)} and what the model writes with the act. To "
-        f"leave the first part out, stop now and add {NO_PROVIDER_REASONING}."
+        f"leave the first part out, stop and add {NO_PROVIDER_REASONING}. A game that has "
+        "started goes on with `aubg play --session` and this option."
     )

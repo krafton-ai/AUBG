@@ -60,6 +60,7 @@ from aubg.realtime import (
     RealtimeClient,
     RealtimeUnavailable,
     StreamError,
+    StreamNotOurs,
     _require_websockets,
 )
 from aubg.store import RunStore
@@ -82,6 +83,12 @@ AsyncSleep = Callable[[float], Awaitable[None]]
 _CHECK_OBS_ID = "0"
 
 
+#: After the reason why no game was asked for, when the way out may be open after all.
+GO_ON_ANYWAY = (
+    " If you know that the stream works from here, add --skip-stream-check: the game is"
+    " then asked for without this try, and it counts even if its stream never opens."
+)
+
 #: The wait after a failed model call (seconds): the first, and the most
 #: after doubling.
 FAILED_CALL_BACKOFF_S = (0.5, 5.0)
@@ -92,6 +99,8 @@ class RealtimeHarness(SampleHarness):
 
     style = "realtime"
     supports_sound_files = False
+    #: Whether the model's memory between turns is the notes file.
+    keeps_notes = True
 
     def harness_version(self) -> str:
         """``harness-<N>-rt...`` (:mod:`aubg.harness.version`)."""
@@ -322,9 +331,15 @@ class RealtimeHarness(SampleHarness):
             decoder = VideoDecoder()  # fail before a game is spent
         except VideoUnavailable as exc:
             raise RealtimeUnavailable(str(exc)) from exc
-        if not self.cfg.session_id and self._connect is None:
+        check = self._connect is None and not self.cfg.skip_stream_check
+        if check and not self.cfg.session_id:
             # The same, for the network.
-            doubt = await network.check_stream(self.client)
+            try:
+                doubt = await network.check_stream(self.client)
+            except RealtimeUnavailable as exc:
+                on = GO_ON_ANYWAY if isinstance(exc, StreamNotOurs) else ""
+                why = str(exc).removesuffix(".")
+                raise RealtimeUnavailable(f"{why}. No game was used.{on}") from exc
             if doubt:
                 report("Before the game: %s The game is asked for all the same.", doubt)
         sid = self._start()
@@ -332,7 +347,7 @@ class RealtimeHarness(SampleHarness):
         store.mark_current()
         self._sc = SessionClock(self.clock)
         self._sc.write_anchor(store)
-        notes = NotesFile(store.notes_path)
+        notes = self._notes(store)
         summary = RunSummary(session_id=sid, setting=Setting.realtime)
 
         view = await self._wait_playing(sid, summary)
@@ -361,6 +376,8 @@ class RealtimeHarness(SampleHarness):
             )
             return self._finish(store, summary)
 
+        if self.keeps_notes:
+            self._say_no_notes(store, view)
         rtc = self._rtc = self.client.stream(
             sid,
             rules=rules.realtime,
@@ -573,7 +590,13 @@ class RealtimeHarness(SampleHarness):
             notes.update(decision.notes)
             req, refusal = self._act_parts(rules, decision)
             if req is None:
-                self.trace.event("refusal", text=refusal)
+                store.log_act(  # the trace's refusal comes from this row
+                    {
+                        "type": "no_act",
+                        "seen_tick": frame.tick,
+                        "refused": f"invalid_act: {refusal}",
+                    }
+                )
                 summary.fallbacks += 1
                 feedback = refusal
                 report(
@@ -695,7 +718,8 @@ class RealtimeHarness(SampleHarness):
         read: Awaitable[Result | None],
     ) -> None:
         try:
-            summary.result = await read
+            with self.client.reading_the_end(sid):
+                summary.result = await read
         except BaseException as err:
             self._count_restarts(summary)
             if isinstance(err, AubgError):

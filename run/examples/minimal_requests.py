@@ -92,10 +92,19 @@ def same_origin(url: str) -> bool:
 
 
 def call(
-    method: str, path: str, *, body: bytes | None = None, **params
+    method: str,
+    path: str,
+    *,
+    body: bytes | None = None,
+    keep_s: float = 0.0,
+    **params,
 ) -> httpx.Response:
-    """One API call with the wire's retry rule (transport errors, 429/5xx). A 503
-    ``maintenance`` is not retried: no game opens until it ends.
+    """One API call with the wire's retry rule (transport errors, 429/5xx): five tries.
+    A 503 ``maintenance`` is not retried: no game opens until it ends.
+
+    ``keep_s`` is how long the server holds a running Synchronous game for you. A call
+    of that game is sent again for as long while no answer of AUBG comes; only a 500
+    keeps the five tries.
 
     ``path`` is an API path or a file reference from a reply; one that resolves
     outside the API's origin is refused, so the key never leaves the API's host."""
@@ -108,7 +117,10 @@ def call(
         raise RuntimeError(
             "refused reference: the key goes only to the API's origin"
         ) from None
-    for attempt in range(5):
+    since, attempt, faults = time.monotonic(), 0, 0
+    while attempt < 5 or time.monotonic() - since < keep_s:
+        pause = min(2**attempt, 10 if keep_s else 16)
+        attempt += 1
         try:
             r = httpx.request(
                 method,
@@ -120,15 +132,26 @@ def call(
                 follow_redirects=False,  # never carry the key to a redirect
             )
         except httpx.TransportError:
-            time.sleep(2**attempt)
+            time.sleep(pause)
             continue
         if r.status_code == 503 and field(r, "code") == "maintenance":
             raise SystemExit(f"maintenance: {scrub(r.json().get('detail'))}")
-        if r.status_code in RETRY:
-            time.sleep(float(r.headers.get("Retry-After", 2**attempt)))
+        faults += r.status_code == 500
+        if faults == 5:
+            break
+        # An act may be refused for its text: send_act sends it without.
+        if r.status_code in RETRY or (keep_s and not body and not_ours(r)):
+            time.sleep(max(1.0, float(r.headers.get("Retry-After", pause))))
             continue
+        r.extensions["again"] = attempt > 1  # an earlier try may have arrived
         return r
     raise RuntimeError("API request kept failing")
+
+
+def not_ours(r: httpx.Response) -> bool:
+    """A 403 without a ``code`` is not the game server's: a firewall or the network
+    refused the call, perhaps for a text in it, or for too many calls within minutes."""
+    return r.status_code == 403 and not field(r, "code")
 
 
 def field(r: httpx.Response, name: str) -> object:
@@ -142,6 +165,8 @@ def field(r: httpx.Response, name: str) -> object:
 
 def reason(r: httpx.Response) -> str:
     """The status, code and words of a refusal, without the key."""
+    if not_ours(r):
+        return "403 from a firewall or the network, not from the game server"
     return f"{r.status_code} {scrub(field(r, 'code'))}: {scrub(field(r, 'detail'))}"
 
 
@@ -173,16 +198,31 @@ def keep_calls(sid: str, act: str = "") -> None:
     kept = Path(f"aubg-calls-{sid}.json")
     try:
         if BILLED and CALLS:
-            new = kept.with_suffix(".new")  # a stop while it writes keeps the old one
-            new.write_text(json.dumps({"calls": CALLS, "act": act}), "utf-8")
-            new.replace(kept)
+            write_kept(kept, CALLS, act)
         else:
             kept.unlink(missing_ok=True)
     except OSError as err:  # a full disk, say: the game is worth more than its cost
         print(f"the token counts are not kept: {err}")
 
 
-def kept_calls(sid: str) -> None:
+def write_kept(kept: Path, calls: list[dict], act: str) -> None:
+    new = kept.with_suffix(".new")  # a stop while it writes keeps the old one
+    new.write_text(json.dumps({"calls": calls, "act": act}), "utf-8")
+    new.replace(kept)
+
+
+def doubt_kept(sid: str) -> None:
+    """The act goes out in another form, and the server may have one or the other. If it
+    refuses the first one after a restart, its counts must not go out again."""
+    kept = Path(f"aubg-calls-{sid}.json")
+    try:
+        last = json.loads(kept.read_text("utf-8"))
+        write_kept(kept, [{} for _ in last["calls"]], last["act"])
+    except (OSError, ValueError):
+        pass  # nothing is kept, or a full disk (keep_calls says so)
+
+
+def kept_calls(sid: str, keep_s: float) -> None:
     """Take up the counts of a program that stopped. Its last act goes out again first:
     the server plays the identical body once, and its counts must not count twice."""
     kept = Path(f"aubg-calls-{sid}.json")
@@ -193,16 +233,41 @@ def kept_calls(sid: str) -> None:
     except (OSError, ValueError):
         CALLS[:] = [{}]  # at least one call is not known: the cost shows as partial
         return
-    if not last["act"] or send_act(sid, last["act"].encode()).status_code != 200:
-        CALLS[:] = last["calls"]
+    act = last["act"].encode()
+    r = send_act(sid, act, keep_s, again=True) if act else None
+    if r is None or r.status_code != 200:
+        changed = r is not None and r.extensions.get("changed")
+        CALLS[:] = [{} for _ in last["calls"]] if changed else last["calls"]
     keep_calls(sid)
 
 
-def send_act(sid: str, body: bytes) -> httpx.Response:
+def send_act(
+    sid: str, body: bytes, keep_s: float, again: bool = False
+) -> httpx.Response:
+    """The act's final answer. The server plays an identical body once, but refuses
+    another body for the same picture. So a body that it may have (``again``: this
+    program may have sent it before) changes only after a minute of refusals on the way,
+    and one that it has said to have (202) never does."""
+    since = time.monotonic()
+    playing, refused_since, first = False, None, body
     while True:
-        r = call("POST", f"sessions/{sid}/act", body=body)
-        if r.status_code != 202:
-            return r  # 202: still playing; resend the identical body
+        r = call("POST", f"sessions/{sid}/act", body=body, keep_s=keep_s)
+        now = time.monotonic()
+        if r.status_code == 202:  # still playing; resend the identical body
+            playing = True
+            continue
+        again = again or r.extensions.get("again", False)
+        if not not_ours(r) or now - since >= keep_s:
+            # The server may have the act: its first form, or this one.
+            r.extensions["changed"] = body != first or not_ours(r)
+            return r
+        refused_since = now if refused_since is None else refused_since
+        if not playing and now - refused_since >= (60 if again else 0):
+            # Perhaps for a text in the reasoning: go on without it.
+            if body == first:
+                doubt_kept(sid)
+            body = json.dumps({**json.loads(body), "reasoning": ""}).encode()
+        time.sleep(10)
 
 
 def usage() -> dict:
@@ -272,14 +337,18 @@ def main() -> None:
     began = r.status_code == 202  # not a game that was open already
     rules = accepted(call("GET", f"sessions/{sid}")).json()["rules"]
     print("session", scrub(sid))
-    kept_calls(sid)
+    # How long the server holds a Synchronous game for a silent player.
+    keep_s = rules.get("max_misses_in_row", 0) * rules.get("decision_budget_s", 0)
+    kept_calls(sid, keep_s)
 
     played = 0  # acts of your model in this run
     idle = 0  # pictures in a row without one
     shown = refused = ""  # the last picture's obs_id, and why the last act was refused
     tries = 0  # refused acts for this picture
     while True:
-        obs = accepted(call("GET", f"sessions/{sid}/observation", wait=60)).json()
+        obs = accepted(
+            call("GET", f"sessions/{sid}/observation", keep_s=keep_s, wait=60)
+        ).json()
         if obs.get("done"):
             break
         if not obs.get("obs_id"):
@@ -287,7 +356,7 @@ def main() -> None:
         if obs["obs_id"] != shown:
             shown, tries = obs["obs_id"], 0
         if tries < 3:
-            png = call("GET", obs["image"]).content
+            png = call("GET", obs["image"], keep_s=keep_s).content
             try:
                 reasoning, chunk = decide(png, rules, refused)
             finally:
@@ -309,7 +378,7 @@ def main() -> None:
         body = json.dumps(act)
         if any(CALLS):
             keep_calls(sid, body)
-        r = send_act(sid, body.encode())
+        r = send_act(sid, body.encode(), keep_s)
         if r.status_code == 200:
             if any(CALLS):  # a refused act does not count, so its calls stay
                 CALLS.clear()
@@ -322,6 +391,10 @@ def main() -> None:
                 break
             continue
         tries += 1
+        if r.extensions.get("changed"):
+            # The server may have played the first body and have its counts. Sent again,
+            # they could count twice: without them the cost shows as partial.
+            CALLS[:] = [{} for _ in CALLS]
         keep_calls(sid)
         # A refused key or a lost game does not come back, and neither does a server
         # that refuses the act without input: stop and say why.

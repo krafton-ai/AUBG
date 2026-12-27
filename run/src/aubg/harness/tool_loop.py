@@ -68,6 +68,7 @@ from aubg.wire.models import (
     ObservationNone,
     ReasoningKind,
     Rules,
+    SessionView,
     StepInput,
     Usage,
 )
@@ -444,6 +445,7 @@ class ZeroShotHarness(SampleHarness):
             obs = self._await_frame(sid, min(wait, FIRST_FRAME_WAIT_S), first=True)
             report("First frame received.", phase="Preparing the next action.")
             d = _Decision(obs, self.clock())
+            self._say_short_cap(sid)
             self._audio(store, obs)  # saved locally; act results carry sound
             turns.append(
                 UserTurn(
@@ -472,7 +474,7 @@ class ZeroShotHarness(SampleHarness):
                     try:
                         self.client.end(sid)  # the end's usage follows the result
                     except AubgError as end_err:
-                        if end_err.network_lost:
+                        if end_err.network_lost or end_err.foreign:
                             raise  # still open, as far as anyone here knows
                         # it ended by itself meanwhile: its result says how
                     self._wait_for_end(sid, wait)
@@ -558,6 +560,7 @@ class ZeroShotHarness(SampleHarness):
             d.rounds += 1
             # Each provider response is priced before combining tool-only turns
             # with the eventual act. Missing usage remains an unpriced call.
+            self._lost_calls -= 1
             self._count_answer(turn.usage)
             usage = turn.usage or Usage(calls=1, model=self.adapter.model)
             if self.cfg.prices is not None:
@@ -617,6 +620,7 @@ class ZeroShotHarness(SampleHarness):
             d.refusals += 1
             summary.refusals += 1
             self.trace.event("refusal", text=err.detail)
+            self._log_not_sent(store, d.obs, err.code.value, err.detail)
             text = self._refused(d, err.code.value, err.detail)
             return ToolResult(call.id, call.name, text, is_error=True), None
         except ValueError as err:  # pydantic ValidationError is a ValueError
@@ -624,6 +628,7 @@ class ZeroShotHarness(SampleHarness):
             summary.refusals += 1
             detail = str(err).splitlines()[0]
             self.trace.event("refusal", text=detail)
+            self._log_not_sent(store, d.obs, "bad_chunk", detail)
             text = self._refused(d, "bad_chunk", detail)
             return ToolResult(call.id, call.name, text, is_error=True), None
 
@@ -647,14 +652,17 @@ class ZeroShotHarness(SampleHarness):
                 }
             )
             if err.status == 409 and err.code == "not_playing":
+                if err.maybe_played:  # and then it may have ended the game
+                    self._usage_after_loss(store, d, summary, self._look_at(sid), err)
                 raise _Ended from err
+            self._note_stale(err.code)
             if err.code in RETRY_OBSERVE_CODES or err.status == 409:
                 # Not applied. If the frame moved on, the decision was missed;
                 # if the same frame still waits, the decision stays open. The
                 # refused act carried this usage: logged before the wait, so a
                 # game that ends during it never sends the same calls again with
                 # its end, and the retry carries only the calls after it.
-                self._log_usage(store, d)
+                self._log_refused(store, d)
                 obs = self._await_frame(sid, wait)
                 if obs.obs_id == d.obs.obs_id:
                     d.refusals += 1
@@ -668,33 +676,25 @@ class ZeroShotHarness(SampleHarness):
             if err.status in (400, 422):
                 d.refusals += 1
                 summary.refusals += 1
-                self._log_usage(store, d)  # as above: the refused act sent it
+                self._log_refused(store, d)  # as above: the refused act sent it
                 text = self._refused(d, err.code, err.detail)
                 return ToolResult(call.id, call.name, text, is_error=True), None
             # A lost reply can hide an applied act. Use the session check we
             # already make here to avoid sending that act's usage twice.
-            try:
-                view = None if err.network_lost else self.client.session(sid)
-            except AubgError:
-                view = None
-            if err.status == 0 or err.status >= 500:
-                applied = (
-                    view is not None
-                    and view.acts_used > self._initial_acts + summary.acts
-                )
-                if applied and req.usage is not None:
-                    self._log_usage(store, d)
-                else:
-                    self._unsend(store, d)
+            view = None if err.network_lost else self._look_at(sid)
+            if err.foreign or err.status == 0 or err.status >= 500:
+                self._usage_after_loss(store, d, summary, view, err)
             if view is not None and view.state in TERMINAL_STATES:
                 raise _Ended from err  # e.g. a 503 for a game past its wall cap
             raise
         d.timing.reply = self.clock()
+        self._note_stale(None)
         summary.acts += 1
         report("Act %s completed.", summary.acts, phase="Waiting for the next frame.")
         self._log_zero_shot(store, d, req, reply, sc)
         steps = sum(e.repeat for e in req.chunk)
         if reply.done:
+            self._save_last_act(store, reply)
             raise _Ended(drain=False)
         if self.cfg.max_acts is not None and summary.acts >= self.cfg.max_acts:
             report("Ending the game.", phase="Waiting for the game to end.")
@@ -778,15 +778,52 @@ class ZeroShotHarness(SampleHarness):
         )
         return nxt
 
-    def _unsend(self, store: RunStore, d: _Decision) -> None:
+    def _look_at(self, sid: str) -> SessionView | None:
+        try:
+            return self.client.session(sid)
+        except AubgError:
+            return None
+
+    def _usage_after_loss(
+        self,
+        store: RunStore,
+        d: _Decision,
+        summary: RunSummary,
+        view: SessionView | None,
+        err: AubgError,
+    ) -> None:
+        """Whether *d*'s act went out with its counts, by the acts the game has. The
+        server's count is up to two seconds old while the game runs, less than the tries
+        of an act take, and it stays old once the game is over: then the same number as
+        before proves nothing."""
+        over = err.code == "not_playing" or (
+            view is not None and view.state in TERMINAL_STATES
+        )
+        if view is not None and view.acts_used > self._initial_acts + summary.acts:
+            self._log_usage(store, d)
+        else:
+            self._unsend(store, d, sure=view is not None and not over)
+
+    def _unsend(self, store: RunStore, d: _Decision, *, sure: bool = True) -> None:
         """*d*'s calls went out on no act the server keeps: logged, and kept for
-        the game's end."""
+        the game's end. Not *sure*: the act may have played, with these counts. The
+        end then names the calls without their tokens, so that the board never adds
+        them twice and shows the cost as partial."""
         pending = d.usage
         self._log_usage(store, d, unsent=True)
         if pending is not None:
-            if self.cfg.prices is not None:
+            if not sure:
+                pending = Usage(calls=1 if pending.calls is None else pending.calls)
+            elif self.cfg.prices is not None:
                 pending = self.cfg.prices.price(pending)
             self._unsent = merge_usage(self._unsent, pending)
+
+    def _log_refused(self, store: RunStore, d: _Decision) -> None:
+        """The server refused the act that carried *d*'s calls: it need not keep
+        their counts, so the game's end names them without."""
+        if d.usage is not None:
+            self._refused_calls += 1 if d.usage.calls is None else d.usage.calls
+        self._log_usage(store, d)
 
     def _log_usage(
         self, store: RunStore, d: _Decision, *, unsent: bool = False
@@ -818,6 +855,7 @@ class ZeroShotHarness(SampleHarness):
             "obs_id": d.obs.obs_id,
             "step": d.obs.step,
             "reasoning": req.reasoning,
+            **self.client.reasoning_note(store.session_id),
             "reasoning_kind": req.reasoning_kind,
             "chunk": [e.model_dump(exclude_defaults=True) for e in req.chunk],
             "rounds": d.rounds,

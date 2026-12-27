@@ -34,6 +34,8 @@ import errno
 import json
 import os
 import re
+import shlex
+import subprocess
 import sys
 import tempfile
 import time
@@ -71,12 +73,24 @@ PENDING_START_S = 15 * 60.0
 #: file is written in place, which a reader allows.
 REPLACE_TRIES = 11
 REPLACE_WAIT_S = 0.02
+#: A folder and a file in it as long as a game's: a session id has 21 characters, and
+#: the longest names in ``obs`` and ``frames`` have under 32. No session id has a dot.
+TRIED_FOLDER = ".aubg-folder-"  # and 8 characters of tempfile's own
+TRIED_FILE = "frames", "f" * 32
 
 
 def runs_root(root: str | Path | None = None) -> Path:
     if root is not None:
         return Path(root)
     return Path(env_setting("AUBG_RUNS_DIR") or DEFAULT_ROOT)
+
+
+def folder_option(root: str | Path | None) -> str:
+    """``--runs-dir`` with the whole path of *root*, for a command that must find these
+    files from any folder. Quoted for the shell of this system."""
+    path = str(runs_root(root).absolute())
+    quoted = subprocess.list2cmdline([path]) if os.name == "nt" else shlex.quote(path)
+    return f"--runs-dir {quoted}"
 
 
 def local_name(ref: str, fallback: str = "file") -> str:
@@ -98,11 +112,42 @@ def check_writable(
         base.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryFile(dir=base):
             pass
+        too_long = _too_long(base)
     except OSError as err:
         raise OSError(
             f"cannot write to {base} ({err.strerror or err}); {so_far}. "
             "Use a folder you can write to: --runs-dir DIR or AUBG_RUNS_DIR"
         ) from err
+    if too_long:
+        raise OSError(
+            f"cannot use {base}: its path is too long for the files of a game "
+            f"({len(str(base.absolute()))} characters); {so_far}. "
+            "Use a folder with a shorter path: --runs-dir DIR or AUBG_RUNS_DIR"
+        )
+
+
+def _too_long(base: Path) -> bool:
+    """Whether this system refuses the path of a game's files in ``base``, though it
+    takes the folder's own: Windows ends a path at 259 characters, unless it was set to
+    take long ones. Tried, not counted, so the system says it."""
+    tried = file = None
+    try:
+        tried = Path(tempfile.mkdtemp(dir=base, prefix=TRIED_FOLDER))
+        file = tried.joinpath(*TRIED_FILE)
+        file.parent.mkdir()
+        file.touch()
+    except OSError as err:  # Windows says "not found" to a path that is too long
+        if err.errno in (errno.ENAMETOOLONG, errno.ENOENT):
+            return True
+        raise
+    finally:
+        # A virus scanner may hold the new file for a moment: an empty folder that stays
+        # is no reason to refuse the game.
+        if tried is not None and file is not None:
+            for remove in (file.unlink, file.parent.rmdir, tried.rmdir):
+                with contextlib.suppress(OSError):
+                    remove()
+    return False
 
 
 def _beside(p: Path) -> tuple[Path, Path]:
@@ -141,6 +186,11 @@ class RunStore:
     @property
     def notes_path(self) -> Path:
         return self.path("notes.txt")
+
+    def played_here(self) -> bool:
+        """Whether a command played this game with this folder: it holds the game's
+        acts or its notes. A resume from another folder finds neither."""
+        return any((self.dir / name).exists() for name in ("acts.jsonl", "notes.txt"))
 
     # ------------------------------------------------------------------ write
 
@@ -234,7 +284,7 @@ class RunStore:
     def save_result(self, result: Result) -> Result | None:
         """Keep the server's *result*. When the server no longer has the numbers and
         the saved result does, nothing is written, and the answer is *result* with the
-        saved numbers: its state and reason stay the server's (#596)."""
+        saved numbers: its state and reason stay the server's."""
         if not has_numbers(result) and (kept := self.saved_result()) is not None:
             return result.model_copy(update={"outcome": kept.outcome})
         self.write_json(RESULT, result.model_dump(mode="json"))

@@ -26,6 +26,7 @@ import queue
 import secrets
 import shlex
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -52,9 +53,11 @@ MCP_SERVER = "aubg"
 SHOWN_VERSION = "0.1.0.dev0"
 #: In each game's folder (Linux and macOS): held by the game until ``close``, and
 #: dropped by the kernel when the game's process dies, so a folder is finished by
-#: a later game only when its own game has stopped. It holds the agent's name:
+#: a later game only when its own game has stopped. Its first line is the agent's name:
 #: under ``AUBG_AGENT_ISOLATION=required`` all agents share one games folder, and
 #: each finishes only its own. An empty one is Codex's, the first agent to have it.
+#: Its second line is the computer's name: a disk that several computers share can keep
+#: a lock on the one that took it, and the others see it free while the game runs.
 GAME_ALIVE = "alive.lock"
 #: In each game's folder (``claude-code``, ``antigravity``): the login folder the
 #: login came from and when that login expires, nothing of the login itself, so a
@@ -311,9 +314,9 @@ def new_game(root: Path, agent: str) -> tuple[Path, Any]:
     On Windows a folder made in another one takes over who may open it, so the rights
     are set on the empty folder and read back before a login or a secret goes in."""
     game_dir = Path(tempfile.mkdtemp(prefix="game-", dir=root))
-    if sys.platform != "win32":
-        return game_dir, hold_game(game_dir, agent)
     try:
+        if sys.platform != "win32":
+            return game_dir, hold_game(game_dir, agent)
         game_dir = Path(os.path.realpath(game_dir))  # no 8.3 name, no link
         try:
             _windows().make_private(game_dir)
@@ -403,23 +406,38 @@ def _writable(folder: Path) -> None:
 
 def hold_game(game_dir: Path, agent: str) -> Any:
     """Make and hold the game folder's ``GAME_ALIVE`` lock until ``close``. The
-    file gets its name only once it is locked and names its ``agent``: another
-    game that starts in between never finds it free or without an owner."""
+    file gets its name only once it is locked and names its ``agent`` and this
+    computer: another game that starts in between never finds it free or without
+    an owner."""
     new = game_dir / (GAME_ALIVE + ".new")
+    owner = f"{agent}\n{socket.gethostname()}\n"
     if sys.platform == "win32":
         f = os.fdopen(_windows().new_locked(new), "w", encoding="utf-8")
-        f.write(agent)
+        f.write(owner)
         f.flush()
         new.rename(game_dir / GAME_ALIVE)
         return f
     import fcntl  # noqa: PLC0415
 
-    f = new.open("x")
-    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    f.write(agent)
+    f = new.open("x", encoding="utf-8")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:  # nobody else has the new file
+        f.close()
+        raise no_locks(game_dir.parent, exc) from exc
+    f.write(owner)
     f.flush()
     new.rename(game_dir / GAME_ALIVE)
     return f
+
+
+def no_locks(folder: Path, exc: OSError) -> AdapterError:
+    """The error for a disk that takes no file lock at all."""
+    return AdapterError(
+        f"the disk of {folder} cannot lock files ({exc.strerror}), and a game with an "
+        "agent program needs a lock there: no game starts. That folder has to be on a "
+        "disk with file locks"
+    )
 
 
 def take_if_stopped(game_dir: Path) -> int | None:
@@ -466,9 +484,11 @@ def stopped_games(root: Path, agent: str) -> list[tuple[Path, int]]:
     the descriptor that holds its lock (the caller closes it). Only real folders
     named ``game-*`` owned by this user, by their exact path from the listing;
     links are never followed. A folder whose game still runs, that is another
-    agent's, or that has no ``GAME_ALIVE`` file is left alone; the last kind is
+    agent's, that another computer made (its game may run there), or that names no
+    computer or has no ``GAME_ALIVE`` file is left alone; the last three kinds are
     said on stderr."""
     left: list[tuple[Path, int]] = []
+    elsewhere: list[str] = []
     unknown = 0  # folders without the lock file (an older client's, or cut short)
     on_windows = sys.platform == "win32"  # its ``stat`` names no owner
     uid = None if on_windows else os.getuid()
@@ -495,11 +515,24 @@ def stopped_games(root: Path, agent: str) -> list[tuple[Path, int]]:
                 held = take_if_stopped(path)
                 if held is not None:
                     left.append((path, held))
-                    owner = read_at(held, 64, 0).decode("utf-8", "replace")
-                    if (owner or "Codex") != agent:
+                    owner = read_at(held, 512, 0).decode("utf-8", "replace")
+                    made_by, computer = [*owner.splitlines(), "", ""][:2]
+                    ours = (made_by or "Codex") == agent
+                    if ours and computer != socket.gethostname():
+                        elsewhere.append(f"{path} ({computer or 'an older client'})")
+                        ours = False
+                    if not ours:
                         os.close(left.pop()[1])
                 elif not os.path.lexists(path / GAME_ALIVE):
                     unknown += 1
+        if elsewhere:
+            print(
+                f"aubg: left {len(elsewhere)} {agent} game folder(s) alone that another "
+                "computer, this one under another name, or an older client made: "
+                f"{', '.join(elsewhere)}. Each can hold a copy of your sign-in. Once its "
+                "game has ended, remove it by hand; sign in again if the agent asks for it",
+                file=sys.stderr,
+            )
         if unknown:
             print(
                 f"aubg: left {unknown} {agent} game folder(s) without {GAME_ALIVE} "
@@ -726,6 +759,55 @@ class StartGate:
             self._lock.release()
 
 
+def _stopped(pid: int) -> bool:
+    """Whether *pid* is held by SIGSTOP, or has ended."""
+    try:
+        said = Path(f"/proc/{pid}/stat").read_text("utf-8", "replace")
+    except OSError:
+        return True
+    return said.rpartition(")")[2].split()[0] in "TtZX"
+
+
+def end_sandbox(proc: subprocess.Popen[Any], *, group: bool = False) -> bool:
+    """End ``bwrap`` and the program in it, and wait; False when *proc* is no ``bwrap``.
+
+    ``--die-with-parent`` holds only once ``bwrap``'s child has asked for it, about 13 ms
+    after the start. Ended before that, ``bwrap`` leaves its child running: 149 of 311
+    programs, stopped 0 to 15 ms after their start (0.6.1, 2026-12-25). So ``bwrap`` is
+    held first and starts nothing more, then its children are ended, then itself. The
+    program had no time of its own before either: ``bwrap`` ends at SIGTERM, and its
+    child gets a SIGKILL. *group*: end its process group too (one started as its own)."""
+    args = proc.args
+    if (
+        sys.platform != "linux"
+        or not isinstance(args, list)
+        or Path(str(args[0])).name != "bwrap"
+    ):
+        return False
+    if proc.poll() is None:
+        proc.send_signal(signal.SIGSTOP)
+        try:
+            end = time.monotonic() + 1
+            while not _stopped(proc.pid) and time.monotonic() < end:
+                time.sleep(0.0005)
+            children = Path(f"/proc/{proc.pid}/task/{proc.pid}/children")
+            with contextlib.suppress(OSError):  # a kernel without this file
+                for child in children.read_text("ascii").split():
+                    with contextlib.suppress(OSError):
+                        os.kill(int(child), signal.SIGKILL)
+        finally:  # also when a second Ctrl-C comes: a held one would stay
+            if group:
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+            proc.kill()
+    elif group:  # it ended by itself: what it started may still be there
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=10)
+    return True
+
+
 def stop_program(proc: subprocess.Popen[Any]) -> None:
     """End an agent's program and wait for it. On Windows an npm install starts it
     through a ``.cmd`` file: ending that process alone leaves the agent running, with
@@ -748,11 +830,15 @@ def stop_program(proc: subprocess.Popen[Any]) -> None:
                 proc.wait(timeout=10)
         if proc.poll() is not None:
             return
+    if end_sandbox(proc):
+        return
     proc.terminate()
     try:
         proc.wait(timeout=10)
     except subprocess.TimeoutExpired:
         proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=10)
 
 
 def own_tmp() -> list[str]:
@@ -896,7 +982,10 @@ def try_isolated(
     with ``--version``. No model is called. It has a game folder of its own in
     ``root``, without a login, so nothing of the try is left in the game's folder."""
     require_program(binary, name, env)
-    game_dir, alive = new_game(root, name)
+    try:
+        game_dir, alive = new_game(root, name)
+    except OSError as err:  # a full disk, for example
+        raise AdapterError(f"the isolated sandbox cannot be built: {err}") from err
     home, work = game_dir / "home", game_dir / "work"
     box = isolation.AgentBox(provider, game_dir, home, responses_port=responses_port)
     try:
@@ -916,7 +1005,7 @@ def try_isolated(
                 "program file, not a script that starts another file (as npm "
                 f"installs): set {env} to the program itself"
             )
-    except OSError as err:  # a full disk, for example
+    except OSError as err:
         raise AdapterError(f"the isolated sandbox cannot be built: {err}") from err
     finally:
         box.close()

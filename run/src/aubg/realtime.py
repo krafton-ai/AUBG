@@ -27,7 +27,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 from urllib.parse import urlsplit, urlunsplit
@@ -42,7 +42,16 @@ from aubg.api import (
     _validate_api_key,
 )
 from aubg.extra import install_hint
-from aubg.network import BLOCKED, SOCKS_HINT, blocked_words, stream_proxy, tls_context
+from aubg.network import (
+    BLOCKED,
+    PROXY_LOGIN,
+    PROXY_LOGIN_HINT,
+    SOCKS_HINT,
+    blocked_words,
+    login_pause,
+    stream_proxy,
+    tls_context,
+)
 from aubg.progress import report
 from aubg.public_names import public_usage
 from aubg.realtime_audio import AudioWindow, PcmBuffer
@@ -79,6 +88,13 @@ from aubg.wire.version import WIRE_VERSION_HEADER
 
 log = logging.getLogger(__name__)
 
+#: How often the client looks whether the program let it run, and from how much delay
+#: it says so: a call that blocks the event loop also stops the reading of the stream.
+LOOP_LOOK_S, LOOP_BLOCKED_S = 1.0, 3.0
+#: How long :meth:`RealtimeClient.wait_ack` without a limit still waits, once a new
+#: stream is there, for an act that was sent on a lost one; how often it looks.
+LOST_ACT_WAIT_S, ACK_LOOK_S = 10.0, 1.0
+
 #: Close codes after which reconnecting cannot help.
 FATAL_CLOSE_CODES = {
     CLOSE_KEY: "key_invalid",
@@ -102,6 +118,10 @@ START_PAUSE_S = 2.0
 
 class RealtimeUnavailable(ImportError):
     """The optional ``websockets`` package is not installed."""
+
+
+class StreamNotOurs(RealtimeUnavailable):
+    """Before a game: something on the way answered in the server's place."""
 
 
 class StreamError(RuntimeError):
@@ -443,14 +463,16 @@ async def websockets_connector(url: str, headers: dict[str, str]) -> Connection:
         status = exc.response.status_code
         said = f"your proxy did not open the connection ({status})"
         if status == 407:
-            said += (
-                "; it asks for a user and a password: write them in the proxy address, "
-                "as http://user:password@host:port"
-            )
+            said += f"; {PROXY_LOGIN_HINT}"
         if status == 429 or status >= 500:
             raise ConnectionRefusedError(f"{said}; retrying") from None
         raise StreamError(f"proxy_{status}", said) from None
     except ProxyError as exc:  # a SOCKS proxy: the reason is in the error's cause
+        if "authentication failure" in str(exc.__cause__):  # python_socks' words
+            raise StreamError(
+                PROXY_LOGIN,
+                f"your proxy refused its user and password; {PROXY_LOGIN_HINT}",
+            ) from None
         raise ConnectionRefusedError(
             f"your proxy did not open the connection ({exc.__cause__ or exc}); retrying"
         ) from None
@@ -530,6 +552,12 @@ class RealtimeClient:
     tries after which stopping is right. ``max_reconnects`` sets one, counted from
     the last connection that delivered the stream. :attr:`record` says what the
     agent missed (:mod:`aubg.stream_record`).
+
+    The client reads the stream on your event loop, so never block it: run a blocking
+    model call in a thread (``await asyncio.to_thread(call, ...)``). While the loop is
+    blocked nothing is read, the server may drop the stream, and an act sent on it is
+    lost. The client warns about both on the logger ``aubg.realtime`` (on stderr when
+    logging is not set up); :attr:`times_blocked` counts the first.
     """
 
     _timing: _StreamTiming | None = None
@@ -600,6 +628,8 @@ class RealtimeClient:
         self.audio: tuple[int, bytes] | None = None
         self.stats: StreamStats | None = None
         self.ended: StreamEnded | None = None
+        #: The games this process asked to end (:meth:`AubgClient.stream` shares its own).
+        self.ends_sent: set[str] = set()
         self.acks: dict[str, StreamActAck | StreamActRefused] = {}
         self._arrivals: dict[str, list[ReceiptArrival]] = {}
         #: Sockets installed so far, and the index of the one now bound to ``_ws``.
@@ -620,8 +650,17 @@ class RealtimeClient:
         self._connected = asyncio.Event()
         self._frame_event = asyncio.Event()
         self._ack_events: dict[str, asyncio.Event] = {}
+        #: Acts without an answer yet, with the index of the socket each was sent on.
+        self._unanswered: dict[str, int | None] = {}
+        #: Those whose socket was lost, with the time a new stream was there (None: not
+        #: yet).
+        self._lost_acts: dict[str, float | None] = {}
+        #: How often the program blocked the event loop, so that nothing was read.
+        self.times_blocked = 0
         self._done = asyncio.Event()
         self._closing = False
+        #: How often in a row the proxy refused the user and password (login_pause).
+        self._login_refusals = 0
         self._last_save = -1e18
 
     # ------------------------------------------------------------------ state
@@ -647,23 +686,35 @@ class RealtimeClient:
         """Read the stream until the game ends; reconnect when it drops. While the
         game is still queued or starting, look again until it plays.
 
-        Returns the ``ended`` message (None when closed locally). Raises
+        Returns the ``ended`` message (None when closed locally: a client that was
+        closed does not connect again, so make a new one). Raises
         :class:`StreamError` on an unrecoverable close (bad key, unknown
         session, not a realtime session), or when the server gave no answer for as
         long as a game can last. The queue has no limit in time.
         """
+        if self._closing and self.ended is None:
+            log.warning(
+                "This client was closed and does not connect again: make a new "
+                "RealtimeClient."
+            )
         self._began = True
         self._failures = 0
         self._last_there = self._clock()
         looks = 0
         self.record.begin()
         state, code = "failed", "crashed"
+        self._login_refusals = 0
+        watch = asyncio.create_task(self._watch_loop())
         try:
             while not self._closing and self.ended is None:
                 began = self.record.now()
                 try:
                     ws = await self.handshake()
                 except (StreamError, OSError, asyncio.TimeoutError) as exc:
+                    if isinstance(exc, StreamError) and exc.code == PROXY_LOGIN:
+                        self._login_refusals += 1
+                    else:
+                        self._login_refusals = 0
                     if isinstance(exc, StreamError):
                         if self.hello is None or not _on_the_way(exc):
                             raise
@@ -679,6 +730,7 @@ class RealtimeClient:
                     self.record.failed_try(self._why(exc), since=began)
                     self._failures = await self._backoff(self._failures, exc)
                     continue
+                self._login_refusals = 0  # the proxy let this one through
                 self._ws = ws
                 self._ws_index = self._sockets
                 self._sockets += 1
@@ -722,6 +774,7 @@ class RealtimeClient:
                         ) from exc
                     if self._closing:
                         break
+                    self._say_lost_acts()
                     if self._failures == 0:  # it had delivered the stream
                         self._last_there = self._clock()
                     self.record.lost(self._why(exc))
@@ -750,6 +803,7 @@ class RealtimeClient:
                 session_id=_redact(exc.session_id, self._secrets),
             ) from None
         finally:
+            watch.cancel()
             self._done.set()
             self._frame_event.set()
             for ev in self._ack_events.values():
@@ -779,7 +833,8 @@ class RealtimeClient:
         return _redact(str(exc) or type(exc).__name__, self._secrets)
 
     async def _backoff(self, failures: int, exc: BaseException) -> int:
-        """Pause before the next try, longer each time; raise when to stop.
+        """Pause before the next try, longer each time; raise when to stop. The harness
+        ports override this method, so its arguments stay as they are.
 
         The limit in time is the longest a game can last
         (``rules.wall_cap_s``): with no connection for that long, the game that
@@ -805,8 +860,46 @@ class RealtimeClient:
             self._pcm.mark_discontinuity()
         # The power is bounded: 2.0 ** 1024 is an OverflowError.
         pause = self.reconnect_backoff_s * 2 ** min(failures - 1, 16)
-        await self._sleep(min(pause, MAX_PAUSE_S))
+        await self._sleep(
+            login_pause(self._login_refusals)
+            if self._login_refusals
+            else min(pause, MAX_PAUSE_S)
+        )
         return failures
+
+    async def _watch_loop(self) -> None:
+        """Say when the program kept the event loop, and so this client, from running."""
+        now = asyncio.get_running_loop().time
+        while True:
+            began = now()
+            await asyncio.sleep(LOOP_LOOK_S)
+            late = now() - began - LOOP_LOOK_S
+            if late < LOOP_BLOCKED_S:
+                continue
+            self.times_blocked += 1
+            if self.times_blocked == 1:
+                log.warning(
+                    "Nothing read the stream for %.0f s: something in this program "
+                    "blocked the event loop, or the computer slept. The server drops a "
+                    "stream that is not read, and an act sent on it is lost. Run a "
+                    "blocking model call in a thread: await asyncio.to_thread(call, ...)",
+                    late,
+                )
+
+    def _say_lost_acts(self) -> None:
+        """The socket was lost: name the acts sent on it that have no answer."""
+        lost = [a for a, index in self._unanswered.items() if index == self._ws_index]
+        for act_id in lost:
+            del self._unanswered[act_id]
+            self._lost_acts[act_id] = None
+        if lost:
+            log.warning(
+                "The stream was lost. %d act%s sent on it had no answer and may not "
+                "have played (%s).",
+                len(lost),
+                "" if len(lost) == 1 else "s",
+                ", ".join(lost),
+            )
 
     async def _read(self, ws: Connection) -> bool:
         """Handle messages until the connection closes or the game ends."""
@@ -844,6 +937,9 @@ class RealtimeClient:
                 self._failures = 0
                 self._connected.set()
                 self.record.connected()
+                for act_id, since in self._lost_acts.items():
+                    if since is None:
+                        self._lost_acts[act_id] = self._clock()
                 if self._video_decoder is not None:
                     self._video_decoder.reset()
                     if self._timing is not None:
@@ -951,6 +1047,8 @@ class RealtimeClient:
             ReceiptArrival(msg.act_id, kind, self._ws_index, msg.model_copy(deep=True))
         )
         self.acks[msg.act_id] = msg
+        self._unanswered.pop(msg.act_id, None)
+        self._lost_acts.pop(msg.act_id, None)
         if self.store is not None:
             if isinstance(msg, StreamActAck):
                 rec: dict[str, Any] = {
@@ -1143,12 +1241,33 @@ class RealtimeClient:
             usage=public_usage(usage),
         )
         _refuse_system_input(act.chunk)
+        # A refused act may be sent again under its id: the old refusal is no answer to
+        # this one.
+        refused = self.acks.get(act.act_id)
+        if isinstance(refused, StreamActRefused):
+            del self.acks[act.act_id]
+            self._ack_events[act.act_id] = asyncio.Event()
         self._ack_events.setdefault(act.act_id, asyncio.Event())
+        # What is known of an earlier act with this id stays until this one got out: the
+        # next stream's hello may come first and start the time of a lost one.
+        before = self._unanswered.get(act.act_id)
+        self._unanswered[act.act_id] = self._ws_index
         text = act.model_dump_json(exclude_none=True)
-        if getattr(self, "_timing", None) is None:
-            await self._send_text(text)
-        else:
-            await self._send_text(text, act_id=act.act_id)
+        try:
+            if getattr(self, "_timing", None) is None:
+                await self._send_text(text)
+            else:
+                await self._send_text(text, act_id=act.act_id)
+        except StreamError:  # not sent: only an earlier act may still get an answer
+            waits = self._unanswered.pop(act.act_id, None) is not None
+            if waits and before is not None:
+                self._unanswered[act.act_id] = before
+            if isinstance(refused, StreamActRefused):
+                self.acks.setdefault(act.act_id, refused)
+                self._ack_events[act.act_id].set()
+            raise
+        if act.act_id in self._unanswered:  # not lost again meanwhile
+            self._lost_acts.pop(act.act_id, None)
         if self.store is not None:
             self.store.log_act(
                 {
@@ -1191,10 +1310,25 @@ class RealtimeClient:
     async def wait_ack(
         self, act_id: str, timeout_s: float | None = None
     ) -> StreamActAck | StreamActRefused | None:
+        """The server's answer to an act; None when there is none.
+
+        None does not say that the game is over (:attr:`done` does). It comes after
+        ``timeout_s``, or when the client stops. Without ``timeout_s`` it also comes
+        for an act whose stream was lost, 10 seconds after the next one is there: the
+        act may not have played, and its answer is not expected any more."""
         await asyncio.sleep(0)  # as in :meth:`wait_frame`
         if act_id in self.acks:
             return self.acks[act_id]
         ev = self._ack_events.setdefault(act_id, asyncio.Event())
+        while timeout_s is None and not (ev.is_set() or self.done):
+            since = self._lost_acts.get(act_id)
+            if since is not None and self._clock() - since >= LOST_ACT_WAIT_S:
+                log.warning("No answer came to act %s, sent on a lost stream.", act_id)
+                return None
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(ev.wait(), ACK_LOOK_S)
+        if timeout_s is None:
+            return self.acks.get(act_id)
         try:
             await asyncio.wait_for(ev.wait(), timeout_s)
         except asyncio.TimeoutError:
@@ -1204,6 +1338,7 @@ class RealtimeClient:
     async def end(self, reason: str | None = None) -> None:
         """Ask the server to end the game (``participant_end``); ``reason``
         ``agent_timeout`` ends it so (too many missed decisions in a row)."""
+        self.ends_sent.add(self.session_id)
         await self._send_text(
             StreamEnd(reason=reason).model_dump_json(exclude_none=True)
         )

@@ -85,7 +85,7 @@ class OpenAIAdapter:
         )
 
     def model_missing(self) -> bool:
-        """For ``aubg doctor``: whether the provider has no model of this name."""
+        """Before a game: whether the provider has no model of this name."""
         return model_missing(
             lambda: self._client.with_options(max_retries=0).models.retrieve(
                 self.model, timeout=KEY_CHECK_S

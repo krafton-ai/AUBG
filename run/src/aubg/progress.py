@@ -269,6 +269,9 @@ class PlayProgress(logging.Handler):
             self._stderr.close()
             self.close()
             written = False
+            if not any(exc):
+                # The result is out: only the person at the terminal waits for the rest.
+                self.lines.patient = _is_terminal(self.stream)
             try:
                 written = self.lines.close()
             finally:

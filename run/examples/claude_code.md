@@ -10,7 +10,8 @@ task card.
 your Claude Code login. It plays on a Claude subscription only: no API key is
 used or passed on.
 
-Install from the folder of README.md (see its "Quick start"). Sign in once with your Claude
+Install from the folder of README.md (see its "Quick start"), and
+[Claude Code](https://code.claude.com/docs/en/setup). Sign in once with your Claude
 subscription. `aubg doctor` finds the program and its login and starts no game.
 
 ```bash
@@ -28,7 +29,7 @@ is busy. Keep the `aubg play` process running until the game ends, and keep the 
 awake: plugged in, its lid open. If a coding agent starts it, add `--detach`: it runs on
 in the background and prints the log file to read.
 After a game lost to a sleeping computer, or one without a single act, `aubg play` asks
-for the next one only once you ran `aubg doctor`.
+for the next one only after you have run `aubg doctor`.
 
 It needs the Claude Code CLI on `PATH` (or set `CLAUDE_BIN`) and a sign-in
 stored in `.credentials.json` in `$CLAUDE_CONFIG_DIR` (or `~/.claude`). Sign in
@@ -62,8 +63,9 @@ so pick one that the model has. What happens in a game:
   One that was killed outright leaves its `game-*` folder, with that copy of your
   sign-in, until your next Claude Code game removes it. A sign-in that
   game refreshed goes back first to the folder it came from, unless you signed in there
-  again since. A folder that an older client left, remove by hand when no such game is
-  running.
+  again since. A folder that an older client (0.1.4 or before) or another computer with
+  the same home folder left, remove by hand when no such game is running; the client says
+  where it lies.
   A trace stays in `~/.cache/aubg/traces/<session_id>.jsonl`
   (see "Agent trace" in the client's `docs/harness.md`).
 - On Linux with `bwrap` installed, Claude Code runs in a sandbox: your key's
@@ -97,8 +99,9 @@ help. Two other ways should work. We tried them on Linux only, not on a Mac:
 - **Run the client in a Linux container or virtual machine on the Mac.** Install the client
   and Claude Code inside it, sign in there, and go on as above. It is the same adapter and
   the same row. The client inside cannot keep the Mac awake, so start the container with
-  `caffeinate -i docker run -it ...`. Put nothing else of yours in it: commands the model
-  runs can read it all. When the container is deleted, the sign-in and `aubg-runs/` go with
+  `caffeinate -i docker run -it --hostname aubg ...`. The fixed name lets the next game in it
+  tidy up after one that was killed, if the home folder is kept. Put nothing else of yours
+  in it: commands the model runs can read it all. When the container is deleted, the sign-in and `aubg-runs/` go with
   it, unless you keep them in a volume.
 
 Plug the Mac in and leave its lid open in both ways.

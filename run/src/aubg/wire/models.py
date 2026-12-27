@@ -166,7 +166,7 @@ class ErrorCode(StrEnum):
     #: its own region (``Me.region``); final, never retried.
     region_not_allowed = "region_not_allowed"
     #: 503 with ``Retry-After``: no game machine is free in the region the start
-    #: names; retry, or send ``auto``.
+    #: names; retry later (``auto`` is the key's own region, so it changes nothing).
     region_unavailable = "region_unavailable"
     unavailable = "unavailable"
     #: 503 with ``Retry-After``: the server is in maintenance and opens no new game

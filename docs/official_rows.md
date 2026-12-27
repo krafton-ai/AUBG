@@ -11,8 +11,8 @@ sign-ins.
 ## The rows
 
 The [leaderboard](https://aubg.krafton.ai/leaderboard/) lists the rows, with each
-one's model, reasoning effort, harness version and games. They were played with
-these three adapters:
+one's model, reasoning effort and games. They were played with these three adapters, and the
+last column names the harness version of each:
 
 | Agent CLI | `--adapter` | `--model`, each at every `--effort` listed | Harness version the games declared |
 |---|---|---|---|
@@ -53,7 +53,7 @@ its example page says.
 
 ## The harness version
 
-The official games played harness 11. The current client plays harness 11. Without
+The official games were played with harness 11. The current client plays harness 11. Without
 isolation your games declare the same name without `-isolated1`. Every harness
 version pools into the same board entry of its model, harness and effort
 ([harness.md](harness.md#leaderboard-rows)).

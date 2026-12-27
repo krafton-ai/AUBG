@@ -297,11 +297,11 @@ def _is_subscription(sign_in: dict[str, Any]) -> bool:
 def _sign_in_command(login_home: Path) -> str:
     """How to sign in to ``login_home``, with its backquotes: the plain command in the
     usual folder, since it runs in every shell; another folder is named, quoted."""
-    if login_home == Path.home() / ".claude":
-        return "`claude auth login`"
-    if login_home == Path(os.environ.get("CLAUDE_CONFIG_DIR") or "-").expanduser():
-        # The shell has it too, or it was set for this one command only.
-        return "`claude auth login`, with CLAUDE_CONFIG_DIR set as for this command"
+    named = env_setting("CLAUDE_CONFIG_DIR")
+    if login_home == Path(named or Path.home() / ".claude").expanduser():
+        # The shell has the variable too, or it was set for this one command only.
+        kept = ", with CLAUDE_CONFIG_DIR set as for this command" if named else ""
+        return f"`claude auth login`{kept}"
     if sys.platform == "win32":  # PowerShell
         folder = str(login_home).replace("'", "''")
         return f"`$env:CLAUDE_CONFIG_DIR = '{folder}'; claude auth login`"
@@ -394,9 +394,11 @@ class ClaudeCodeAdapter(TracedAdapter):
                 f"no Claude Code login in {self._login_home}: on a Mac Claude Code "
                 "keeps the sign-in in the Keychain, and this adapter reads only the "
                 f"file {LOGIN_FILE}, so signing in again does not help. "
-                "client/run/examples/claude_code.md names two other ways: Claude Code "
+                "run/examples/claude_code.md names two other ways: Claude Code "
                 "with `aubg mcp`, or this client in a Linux container on the Mac"
             )
+        if sign_in is None and not isolation.required():  # signing in needs it
+            require_program(self._claude, "Claude Code", "CLAUDE_BIN")
         if sign_in is None:
             raise AdapterError(
                 f"no Claude Code login in {self._login_home}: sign in with "
@@ -814,7 +816,8 @@ class ClaudeCodeAdapter(TracedAdapter):
         if key_source not in (None, "none"):
             self._fatal = AdapterFatal(
                 f"claude would use an API key ({key_source}); this adapter plays "
-                "on a Claude subscription only"
+                "on a Claude subscription only. To play with an API key, use --adapter "
+                "anthropic"
             )
         skills = msg.get("skills")
         if isinstance(skills, list) and SKILL_NAME not in skills:
@@ -1230,21 +1233,13 @@ class ClaudeCodeAdapter(TracedAdapter):
         remove the game's folders (the work folder's sound files are in the run
         folder)."""
         self._gate.shut()
-        if self._proc is not None and sys.platform == "win32":
-            stop_program(self._proc)
-            self._proc = None
         if self._proc is not None:
             try:
                 if self._proc.stdin is not None:
                     self._proc.stdin.close()
             except OSError:
                 pass
-            self._proc.terminate()
-            try:
-                self._proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
-                self._proc.wait(timeout=10)
+            stop_program(self._proc)
             self._proc = None
         if self._stderr is not None:
             self._stderr.close()

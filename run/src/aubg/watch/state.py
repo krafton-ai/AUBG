@@ -13,8 +13,11 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from aubg.api import AubgClient, AubgError
+import httpx
+
+from aubg.api import RETRY_STATUSES, AubgClient, AubgError
 from aubg.harness.prompt import summarize_chunk
+from aubg.network import login_pause, login_refused
 from aubg.progress import queued_words
 from aubg.store import RunStore
 from aubg.wire.models import (
@@ -29,6 +32,8 @@ from aubg.wire.models import (
 
 POLL_S = 3.0
 MAX_ACTS = 20
+#: One try of a poll. The next poll asks again, so an open page soon shows an outage.
+POLL_TIMEOUT_S = 10.0
 
 REASON_WORDS: dict[str, str] = {
     EndReason.won: "you won",
@@ -165,6 +170,12 @@ def frame_info(store: RunStore) -> dict[str, Any] | None:
     return {"name": img.name, "version": version}
 
 
+def _unanswered(err: httpx.HTTPError) -> AubgError:
+    fault = AubgError(0, "connection_error", type(err).__name__)
+    fault.proxy_login = login_refused(err)
+    return fault
+
+
 class StateSource:
     """Builds the page state; asks the API at most once per ``poll_s``."""
 
@@ -176,39 +187,86 @@ class StateSource:
         *,
         poll_s: float = POLL_S,
         clock: Callable[[], float] = time.monotonic,
+        wall: Callable[[], float] = time.time,
+        not_found_hint: Callable[[], str | None] = lambda: None,
     ) -> None:
         self.client = client
         self.session_id = session_id
         self.store = store
         self.poll_s = poll_s
         self._clock = clock
+        self._wall = wall
+        self._answered_at = wall()
+        self._silence: str | None = None
+        self._not_found_hint = not_found_hint
+        self._hint: str | None = None
+        self._hint_asked = False
         self._lock = threading.Lock()
         self._fetched_at: float | None = None
+        self._login_refusals = 0  # of the proxy's user and password, in a row
         self._view: SessionView | None = None
         self._me: Me | None = None
         self._error: str | None = None
         self.api_calls = 0
         self.stop_requested = False
 
+    def _session(self) -> SessionView:
+        """The game as the server shows it. An open page asks in one short try: the
+        retries of :meth:`AubgClient.session` can last two minutes, and the page would
+        show the old state all that time."""
+        if self._view is None:
+            return self.client.session(self.session_id)
+        try:
+            return self.client.peek(self.session_id, timeout_s=POLL_TIMEOUT_S)
+        except httpx.HTTPError as err:
+            raise _unanswered(err) from err
+
+    def _key(self) -> Me:
+        """The key's data, always in one short try: the page asks again soon."""
+        try:
+            return self.client.peek_me(timeout_s=POLL_TIMEOUT_S)
+        except httpx.HTTPError as err:
+            raise _unanswered(err) from err
+
     def _refresh(self) -> None:
         now = self._clock()
-        if self._fetched_at is not None and now - self._fetched_at < self.poll_s:
+        pause = self.poll_s
+        if self._login_refusals:  # many tries can lock the user's account
+            pause = max(pause, login_pause(self._login_refusals))
+        if self._fetched_at is not None and now - self._fetched_at < pause:
             return
         self._fetched_at = now
         self._error = None
+        asked = self._wall()
         try:
-            self._view = self.client.session(self.session_id)
+            self._view = self._session()
+            self._answered_at, self._silence = self._wall(), None
             self.api_calls += 1
-            self._me = self.client.me()
+            self._me = self._key()
             self.api_calls += 1
+            self._login_refusals = 0
         except AubgError as err:
+            self._login_refusals = self._login_refusals + 1 if err.proxy_login else 0
             self._error = err.code
+            if self._answered_at < asked:  # not when only the key's data is missing
+                since = time.strftime("%H:%M", time.localtime(self._answered_at))
+                self._silence = f"no answer since {since}"
+                if not err.foreign and err.status and err.status not in RETRY_STATUSES:
+                    self._silence = f"since {since} the server answers {err.code}"
+            if err.code == "not_found" and not self._hint_asked:
+                self._hint_asked = True
+                self._hint = self._not_found_hint()
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             self._refresh()
             view, me, error = self._view, self._me, self._error
+            hint, silence = self._hint, self._silence
         prog = progress(view, error)
+        if view is not None and silence and not prog["ended"]:
+            prog["words"] += f" ({silence})"
+        if view is None and error == "not_found" and hint:
+            prog["words"] += f". {hint}"
         if self.stop_requested and not prog["ended"]:
             prog["words"] += " (stop requested; ending)"
         return {

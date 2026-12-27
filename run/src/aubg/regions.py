@@ -1,10 +1,10 @@
-"""Round-trip time to each game region, for your own information.
+"""Round-trip time to each game region, for ``aubg regions``.
 
-A key plays in its own region only, so ``auto`` is that region. A measured round trip
-(``SessionCreate.rtt_hint_ms``) is accepted and does not move a game. This module times
-plain HTTPS requests to a region's ping URL. Where the URLs come from, first match wins:
+This only measures. A key plays in its own region, so nothing here chooses where a game
+runs, and no command that starts a game uses it. Each address is timed with plain HTTPS
+requests. Where the addresses come from, first match wins:
 
-1. ``--ping-url REGION=URL`` options (``aubg regions``, ``aubg play``);
+1. ``--ping-url REGION=URL`` options of ``aubg regions``;
 2. ``AUBG_PING_URLS``, e.g. ``seoul=https://a.example/ping,oregon=https://b.example/ping``;
 3. ``AUBG_REGIONS_FILE``, a JSON object ``{"seoul": "https://...", ...}``.
 
@@ -110,11 +110,14 @@ def _measure_one(
     for i in range(max(1, samples) + 1):
         t0 = clock()
         try:
-            client.get(url, timeout=timeout_s)
+            status = client.get(url, timeout=timeout_s).status_code
         except httpx.HTTPError as exc:
             errors.append(type(exc).__name__)
             continue
         elapsed_ms = (clock() - t0) * 1000.0
+        if status >= 500:  # nothing works there, so it is not a region to call near
+            errors.append(f"HTTP {status}")
+            continue
         if i > 0:  # the first request is the warm-up
             times.append(elapsed_ms)
     entry["samples"] = len(times)

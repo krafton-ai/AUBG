@@ -26,7 +26,8 @@ failed, with a 5xx answer, the request the client stopped on), within a per-key
 allowance.
 
 Some API errors are raised as before, without an end: the game is already over
-(409 ``not_playing``, or its view says it ended), the server is in maintenance (it
+(409 ``not_playing``, or its view says it ended; after a 404 its result is read, as at
+any end), the server is in maintenance (it
 stops the game itself, as its own end), the key or the session is refused (401,
 403, 404: an end would be refused too), or the game plays in the other setting (409
 ``wrong_setting``: this command cannot play it, and the game is not at fault).
@@ -183,6 +184,9 @@ def run_guarded(harness: SampleHarness) -> RunSummary:
             and not harness.ending_seen
         ):
             raise HarnessCrashed(_left_open(harness, sid, exc)) from exc
+        if isinstance(exc, AubgError) and exc.status == 404:
+            if (over := _over_meanwhile(harness, sid)) is not None:
+                return over
         if isinstance(exc, AubgError) and _not_ours_to_end(harness, sid, exc):
             raise
         raise HarnessCrashed(_crashed(harness, sid, exc)) from exc
@@ -200,6 +204,21 @@ def _not_ours_to_end(harness: SampleHarness, sid: str, err: AubgError) -> bool:
     if err.status in _NO_END_STATUSES or err.code in _NO_END_CODES:
         return True
     return harness.ending_seen or harness._game_over(sid)
+
+
+def _over_meanwhile(harness: SampleHarness, sid: str) -> RunSummary | None:
+    """The run of a game that the server ended before a 404, such as one it lost: a
+    call other than an act does not say it. None when the server knows no such end."""
+    if not harness._game_over(sid):
+        return None
+    summary = _summary(harness, sid)
+    summary.result = harness._result(sid)
+    if summary.result is None:
+        return None
+    store = harness._store(sid)
+    store.save_result(summary.result)
+    harness._keep_end(store, summary)
+    return summary
 
 
 def _summary(harness: SampleHarness, sid: str) -> RunSummary:

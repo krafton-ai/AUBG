@@ -8,7 +8,8 @@ Codex adapter; the second lets Codex drive the MCP server with a task card.
 `aubg play --adapter codex` plays the zero-shot harness with the model of your
 Codex login (a ChatGPT sign-in, or an API key stored with `codex login`).
 
-Install from the folder of README.md (see its "Quick start"). `codex login` is needed once, if
+Install from the folder of README.md (see its "Quick start"), and the
+[Codex CLI](https://developers.openai.com/codex/cli). `codex login` is needed once, if
 you have not signed in. `aubg doctor` finds Codex and its login and starts no game.
 
 ```bash
@@ -25,7 +26,7 @@ in the background and prints the log file to read.
 Codex's own Linux sandbox ends every program with the command that started it, so there
 `--detach` asks for no game: start it in your own terminal, or without the sandbox.
 After a game lost to a sleeping computer, or one without a single act, `aubg play` asks
-for the next one only once you ran `aubg doctor`.
+for the next one only after you have run `aubg doctor`.
 
 It needs the Codex CLI with `codex app-server` on `PATH` (or set `CODEX_BIN`) and
 a login stored in a file in `$CODEX_HOME` (or `~/.codex`). A login that Codex keeps in
@@ -37,6 +38,9 @@ the login first: `printenv OPENAI_API_KEY | codex login --with-api-key`, or
 that holds your key, for example `CODEX_API_KEY`. `CODEX_API_KEY` or
 `CODEX_ACCESS_TOKEN` in the environment is not enough: neither is passed on to Codex, so
 without a stored login no game is asked for.
+`aubg doctor --adapter codex` shows as `login` whether the stored login is `chatgpt` or
+`api_key`. With `api_key`, OpenAI bills your account for every token of a game; `aubg play`
+says so before it asks for one.
 What happens in a game:
 
 - Codex keeps its own instructions. The harness's prompt is a Codex skill,
@@ -59,11 +63,13 @@ What happens in a game:
 - Each game gets its own Codex home under `~/.cache/aubg/codex` with your login
   copied in, so your `AGENTS.md`, memories, skills and settings stay out of the
   game. A login Codex refreshed during the game is copied back only if your main
-  login did not change meanwhile. The folder is deleted when the game ends or you
+  login did not change meanwhile. If you sign in again during a game (`codex login`), that
+  game does not see it: stop it with Ctrl-C and go on with the `aubg play --session` line
+  it prints. The folder is deleted when the game ends or you
   stop it. One that was killed outright (`kill -9`, a crash) leaves its `game-*` folder,
-  with that copy of your login, until your next Codex game removes it. Remove a leftover
-  `game-*` folder by hand, when no Codex game is running, when an older client left it
-  (before 2026-12-09 on Linux, before 2026-12-22 on macOS, before 0.1.3 on Windows).
+  with that copy of your login, until your next Codex game removes it. A folder that an
+  older client (0.1.4 or before) or another computer with the same home folder left, remove
+  by hand when no Codex game is running; the client says where it lies.
   On Windows, as elsewhere, other users of the computer cannot open the folder; its
   administrators and other programs that run as you can. A trace stays in
   `~/.cache/aubg/traces/<session_id>.jsonl` (see "Agent trace" in
@@ -90,8 +96,8 @@ What happens in a game:
   sandbox does not start" in the client's `docs/harness.md`. With `--read-deny` on Linux,
   `aubg play` starts Codex's own sandbox once in its place.
 
-These games rank on their own harness row. Codex reports its token usage with
-`billing: "subscription"`, one act late.
+These games rank on their own harness row. Codex reports its token usage one act late,
+with `billing: "subscription"`, or `"api"` when the login is an API key.
 
 ## Let Codex drive the MCP server
 

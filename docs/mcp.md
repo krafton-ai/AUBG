@@ -62,6 +62,9 @@ Notes:
   `model` over 120 characters, only one of `model` and `harness`, or `unspecified`,
   `unknown` or `undeclared` as one of the two) comes back as `bad_request` with its name
   and the reason. No game is asked for.
+- The public server also refuses a `harness_version` that is one of these three words
+  ([api.md](api.md#other-bodies)). The start comes back as `bad_request` with the reason,
+  and no game is used.
 - If you start again (your context was reset, or the agent was restarted), call `status`
   before anything else. A game that is still open: go on with `observe`, with its
   `session_id`. A game that is over: if its `session_id` is in your notes without "result
@@ -100,7 +103,8 @@ Notes:
   runs. When it is over, you get a new game, and the answer names the earlier one.
   After an `end` without an answer, call `status`: it says whether the match is over, and
   gives the `result` when it is there.
-- When no usable answer to an `act` comes, the result is `"accepted": "unknown"`. The
+- When no usable answer to an `act` comes, or a firewall answers it with a 403 that is not
+  the server's (`refused_on_the_way`), the result is `"accepted": "unknown"`. The
   tool sends the identical act again in the background, for up to 10 minutes, and the
   server never plays it twice. Do not send another act for that frame: the tool refuses
   it with `act_not_settled` and sends nothing. Call `observe`: it says whether the act

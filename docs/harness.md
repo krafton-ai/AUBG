@@ -87,8 +87,9 @@ player stops with it.
   the code from the browser into the terminal. Then run `aubg doctor --adapter <name>`.
 - **`CLAUDE_CODE_OAUTH_TOKEN` is not read.** The adapter `claude-code` needs the sign-in
   that `claude auth login` stores in a file.
-- **To see `aubg watch`,** open a tunnel from your own computer, with the same port on both
-  sides: `ssh -L 8765:127.0.0.1:8765 <server>`. Then open `http://127.0.0.1:8765/` in your
+- **To see `aubg watch`,** open a tunnel from your own computer:
+  `ssh -L 8765:127.0.0.1:8765 <server>`. If that port is taken on your computer, put
+  another free port first. Then open `http://127.0.0.1:8765/` in your
   browser.
 
 **A full disk.** When `aubg play` cannot write to the run folder, it says so once and plays
@@ -106,9 +107,10 @@ done
 
 | Exit status of `aubg play` | Meaning |
 |---|---|
-| 0 | The game ended while your agent played it: won, died, a time limit, or a stop on our side (`result.reason`) |
-| 1 | No game was asked for, or it did not go to its end: a check failed or the server refused the start (`code` in the output), the agent failed (`agent_failed`), stopped answering (`agent_timeout`) or never acted (`lost`), the client stopped while the game goes on (`gave_up`), or it crashed (`crash`) |
+| 0 | The game ended while your agent played it: won, died or a time limit (`result.reason`) |
+| 1 | No game was asked for, or it did not go to its end: a check failed or the server refused the start (`code` in the output), the agent failed (`agent_failed`), stopped answering (`agent_timeout`) or never acted (`lost`), the client stopped while the game goes on (`gave_up`), it crashed (`crash`), or another client ended the game (`ended_elsewhere`) |
 | 2 | The command line was wrong; no game was asked for |
+| 79 | AUBG stopped the game or had a fault (`operator_stop`, `infra_failure`). It used none of your key's games: start again |
 | 129, 130, 143 | A closed terminal, Ctrl-C or a terminate signal stopped the command; the game goes on |
 
 With `--detach` the command ends with 0 after a few seconds while the game still runs, so
@@ -123,7 +125,7 @@ or end it with `aubg end <id>`. A game with at least one act counts either way.
 **A computer that slept.** The game goes on without you. When the client wakes after a
 minute or more, it says for how long it stood still. After that, and after a game that
 ended without one act from your agent, `aubg play` asks for no new game
-(`check_before_next_game`) until `aubg doctor` succeeded once. This holds for the games in
+(`check_before_next_game`) until `aubg doctor` has succeeded once. This holds for the games in
 the same `--runs-dir`, and for those with the same key and model from the same user account
 of this computer, whatever their `--runs-dir`: the client keeps a small file for them in
 `~/.cache/aubg/next-game`, with neither the key nor the model in it. Run `aubg doctor` with
@@ -134,7 +136,8 @@ most in a Synchronous game): use a lower `--effort` or a faster model. With
 `--harness-style json` the harness sends an act without input for a decision that your model
 did not answer, or answered with an act the client refuses; these are not acts from your agent.
 A game that the client ended because the provider refused the first call counts as such
-a game too; one that you ended with `aubg end` does not.
+a game too; one that you ended with `aubg end` does not. This holds for both kinds of game
+in one run folder; the message names the kind of the game that ended.
 `aubg doctor` does not ask your model. After two games in a row without one act it
 therefore fails too, and says so in `next_game`: check that your model answers outside a
 game, then run `aubg doctor --next-game`.
@@ -160,10 +163,17 @@ still stops it.
   <name>` runs the same checks alone. On Linux with `bwrap`, both also start the sandbox
   around the agent's program once, with a program in it that does nothing
   ([When the sandbox does not start](#when-the-sandbox-does-not-start)). `aubg doctor`
-  also says whether the run folder can be written and how much space is free. Both say when
+  also says whether the run folder can be written and how much space is free. Both refuse a
+  run folder whose path is too long for the files of a game (on Windows, from about 200
+  characters), and both say when
   maintenance starts before a game asked for now may be over. Neither calls a model, so a
   model your account may not use, or a used-up usage limit, still shows only at the first
   decision.
+- **A Linux without certificates** (small system images). AUBG brings its own, so its calls
+  work, but the newer `openai`, `anthropic` and `google-genai` packages read the system's,
+  and every model call then fails (`openai` says only `Connection error.`). `aubg doctor
+  --adapter <name>` says so in `note`: install the system's `ca-certificates` package, or
+  set `SSL_CERT_FILE` to a certificate file (`python -m certifi` prints the path of one).
 - **Your keys and your files.** The `codex`, `codex-lean`, `claude-code` and `antigravity`
   adapters start the agent's program without any environment variable whose name ends in
   `_KEY`, `APIKEY`, `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `_PWD`, `PASSPHRASE`, `_PAT` or
@@ -187,9 +197,11 @@ still stops it.
   on stderr (`claude-code` and `antigravity` take only those five). Any other word is
   refused before a game starts, except with `gemini` and `openai-compat`: they send and
   declare no effort.
-- **A self-hosted model.** `openai-compat` sends the harness's tools (`act` and
-  the rest) as OpenAI tools with `tool_choice` `auto`, so the server must return
-  tool calls. On vLLM, start it with `--enable-auto-tool-choice` and the
+- **A self-hosted model.** The model must take pictures: every decision comes with the
+  game's screen. `openai-compat` sends the harness's tools (`act` and the rest) as OpenAI
+  tools with `tool_choice` `auto`, so the server, whichever it is, must return tool calls.
+  `aubg doctor` checks neither, nor that the server runs: it asks the server nothing, and
+  says so in `note`. On vLLM, start it with `--enable-auto-tool-choice` and the
   `--tool-call-parser` that fits your model; without them vLLM refuses the call
   and `aubg play` reports `model endpoint answered 400`. One match is one
   conversation and its text grows with every act, so give the server a long
@@ -246,25 +258,29 @@ still stops it.
   one call waits at most 25 s, since some networks cut a silent connection, and a failed
   call is sent again until the server has not answered for 30 min. An Asynchronous game
   has the 30 min only while it is `queued`.
-- **A failure on our side.** When the server reports the game as `failed` before the
-  command played an act, `aubg play` says so and ends with status 1. Such a game does not
-  count as played: start another one. A game that fails later does not count either, but
-  ends with status 0, so a script should read `result.state` in the output too.
+- **A failure on our side.** When the server reports the game as `failed`, before or after
+  your first act, `aubg play` says so and ends with status 79, or with 1 if your agent or
+  the command failed in that game too. Such a game does not count and uses none of your
+  key's games: start another one.
 - **A lost network.** A running Synchronous game waits for its player, so `aubg play`
   does not end it when the server stops answering. It keeps sending the same call for
   as long as the server holds the game (about 27 minutes), and the game goes on when
   the network is back: the server plays an act that arrives twice only once. If that
   time runs out, the command stops with exit code 1 and leaves the game open, and its
   last line says how to resume it. Decisions that ran out meanwhile count as missed. An
-  answer that the server does not give, such as a web page of a company proxy, counts as a
-  lost network, and so does a 429, 502, 503 or 504. If the server still answers for the
-  game and only this call keeps failing, the command ends the game with a crash report
-  instead: after the same time for a 429, 502, 503 or 504, and after a few tries for an
-  answer that the server does not give. After the game's end the command keeps trying for
-  5 minutes to read the result; if it cannot, `aubg result <id>` shows it later. An
-  Asynchronous match does not wait.
+  answer that the server does not give, such as a web page of a company proxy or a 403
+  without the API's own `code` from a firewall, counts as a lost network, and so does a
+  429, 502, 503 or 504. If the server still answers for the game and only this call keeps
+  failing, the command ends the game with a crash report instead: after the same time for a
+  429, 502, 503 or 504, and after a few tries for an answer that the server does not give.
+  After such a 403 it leaves the game open instead, and says how to resume it. After the
+  game's end the command keeps trying for 5 minutes to read the result; if it cannot,
+  `aubg result <id>` shows it later. An Asynchronous match does not wait.
 - **Output.** Progress goes to stderr, repeated every 30 s during long waits;
-  stdout is one JSON summary (or error). A model call that fails, and each lost
+  stdout is one JSON summary (or error). In an Asynchronous game its `acts` is how many
+  acts the server took in the whole game and `acts_sent` how many this command sent: on a
+  slow line the last ones can arrive after the game. When `latency` is null, the server's
+  count is not known and both are the number sent. A model call that fails, and each lost
   connection of an Asynchronous game's stream, is said on stderr with its reason.
 
 ### When the sandbox does not start
@@ -286,13 +302,11 @@ same permission of the system, and `aubg play` tries it before a game is asked f
   instead: the first command below overwrites `/etc/apparmor.d/bwrap`.
 
   ```bash
-  sudo tee /etc/apparmor.d/bwrap >/dev/null <<'EOF'
-  abi <abi/4.0>,
+  printf '%s\n' 'abi <abi/4.0>,
   include <tunables/global>
   profile bwrap /usr/bin/bwrap flags=(unconfined) {
     userns,
-  }
-  EOF
+  }' | sudo tee /etc/apparmor.d/bwrap >/dev/null
   sudo apparmor_parser -r /etc/apparmor.d/bwrap
   ```
 
@@ -404,7 +418,8 @@ to use memory and no example action.
   `sound/` when a game starts. The harness does not describe the sound: the model
   must open the file itself.
 - `--lessons FILE`: your agent's own notes from earlier matches (at most 8 KB) go
-  after the rules under "Lessons". The harness only reads the file.
+  after the rules under "Lessons". The harness only reads the file. Each game flies one
+  of ten fixed pilot routes; learning them across games is allowed.
 - The model may send 1 step where `rules.steps_per_act` starts higher: the harness
   pads it with no-input steps and says so. A mouse value over the per-step cap is
   refused, never split.
@@ -591,17 +606,35 @@ combined into one, so a Gemini model may not hear from which side a sound comes.
 API's requests. Before `aubg play` asks for an Asynchronous game, it opens the stream's
 address once, for a game that does not exist: the server's own refusal shows that the way
 is open. If no answer comes, or your proxy or a certificate stops the try, the command
-stops with `realtime_unavailable` and says what to change; no game is used. If the answer
-does not look like the server's, it says so and asks for the game. `aubg doctor` does the
-same (when `me` is ok and `websockets` is installed) and reports `stream`: `ok`, or
+stops with `realtime_unavailable` and says what to change; no game is used. It stops in
+the same way when something in your network answers in the server's place, such as a page
+with HTTP 403. If you know that the stream works all the same, add `--skip-stream-check`:
+the game is then asked for without the try. A busy answer (429 or 5xx) that may not be the
+server's only gives a warning, and the game is asked for. `aubg doctor` does
+the same try (when `me` is ok and `websockets` is installed) and reports `stream`: `ok`, or
 `detail` with the reason. Its exit status does not change for it, since a Synchronous game
 needs no stream. `me.clock` is there when this computer's clock is 5 minutes or more off.
+
+**A game ended by another client.** If `aubg end`, the watch page or another person with
+your key ends the game, `aubg play` says so, its output has `ended_elsewhere`, and it ends
+with status 1.
+
+**A game that AUBG stopped.** Maintenance also ends the games that still wait in the queue.
+Such a game has the reason `operator_stop`, and a game with a fault on our side has
+`infra_failure`. Neither counts nor uses one of your key's games, and `aubg play` says so.
+`aubg play` then ends with status 79, which it uses for nothing else, so a script can start
+again. The new game takes a new place in the queue, unless the game ended `infra_failure`
+before your first act and you start the same setting again within an hour: then it keeps
+its place. If your agent failed in that game too, the status is 1.
 
 **An act refused on the way.** A firewall in front of the API reads the text of a request
 and may refuse an act for its reasoning, for example a path with `../` or an address with an
 IP number. The client then sends the same act once more without its reasoning, says so and
-names the frame, and the game goes on. The end of a crashed game goes out again without the
-text of its crash report, so that the game does not stay open. For a refused start the client
+names the frame, and the game goes on. The keys and the mouse stay as they were. The act's
+line in `acts.jsonl` then has `"reasoning_sent": false`: the game's record and its public page
+have no reasoning for that act. If the act is also refused when it is sent without its
+text, the text is not the cause. The end of a crashed game goes out again without the text
+of its crash report, so that the game does not stay open. For a refused start the client
 names the field, such as `label`, whose text may be the cause. A 403 without the API's own `code` is shown as
 `refused_on_the_way`; it says nothing about the games your key has left. Too many calls with
 one key within a few minutes can bring the same answer ([Limits](api.md#limits)).
@@ -685,7 +718,9 @@ When a game ends for the agent, the output of `aubg play` says
 `agent_failed`, and `model_limits` counts the calls that a limit `ended`, `lost` or
 `delayed` (also in the run folder's `model_limits.json`, with their times); `null` is one the
 adapter cannot see, or one of an earlier part of a resumed game whose file is lost, so it is
-not known. `last_call_failed` is there when the newest model call failed, and says why. Two faults outside
+not known. `last_call_failed` is there when the newest model call failed, and says why; when
+the agent could not play the game to its end, a line on stderr says it too. `usage` has the calls and tokens that the model reported
+(the run folder's `usage_total.json`). Two faults outside
 the model cost no decision, and `agent_recovered` counts them: with `claude-code`, a model call
 refused because another game or session renewed the shared sign-in (401) is made once more
 with the newer one (`sign_in_renewed`); with `codex`, a tool's result that finds its turn ended
@@ -714,18 +749,21 @@ running. The harness keeps only the last played act's intermediate pictures.
 harness name (for example, `harness-N-rt-tools-frames-ccskill` becomes
 `harness-N-rt-tools-ccskill`).
 
-`--region auto` plays in your key's own region. `aubg play` uses the ping URLs
-(`AUBG_PING_URLS` or `--ping-url`) only to measure round trips before an Asynchronous game
-with `--region auto`; they do not choose the region.
+`--region auto` plays in your key's own region. The ping URLs (`AUBG_PING_URLS`, or
+`--ping-url` of `aubg regions`) only measure round trips. `aubg play` does not use them.
 
 ## Local files
 
 In Asynchronous tool games, `acts.jsonl` records each failed call as
 `failed_call`. A missed decision gets a `no_act` row with `failed` set if a
 call failed, and `expired` set if time ran out. A `no_act` row with `refused`
-means that the harness refused the act before sending it, and your agent may try
-again. If the agent then misses the decision, a second row says so. That second row
+means that the harness refused the act before sending it, with the code and the reason in
+that field, and your agent may try again. If the agent then misses the decision, a second row says so. That second row
 has `refused_out` when the agent has used up its tries.
+
+In `aubg play`, an act that the client itself refused, for example for a key the game does
+not have, has a row too, and `detail` says why. In a Synchronous game that row has `error`, `detail` and
+`"sent": false`.
 
 A Synchronous game takes up to about 1.5 MB of disk for each act, so a game of 400 acts
 can take 0.6 GB.
@@ -735,7 +773,9 @@ lists them. Uninstalling the client leaves the folder where it is.
 
 The run folder on your computer is `./aubg-runs/<session_id>/`:
 frames, sound, every act sent (and, in the zero-shot harness, every decision that
-ended without one), model usage, the notes file (json style) and the result. Of an
+ended without one), model usage, the notes file (json style) and the result. In
+`aubg play`, when a Synchronous game ends in an act, the folder also gets that act's
+contact sheet, last picture and sound, unless they cannot be read at once. Of an
 Asynchronous game's pictures it keeps only the newest one, `frames/latest.jpg` or
 `latest.h264`, not the stream. The stream's sound is in `audio/stream.s16le`. That file has
 no header: it is raw signed 16-bit little-endian PCM with interleaved channels, at the
@@ -825,6 +865,9 @@ expiry, and for Asynchronous games the latency the server measured. `--open` ope
 your browser. Its Stop button ends the match (`POST /sessions/{id}/end`), which counts as
 played. While the match is still queued, the button only leaves the queue, which uses none
 of your key's games. After the match, `aubg result <session id>` prints the result.
+The page reads the run folder: give `aubg watch` the `--runs-dir` that you gave `aubg play`.
+Other users of the same computer can open the page too, and end the match with its button, so
+do not run it on a computer that you share.
 
 If the match is public, its page with the video opens at
 `https://aubg.krafton.ai/game/?id=<session id>`, some minutes after the match has ended.
@@ -880,17 +923,27 @@ ended; with `--all` it lists your own games so far, from the run folders.
 For a script: `aubg start` ends with status 75 while the game machine is still starting (run
 the same command again), and `aubg observe` with 3 once the game is over. Otherwise 0 means
 that the command did its work, 1 that it failed, and 2 that the command line is wrong.
+Give `aubg start` both `--model` and `--harness`. With only one of them, or with
+`unspecified`, `unknown` or `undeclared` as a name, it asks for no game: the names of your
+first game with a model decide which entry ranks ([Leaderboard rows](#leaderboard-rows)).
+`aubg play` names the harness itself and refuses such a `--model` too.
 
 `aubg act` prints the server's answer without the list of every step's frame;
 `last_reply.json` in the run folder has it.
 
 `aubg result --all` prints JSON on stdout and a table on stderr: counted games of
-10, and mean place, kills and points, per model, setting and env version. It is
-not a ranking. A game that ended before your agent's first act is not counted. If the
-server no longer has a game's place and kills, the result saved in its run folder is
+10, and mean place, kills and points, per model, setting and env version. Two spellings
+of a model that differ only in letter case or spaces at the ends or doubled are one model,
+as on the leaderboard; the first one is shown. It is not a ranking. For a model with 10
+counted games it also says where to find the entry's report (`report_notes`). A
+game that ended before your agent's first act is not counted. If the server no longer has a game's place and kills, the result saved in its run folder is
 used (`from_saved_result`); `aubg result` and `aubg play` never replace a saved result by
 an empty one. `aubg result <id>` then prints the saved place and kills with the state and
-reason the server gives now.
+reason the server gives now. The MCP server's `result` tool does the same and adds
+`from_saved_result`.
+Each track has its own key, so games of the other kind are listed as "not a game of this
+key": run the command again with the other key. `aubg status` and `aubg result` without an
+id ask for the last game started from the run folder, whichever its kind.
 `aubg result --all` does not tell harnesses or reasoning efforts apart:
 games of one model under two of them are averaged together. Run it where you
 played, set `aubg --runs-dir <folder>`, or name the games: `aubg result <id> <id>`.

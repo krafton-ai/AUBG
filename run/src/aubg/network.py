@@ -283,6 +283,30 @@ CHECK_TIMEOUT_S = 10.0
 CHECK_PAUSE_S = 3.0
 
 
+#: The error code of a proxy that refuses this computer's user and password. It says no
+#: to every try, and many of them can lock the user's account.
+PROXY_LOGIN = "proxy_407"
+PROXY_LOGIN_HINT = (
+    "your proxy asks for a user and a password that it knows: write them in the proxy "
+    "address (such as HTTPS_PROXY), as http://user:password@host:port"
+)
+
+
+def login_refused(exc: BaseException | None) -> bool:
+    """Whether *exc* is httpx's error for a proxy that refused the user and password: an
+    HTTP proxy's 407, or a SOCKS proxy's own no."""
+    return isinstance(exc, httpx.ProxyError) and str(exc).startswith(
+        ("407", "Invalid username/password")
+    )
+
+
+def login_pause(refusals: int) -> float:
+    """The pause after so many refusals in a row, in a game that waits meanwhile: a
+    short fault is over soon, and half an hour holds seven tries. Accounts are often
+    locked after ten."""
+    return min(10.0 * 4 ** min(refusals - 1, 5), 480.0)
+
+
 async def _pause(seconds: float) -> None:
     await asyncio.sleep(seconds)
 
@@ -312,10 +336,16 @@ def doubtful_words(host: str, how: str) -> str:
 async def check_stream(client: AubgClient) -> str | None:
     """Try the stream's own way out, before a game is asked for. Raises
     :class:`aubg.realtime.RealtimeUnavailable` with one sentence when a WebSocket does
-    not get out: no connection, a refused certificate, the proxy's own refusal. Any
-    answer of the server's own, a busy one too, passes (None). Another answer gives a
-    sentence and no error: who sent it is not certain, so it stops no game."""
-    from aubg.realtime import RealtimeUnavailable, StreamBusy, StreamError
+    not get out: no connection, a refused certificate, the proxy's own refusal, and
+    (:class:`aubg.realtime.StreamNotOurs`) a page or a refusal that is not the
+    server's. Any answer of the server's own, a busy one too, passes (None). A busy
+    answer that may be another's gives a sentence and no error: it passes by itself."""
+    from aubg.realtime import (
+        RealtimeUnavailable,
+        StreamBusy,
+        StreamError,
+        StreamNotOurs,
+    )
 
     stream = client.stream(CHECK_SESSION)
     host = urlsplit(stream.url).hostname or ""
@@ -329,9 +359,11 @@ async def check_stream(client: AubgClient) -> str | None:
         except StreamBusy as err:
             return None if err.ours else doubtful_words(host, err.how)
         except StreamError as err:
-            if err.code in (BLOCKED, "handshake_failed"):
-                return err.detail
-            if err.code == "proxy_407":
+            if err.code == BLOCKED:
+                raise StreamNotOurs(err.detail) from None
+            if err.code == "handshake_failed":
+                raise StreamNotOurs(blocked_words(host, err.detail)) from None
+            if err.code == PROXY_LOGIN:
                 raise RealtimeUnavailable(err.detail) from None
             if err.code.startswith("proxy_"):
                 raise RealtimeUnavailable(blocked_words(host, err.detail)) from None

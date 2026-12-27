@@ -196,7 +196,7 @@ _PAGE = """<!doctype html>
 <div class="grid">
 <section class="card"><h2>Screen@TIP_FRAME@</h2>
 <img id="frame" alt="Latest frame of your match" @FRAME_ATTR@>
-<p id="no-frame" class="muted" @NOFRAME_ATTR@>No frame saved yet.</p></section>
+<p id="no-frame" class="muted" @NOFRAME_ATTR@>No frame saved yet. If your game is already playing: this page reads the run folder, so give <code>aubg watch</code> the <code>--runs-dir</code> that you gave <code>aubg play</code>.</p></section>
 <div class="side">
 <section class="card"><h2>Progress@TIP_PROGRESS@</h2>
 <div id="progress">@PROGRESS@</div><div id="meta" class="muted"></div>

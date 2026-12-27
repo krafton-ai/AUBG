@@ -437,12 +437,14 @@ class AntigravityAdapter(TracedAdapter):
         ).expanduser()
         login_file = self._login_home / APP_DIR / LOGIN_FILE
         login = _login(login_file)
+        if login is None and not isolation.required():  # signing in needs it
+            require_program(self._agy, "Antigravity", "AGY_BIN")
         if login is None and sys.platform == "darwin":
             raise AdapterError(
                 f"no Antigravity login in {login_file}: on a Mac `agy` keeps the "
                 "sign-in in the Keychain, and this adapter reads only that file, so "
                 "signing in again does not help by itself. The Windows part of "
-                "client/run/examples/antigravity.md names the setting with which `agy` "
+                "run/examples/antigravity.md names the setting with which `agy` "
                 "keeps it in the file; we have not tried it on a Mac"
             )
         if login is None:
@@ -451,10 +453,12 @@ class AntigravityAdapter(TracedAdapter):
                 "with Google"
                 + (
                     ". On Windows `agy` keeps the sign-in in the Credential Manager, "
-                    "which a game cannot use: client/run/examples/antigravity.md says "
+                    "which a game cannot use: run/examples/antigravity.md says "
                     "how to keep it in this file"
                     if sys.platform == "win32"
-                    else ""
+                    else ". If you have signed in, `agy` may keep the login in the "
+                    "system keyring, which a game cannot use: "
+                    "run/examples/antigravity.md says what to do"
                 )
             )
         method = login.get("auth_method")
@@ -462,7 +466,8 @@ class AntigravityAdapter(TracedAdapter):
             raise AdapterError(
                 f"the login in {login_file} is not a personal Google sign-in "
                 f"(auth_method {method!r}); this adapter plays on an Antigravity "
-                "subscription only: sign in with Google in `agy`"
+                "subscription only: sign in with Google in `agy`. To play with a Gemini "
+                "API key, use --adapter gemini"
             )
         root = isolation.games_root(
             Path(games_dir).expanduser() if games_dir else games_folder(GAMES_DIR)
@@ -1020,7 +1025,8 @@ class AntigravityAdapter(TracedAdapter):
                     self._proc.stdin.close()
             except OSError:
                 pass
-            for sig in (signal.SIGTERM, signal.SIGKILL):
+            boxed = agent_cli.end_sandbox(self._proc, group=True)
+            for sig in () if boxed else (signal.SIGTERM, signal.SIGKILL):
                 try:
                     os.killpg(self._proc.pid, sig)
                 except OSError:

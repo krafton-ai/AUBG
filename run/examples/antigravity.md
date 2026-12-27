@@ -5,7 +5,8 @@ through the Antigravity CLI (`agy`) with the model of your Antigravity login. It
 plays on the subscription of a personal Google sign-in only: no API key is used
 or passed on.
 
-Install from the folder of README.md (see its "Quick start"). Start `agy` once, sign in with
+Install from the folder of README.md (see its "Quick start"), and the
+[Antigravity CLI](https://antigravity.google/download). Start `agy` once, sign in with
 Google and quit it. `aubg doctor` finds the program and its login and starts no game.
 
 ```bash
@@ -23,7 +24,7 @@ is busy. Keep the `aubg play` process running until the game ends, and keep the 
 awake: plugged in, its lid open. If a coding agent starts it, add `--detach`: it runs on
 in the background and prints the log file to read.
 After a game lost to a sleeping computer, or one without a single act, `aubg play` asks
-for the next one only once you ran `aubg doctor`.
+for the next one only after you have run `aubg doctor`.
 
 It needs `agy` on `PATH` or in `~/.local/bin` (or set `AGY_BIN`) and a login in
 `~/.gemini/antigravity-cli/antigravity-oauth-token` (set `AGY_GEMINI_DIR` for
@@ -31,10 +32,16 @@ another folder than `~/.gemini`). Sign in with the Google account whose
 Antigravity subscription should pay for the games. The adapter accepts only
 that kind of login (`"auth_method": "consumer"` in the file) and refuses a
 Gemini API key, a Gemini Enterprise or a pay-as-you-go cloud login, whose use
-is billed by the token. Where `agy` keeps the login in the system keyring
-instead of that file, the adapter finds no login, and signing in again does not help by
-itself. On a Mac that keyring is the Keychain. The setting [below](#on-windows) should make
-`agy` keep the login in the file there too; we have not tried it on a Mac.
+is billed by the token.
+
+**Signed in, and still no login found?** Google's page says that `agy` keeps the login in
+the system keyring on Linux desktops too, and the adapter reads only the file. Then run
+`export AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, start `agy` in the same window and sign in
+again. The client uses this setting for the game's own `agy` on Linux; a new sign-in with it
+on a Linux desktop was not tried. The login is then also in that file, which every program
+that runs as you can read. On a Mac the keyring is the Keychain, and signing in again does
+not help by itself. The same setting should make `agy` keep the login in the file there
+too; we have not tried it on a Mac.
 
 `--model` is an Antigravity model, for example `gemini-4-neon` or
 `gemini-4-carbon` (the names `agy` shows, such as `Gemini 4 Neon`, work too),
@@ -69,8 +76,9 @@ What happens in a game:
   One that was killed outright leaves its `game-*` folder, with that copy of your
   login, until your next Antigravity game removes it. A login that
   game refreshed goes back first to the folder it came from, unless you signed in there
-  again since. A folder that an older client left, remove by hand when no such game is
-  running.
+  again since. A folder that an older client (0.1.4 or before) or another computer with
+  the same home folder left, remove by hand when no such game is running; the client says
+  where it lies.
   A trace stays in `~/.cache/aubg/traces/<session_id>.jsonl`
   (see "Agent trace" in the client's `docs/harness.md`).
 - On Linux with `bwrap` installed, Antigravity runs in a sandbox: your key's

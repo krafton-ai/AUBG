@@ -8,6 +8,7 @@ used. Sound can be passed to the model with ``send_audio=True``.
 
 from __future__ import annotations
 
+import math
 import os
 import time
 from typing import Any
@@ -15,6 +16,7 @@ from typing import Any
 from aubg.adapters.base import (
     KEY_CHECK_S,
     AdapterError,
+    AdapterFatal,
     AssistantTurn,
     ConverseInput,
     Decision,
@@ -37,6 +39,14 @@ from aubg.extra import install_hint
 from aubg.network import env_setting
 from aubg.wire.models import ReasoningKind, Usage
 
+#: The pauses before the second and the third try of a call that met a short fault. Google's
+#: package sends a call once; those of ``openai`` and ``anthropic`` try three times.
+AGAIN_AFTER_S = (0.5, 1.5)
+PASSING = (408, 429, 500, 502, 503, 504)
+#: Google's package tells the server the time of a call, and the server answers a short
+#: one with an error. It is never told less than this; our own wait stays as short as it is.
+SERVER_TIME_S = 10
+
 
 def _vertex_switch() -> str | None:
     """The variable that sends the calls of Google's package to Vertex AI, or None. The
@@ -45,6 +55,13 @@ def _vertex_switch() -> str | None:
         if (value := os.environ.get(name)) is not None:
             return name if value.lower() in ("true", "1") else None
     return None
+
+
+def _never_sent(exc: BaseException) -> bool:
+    """Whether the connection for a call was never made. By name, as the package may call
+    through one of two HTTP packages."""
+    named = {type(e).__name__ for e in (exc, exc.__cause__) if e is not None}
+    return not named.isdisjoint({"ConnectError", "ConnectTimeout", "PoolTimeout"})
 
 
 def _no_google_login(exc: Exception) -> bool:
@@ -69,7 +86,7 @@ def _no_vertex(exc: Exception) -> str:
 
 class GeminiAdapter:
     name = "gemini"
-    limits_seen = ("ended", "lost")  # the SDK retries a short 429 unsaid
+    limits_seen = ("ended", "lost", "delayed")
     provider = "google"
     #: In the tool conversation sound is sent whenever the harness gives it.
     accepts_audio = True
@@ -109,6 +126,7 @@ class GeminiAdapter:
         #: Google's package sends the calls to Vertex AI, by a setting of its own.
         self._vertex = bool(getattr(client, "vertexai", False))
         self._answered = False  # whether the provider answered a model call yet
+        self.limit_refusals = 0  # how many tries a 429 refused
 
     @property
     def notice(self) -> str | None:
@@ -144,13 +162,52 @@ class GeminiAdapter:
             raise AdapterError(_no_vertex(no_login[0])) from no_login[0]
 
     def model_missing(self) -> bool:
-        """For ``aubg doctor``: whether the provider has no model of this name."""
+        """Before a game: whether the provider has no model of this name."""
         return model_missing(
             lambda: self._client.models.get(
                 model=self.model,
                 config={"http_options": {"timeout": int(KEY_CHECK_S * 1000)}},
             )
         )
+
+    def _generate(self, contents: list[Any], timeout_s: float, **config: Any) -> Any:
+        """One model call. A short fault of the provider is waited out, inside the time
+        of this call. A call without an answer in time is never sent again: it may be
+        paid for."""
+        t = self._types
+        end = time.monotonic() + timeout_s
+        pauses = iter(AGAIN_AFTER_S)
+        while True:
+            left = end - time.monotonic()
+            server_s = max(SERVER_TIME_S, math.ceil(left))
+            try:
+                resp = self._client.models.generate_content(
+                    model=self.model,
+                    contents=contents,
+                    config=t.GenerateContentConfig(
+                        http_options=t.HttpOptions(
+                            timeout=int(left * 1000),
+                            headers={"X-Server-Timeout": str(server_s)},
+                        ),
+                        **config,
+                    ),
+                )
+            except Exception as exc:  # the SDK raises many error types
+                error = call_failed(exc, model=self.model, answered=self._answered)
+                self.limit_refusals += error.limited
+                pause = next(pauses, None)
+                if (
+                    pause is None
+                    or isinstance(error, AdapterFatal)
+                    or error.timed_out
+                    or not (getattr(exc, "code", None) in PASSING or _never_sent(exc))
+                    or time.monotonic() + pause + 1.0 >= end
+                ):
+                    raise error from exc
+                time.sleep(pause)
+                continue
+            self._answered = True
+            return resp
 
     def decide(self, inp: DecisionInput) -> Decision:
         t = self._types
@@ -167,21 +224,15 @@ class GeminiAdapter:
         if self._budget is not None:
             thinking["thinking_budget"] = self._budget
         # verify against the SDK docs: config field names and timeout handling
-        config = t.GenerateContentConfig(
+        t0 = time.monotonic()
+        resp = self._generate(
+            contents,
+            inp.timeout_s,
             system_instruction=inp.system,
             thinking_config=t.ThinkingConfig(**thinking),
             response_mime_type="application/json",
-            http_options=t.HttpOptions(timeout=int(inp.timeout_s * 1000)),
         )
-        t0 = time.monotonic()
-        try:
-            resp = self._client.models.generate_content(
-                model=self.model, contents=contents, config=config
-            )
-        except Exception as exc:  # the SDK raises many error types
-            raise call_failed(exc, model=self.model, answered=self._answered) from exc
         wall = time.monotonic() - t0
-        self._answered = True
 
         thoughts: list[str] = []
         texts: list[str] = []
@@ -276,7 +327,10 @@ class GeminiAdapter:
         if self._budget is not None:
             thinking["thinking_budget"] = self._budget
         # verify against the SDK docs: parameters_json_schema and tool_config
-        config = t.GenerateContentConfig(
+        t0 = time.monotonic()
+        resp = self._generate(
+            self._contents(inp.turns),
+            inp.timeout_s,
             system_instruction=inp.system,
             thinking_config=t.ThinkingConfig(**thinking),
             tools=[
@@ -294,17 +348,8 @@ class GeminiAdapter:
             tool_config=t.ToolConfig(
                 function_calling_config=t.FunctionCallingConfig(mode="AUTO")
             ),
-            http_options=t.HttpOptions(timeout=int(inp.timeout_s * 1000)),
         )
-        t0 = time.monotonic()
-        try:
-            resp = self._client.models.generate_content(
-                model=self.model, contents=self._contents(inp.turns), config=config
-            )
-        except Exception as exc:  # the SDK raises many error types
-            raise call_failed(exc, model=self.model, answered=self._answered) from exc
         wall = time.monotonic() - t0
-        self._answered = True
 
         cands = getattr(resp, "candidates", None) or []
         if not cands or getattr(cands[0], "content", None) is None:

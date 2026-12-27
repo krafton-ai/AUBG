@@ -21,7 +21,7 @@ from typing import Any
 
 from aubg.api import AubgClient, AubgError
 from aubg.store import PLAY_LOGS, RunStore, declared_model, entry_name, runs_root
-from aubg.wire.models import EndReason, Result, SessionState
+from aubg.wire.models import EndReason, Result, SessionState, SessionView, Setting
 
 #: Counted games an entry needs on the leaderboard.
 ENTRY_GAMES = 10
@@ -36,6 +36,11 @@ ENTRY_NOTE = (
 UNKNOWN_MODEL_NOTE = (
     "Games whose model is not recorded are averaged together and may be of different "
     "models."
+)
+UNKNOWN_VERSION_NOTE = (
+    "The result of an Asynchronous game does not name its env version: games of two "
+    "versions are averaged together here, but the leaderboard needs 10 games of one "
+    "version."
 )
 NO_NUMBERS = "no final place and kill count yet"
 NO_ACT = "ended before your agent's first act"
@@ -136,16 +141,47 @@ def _not_counted(r: Result) -> str | None:
     return None
 
 
-def _without_an_act(client: AubgClient, sid: str) -> bool:
-    """The session's record says exactly 0 acts, the leaderboard's own test. A record
-    that gives no count has not said 0."""
+def _record(client: AubgClient, sid: str) -> SessionView | None:
     try:
-        view = client.session(sid)
+        return client.session(sid)
     except AubgError as err:
         if err.status == 404:
-            return False
+            return None
         raise
+
+
+def _without_an_act(view: SessionView | None) -> bool:
+    """The session's record says exactly 0 acts, the leaderboard's own test. A record
+    that gives no count has not said 0."""
+    if view is None:
+        return False
     return "acts_used" in view.model_fields_set and view.acts_used == 0
+
+
+def _report_notes(
+    client: AubgClient, entries: Iterable[dict[str, Any]], created: dict[str, str]
+) -> list[str]:
+    """Where the report of an entry with its 10 games is. The client cannot see whether
+    the review is done, so the words are true before it and after it."""
+    said = []
+    for e in entries:
+        if e["model"] is None or e["games"] < ENTRY_GAMES:
+            continue
+        if e["setting"] == Setting.realtime.value and e["env_version"] is None:
+            continue  # its games may be of two versions, with fewer than 10 of each
+        text = (
+            f"{e['model']} ({e['setting']}) has {e['games']} counted games. The "
+            "leaderboard lists a participant's entry after our review."
+        )
+        # The first 10 games count, so the tenth is the newest one surely in the report.
+        ids = sorted((g["session_id"] for g in e["sessions"]), key=created.__getitem__)
+        if (page := client.game_page(ids[ENTRY_GAMES - 1])) is not None:
+            text += (
+                " If one harness played them all, you can read its report before that: "
+                f"open {page} and choose Entry report."
+            )
+        said.append(text)
+    return said
 
 
 def _entries(games: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -217,6 +253,7 @@ def own_games(
     left = client.me().quota.games_left
     counted: list[dict[str, Any]] = []
     apart: list[dict[str, Any]] = []
+    created: dict[str, str] = {}
     used_here = 0
     for sid in dict.fromkeys(session_ids):
         store, saved = RunStore(sid, root), False
@@ -226,13 +263,16 @@ def own_games(
             if why_not == NO_NUMBERS and (kept := store.saved_result()) is not None:
                 r, saved = r.model_copy(update={"outcome": kept.outcome}), True
                 why_not = _not_counted(r)
-            if why_not is None and _without_an_act(client, sid):
-                why_not = NO_ACT
+            if why_not is None:
+                view = _record(client, sid)
+                created[sid] = view.created if view is not None else ""
+                if _without_an_act(view):
+                    why_not = NO_ACT
         except AubgError as err:
             if err.status == 401:
                 raise  # the key itself: every other game would answer the same
             if err.status == 404:
-                why = "not a game of this key"
+                why = "not a game of this key (each track has its own key)"
             elif err.code == "not_done":
                 why = "not ended yet"
                 used_here += 1
@@ -261,11 +301,18 @@ def own_games(
                 **({"from_saved_result": True} if saved else {}),
             }
         )
-    mixed = sum(g["model"] is None for g in counted) > 1
+    notes = [ENTRY_NOTE]
+    if sum(g["model"] is None for g in counted) > 1:
+        notes.append(UNKNOWN_MODEL_NOTE)
+    asynchronous = [g for g in counted if g["setting"] == Setting.realtime.value]
+    if sum(g["env_version"] is None for g in asynchronous) > 1:
+        notes.append(UNKNOWN_VERSION_NOTE)
+    entries = _entries(counted)
     return {
         "note": NOTE,
-        "entry_note": f"{ENTRY_NOTE} {UNKNOWN_MODEL_NOTE}" if mixed else ENTRY_NOTE,
-        "entries": _entries(counted),
+        "entry_note": " ".join(notes),
+        "report_notes": _report_notes(client, entries, created),
+        "entries": entries,
         "not_counted": apart,
         "key_games": {"left": left, "used_listed_here": used_here},
     }
@@ -297,7 +344,7 @@ def table(summary: dict[str, Any]) -> str:
             + "  ".join(c.ljust(w) for c, w in zip(r, widths, strict=True)).rstrip()
             for r in rows
         ]
-        lines += [summary["note"], summary["entry_note"]]
+        lines += [summary["note"], summary["entry_note"], *summary["report_notes"]]
     else:
         lines.append("No counted games in this list.")
     if summary["not_counted"]:

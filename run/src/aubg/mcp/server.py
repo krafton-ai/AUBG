@@ -122,6 +122,10 @@ EARLIER_COUNTS = "It counts as one of your key's games."
 EARLIER_QUOTA = "status shows your quota."
 NEW_GAME = "This is a new game."
 OPEN_GAME = "This is the game your key has open, not a new one."
+OPEN_GAME_KEEPS = (
+    "It keeps the model and harness it was started with, whoever plays it on. If another "
+    "agent of yours plays it now, leave it alone."
+)
 TOKEN_GAME_OVER = (
     "The game of this client_token is over. For a new game, call start_match without "
     "client_token."
@@ -196,7 +200,7 @@ SERVER_INSTRUCTIONS = (
 )
 
 # The note of an act, in words that ask for a note and not for the model's own thinking:
-# some models' providers stop a request that seems to ask for that (#636).
+# some models' providers stop a request that seems to ask for that.
 WHY = (
     "optional, public: one or two short sentences: what you see or hear that matters now, "
     "with its direction, what this act does and why"
@@ -626,6 +630,10 @@ def _start(
     note = None
     if before is not None:
         note = f"{before} {OPEN_GAME if came_back else NEW_GAME}"
+    elif came_back:
+        note = OPEN_GAME
+    if came_back:
+        note = f"{note} {OPEN_GAME_KEEPS}"
     try:
         # One short try: the game exists, and the agent must get its id before the
         # tool call's own time limit.
@@ -976,6 +984,7 @@ class _SentAct:
             record["step"] = self.step
         record.update(
             reasoning=req.reasoning,
+            **self.ctx.client.reasoning_note(self.session_id),
             reasoning_kind=req.reasoning_kind,
             chunk=[e.model_dump(exclude_defaults=True) for e in req.chunk],
         )
@@ -1020,12 +1029,13 @@ def _ask_again(
     try:
         out = ctx.client.send_act(session_id, act.content, wait_s=wait_s)
     except AubgError as err:
-        if says_nothing_of_the_act(err):
+        if says_nothing_of_the_act(err) and not err.maybe_played:
             raise
         if not ctx.settle(session_id, act):
             return None
         act.sent.log_refusal(err)
-        if err.code == "not_playing":  # the game ended, with or without this act
+        # The game ended, with or without this act; or only its second form is refused.
+        if err.code == "not_playing" or err.maybe_played:
             return _fate_unknown(act)
         if err.code in ("obs_stale", "obs_expired"):
             return f"Your act for {act.obs_id} was not received in time ({err.code})."
@@ -1232,13 +1242,14 @@ def tool_result(ctx: ToolContext, session_id: str) -> ToolOutput:
     kept: list[Result] = []
 
     def save() -> None:
-        # With the saved numbers, when the server no longer has them (#596).
+        # With the saved numbers, when the server no longer has them.
         if (saved := store.save_result(r)) is not None:
             kept.append(saved)
 
     ctx.keep(session_id, save)
     data = (kept[0] if kept else r).model_dump(mode="json")
-    return _out({**data, **ctx.unsaved(session_id)})
+    mark = {"from_saved_result": True} if kept else {}
+    return _out({**data, **mark, **ctx.unsaved(session_id)})
 
 
 # Marked as reading for the programs that ask before a tool that acts. `observe` may

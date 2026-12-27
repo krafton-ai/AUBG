@@ -33,7 +33,7 @@ from aubg.api import AubgError
 from aubg.network import env_setting
 from aubg.progress import report
 from aubg.store import runs_root
-from aubg.wire.models import EndReason
+from aubg.wire.models import EndReason, Setting
 
 #: How often the watch looks at the clock, and the gap it calls standing still.
 TICK_S = 5.0
@@ -307,6 +307,7 @@ def note_end(
     call_failed: str | None = None,
     late_s: float | None = None,
     crashed: bool = False,
+    setting: Setting = Setting.standard,
 ) -> str | None:
     """Why an ended game counts as lost on this side, or None. A resumed game may hold
     acts of an earlier command, so its count here says nothing. ``agent_failed``: the
@@ -327,7 +328,11 @@ def note_end(
     ours = agent_failed and reason == EndReason.participant_end
     if reason in _NOT_THE_PLAYER and not ours:
         return None
-    why = f"game {session_id} ended ({reason.value}) without one act from your agent"
+    kind = "Asynchronous" if setting is Setting.realtime else "Synchronous"
+    why = (
+        f"game {session_id} ({kind}) ended ({reason.value}) without one act from "
+        "your agent"
+    )
     if crashed:
         why += _CRASHED
     elif late_s and not agent_failed:

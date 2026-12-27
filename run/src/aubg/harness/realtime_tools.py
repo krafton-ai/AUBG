@@ -181,6 +181,7 @@ class RealtimeToolHarness(RealtimeHarness):
     only (``plays_decide = False`` and ``converse``)."""
 
     style = "realtime-tools"
+    keeps_notes = False  # the memory is the conversation
     supports_sound_files = True
 
     def __init__(
@@ -481,6 +482,7 @@ class RealtimeToolHarness(RealtimeHarness):
                 if turn is not None:
                     # Counted before the end check: a turn that completes as
                     # the game ends is still used (and logged as unsent).
+                    self._lost_calls -= 1
                     self._count_answer(turn.usage)
                     usage = turn.usage or Usage(calls=1, model=self.adapter.model)
                     if self.cfg.prices is not None:
@@ -736,7 +738,11 @@ class RealtimeToolHarness(RealtimeHarness):
             else:  # pydantic ValidationError is a ValueError
                 code, detail = "bad_chunk", str(err).splitlines()[0]
             store.log_act(
-                {"type": "no_act", "seen_tick": look.frame.tick, "refused": code}
+                {
+                    "type": "no_act",
+                    "seen_tick": look.frame.tick,
+                    "refused": f"{code}: {detail}",
+                }
             )
             frame = await self._frame_after(rtc, look.frame.tick)
             text = self._refused_text(look, code, detail)

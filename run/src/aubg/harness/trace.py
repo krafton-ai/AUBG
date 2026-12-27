@@ -247,12 +247,12 @@ class SessionStore(RunStore):
 
         Traced where they happen, with no row that maps to them: the paused
         act, ack and server refusal (``_send_paused``); a model harness's
-        failed call (``_decide``, both tracks) and local refusal (the
-        ``local_refusal`` and ``req is None`` branches, both tracks); the
-        paused tool harness's local refusals. Traced from their row: the
+        failed call (``_decide``, both tracks) and the paused track's local
+        refusals (the ``local_refusal`` branch and the tool harness's ``_act``;
+        their row has ``sent`` false). Traced from their row: the
         paused tool harness's failed call (``model_error``) and miss
-        (``missed``); every real-time ``type`` row (act, ack, refused, and
-        the tool harness's failed_call and no_act)."""
+        (``missed``); every real-time ``type`` row (act, ack, refused, a local
+        refusal, and the tool harness's failed_call and no_act)."""
         emit = self.trace.writer.emit
         ref = self._references(record)
         kind = record.get("type")
@@ -269,7 +269,7 @@ class SessionStore(RunStore):
         elif kind == "refused":  # a server refusal on the real-time stream
             emit("harness", "refusal", text=record.get("detail"), **ref)
         elif kind == "no_act" and "refused" in record:
-            # A local refusal on the real-time tool track. Its decision stays
+            # A local refusal on the real-time track. A tool decision stays
             # open; the miss, if any, is its later expired or refused_out row.
             emit("harness", "refusal", text=record["refused"], **ref)
         elif kind in ("no_act", "failed_call", "ack"):

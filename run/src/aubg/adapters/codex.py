@@ -91,6 +91,7 @@ from aubg.adapters import agent_cli, isolation
 from aubg.adapters.agent_cli import (
     PRIVATE_READ_LIMIT,
     new_game,
+    no_locks,
     open_private,
     own_tmp,
     popen,
@@ -258,6 +259,23 @@ def _stat_key(path: Path) -> StatKey | None:
     return (st.st_mtime_ns, st.st_size, st.st_ino)
 
 
+def _login_kind(file: Path) -> str | None:
+    """``"chatgpt"`` or ``"api_key"`` for the login stored in ``file``, or None when it
+    does not say. Only the kind is read: no key or token leaves this function."""
+    try:
+        login = json.loads(file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(login, dict):
+        return None
+    mode = login.get("auth_mode")
+    if mode is None:  # an older Codex names no kind
+        if login.get("tokens"):
+            return "chatgpt"
+        return "api_key" if login.get("OPENAI_API_KEY") else None
+    return {"chatgpt": "chatgpt", "apikey": "api_key"}.get(str(mode).lower())
+
+
 def _write_login_start(
     game_dir: Path, main: StatKey | None, game: StatKey | None
 ) -> None:
@@ -305,8 +323,8 @@ def _recover_left_games(root: Path, login_home: Path, writeback: bool) -> None:
     user's lock allows none; on macOS it does not exist). Only real folders named
     ``game-*`` owned by this user, by their exact path from the listing, are
     touched; links are never followed. A folder is finished only when its own game has stopped (its
-    ``GAME_ALIVE`` lock is free); one whose game still runs, or that has no
-    such lock file, is left alone. The newest stopped one (by its start record)
+    ``GAME_ALIVE`` lock is free); one whose game still runs, that another computer
+    made, or that has no such lock file, is left alone. The newest stopped one (by its start record)
     that refreshed its login writes it back, under the same rule as ``close``;
     every stopped one is removed. The start record exists only when that game had
     write-back on, so a game that opted out is never written back."""
@@ -396,6 +414,12 @@ def _copy_private(
         os.replace(tmp, dst)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def _toml(text: str) -> str:
+    """``text`` as a TOML string. JSON's own form differs in two points: it writes an
+    emoji as two escapes, which TOML refuses, and leaves DEL as it is."""
+    return json.dumps(text, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
 class CodexAdapter(TracedAdapter):
@@ -488,6 +512,8 @@ class CodexAdapter(TracedAdapter):
             login = self._login_home / LOGIN_FILE
             if self._lean_route is None and login.exists():
                 _copy_private(login, self._home / LOGIN_FILE)
+            #: What the game is billed to: ``"chatgpt"``, ``"api_key"`` or None.
+            self.login = _login_kind(self._home / LOGIN_FILE)
             #: Off: a login Codex refreshed during the game is not copied back to
             #: the login folder. Either way the login is never read for it: the
             #: decision uses file metadata only (``_refreshed``).
@@ -628,6 +654,17 @@ class CodexAdapter(TracedAdapter):
     _loginless = False
 
     @property
+    def notice(self) -> str | None:
+        """What to tell the player before a game that is paid by the token."""
+        if self.login != "api_key":
+            return None
+        return (
+            f"The Codex login in {self._login_home} is an API key: OpenAI bills your "
+            "account for every token of the game. To play on a ChatGPT plan, run "
+            "`codex login` first."
+        )
+
+    @property
     def no_sandbox(self) -> str | None:
         """What to tell the player when nothing hides the player's files from the
         agent's commands. Codex's own sandbox lets them write only in the game's work
@@ -697,11 +734,7 @@ class CodexAdapter(TracedAdapter):
         rules[str(self._skill_root.resolve())] = "read"
         for d in (self.workdir, self._tmp):
             rules[str(d.resolve())] = "write"
-        return (
-            "{"
-            + ",".join(f"{json.dumps(k)}={json.dumps(v)}" for k, v in rules.items())
-            + "}"
-        )
+        return "{" + ",".join(f"{_toml(k)}={_toml(v)}" for k, v in rules.items()) + "}"
 
     # ------------------------------------------------------------ transport
 
@@ -780,7 +813,7 @@ class CodexAdapter(TracedAdapter):
             "-c",
             "sandbox_workspace_write.network_access=false",
             "-c",
-            f"model={json.dumps(self.model)}",
+            f"model={_toml(self.model)}",
         ]
         if self._uses_profile:
             cmd += self._profile_options()
@@ -1339,7 +1372,8 @@ class CodexAdapter(TracedAdapter):
                                 "codex", self.model, str(err.get("message"))[:400]
                             )
                         raise call_missed(
-                            f"codex turn failed: {err.get('message')}",
+                            f"codex turn failed: {err.get('message')}"
+                            + self._sign_in_again(err),
                             limited=_limit_refused(err),
                         )
                     return self._turn([], texts, thoughts, t0, reasoning_kind)
@@ -1351,6 +1385,20 @@ class CodexAdapter(TracedAdapter):
             if self._turn_error:
                 late += f"; Codex's last error: {self._turn_error}"
             raise call_missed(late, timed_out=not self._turn_error) from exc
+
+    def _sign_in_again(self, err: dict[str, Any]) -> str:
+        """What to do when Codex's login stops working in the middle of a game: the
+        game has a copy of it, made at the start."""
+        if (
+            err.get("codexErrorInfo") != "unauthorized"
+            or not (self._home / LOGIN_FILE).is_file()
+        ):
+            return ""
+        return (
+            ". The Codex login was refused, and a game does not see a new one: run "
+            "`codex login`, stop the game with Ctrl-C and go on with the "
+            "`aubg play --session` line it prints"
+        )
 
     def _usage_limited(self, err: Any) -> AdapterFatal | None:
         """The end of the game when ``err`` says that the account's usage limit is
@@ -1392,7 +1440,7 @@ class CodexAdapter(TracedAdapter):
             output_tokens=delta["outputTokens"],
             reasoning_tokens=delta["reasoningOutputTokens"],
             model_wall_s=round(time.monotonic() - t0, 3),
-            billing="subscription",
+            billing="api" if self.login == "api_key" else "subscription",
         )
         return ModelTurn(
             assistant=AssistantTurn("\n".join(texts), calls, raw=None),
@@ -1631,6 +1679,8 @@ class CodexLeanAdapter(CodexAdapter):
         self._base_url = base_url
         self._context_window = context_window
         super().__init__(model, **kwargs)
+        if base_url:  # that server is called, and the login pays for nothing
+            self.login = None
         if self._lean_route is not None:
             self._loginless = True
             return  # No login, provider cache or writeback on this route.
@@ -1680,7 +1730,7 @@ class CodexLeanAdapter(CodexAdapter):
         if not self._base_url:
             return cmd
         provider = (
-            f'model_providers.lean={{name="lean",base_url={json.dumps(self._base_url)},'
+            f'model_providers.lean={{name="lean",base_url={_toml(self._base_url)},'
             'wire_api="responses",env_key="CODEX_LEAN_API_KEY",supports_websockets=false}'
         )
         extra = [
@@ -1774,6 +1824,8 @@ def _take_account_lock() -> Any:
         fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as exc:
         f.close()
+        if exc.errno not in (errno.EAGAIN, errno.EACCES):
+            raise no_locks(path.parent, exc) from exc
         raise AdapterError(
             f"another Codex game of this user is running ({path} is locked); on "
             "Linux one user runs one Codex game at a time (a game folder made "

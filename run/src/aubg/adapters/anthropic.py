@@ -137,7 +137,7 @@ class AnthropicAdapter:
             )
 
     def model_missing(self) -> bool:
-        """For ``aubg doctor``: whether the provider has no model of this name, by its
+        """Before a game: whether the provider has no model of this name, by its
         answer to :meth:`preflight`."""
         return self._no_model
 

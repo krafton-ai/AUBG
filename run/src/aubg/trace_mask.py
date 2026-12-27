@@ -38,6 +38,16 @@ _INNER = (
     rf"(?:{_NAME}{_GIVEN}|(?i:authorization)(?:[^0-9A-Za-z%]|%[0-7][0-9A-Fa-f])))"
     r"(?:\+|%[0-9A-Fa-f]{2}))"
 )
+# The letters of Korean, Japanese and Chinese, for a character class. These are written
+# with no space before or after another script, but ``\w`` and ``\b`` read them as part of
+# the word they touch.
+_CJK = (
+    "\u2460-\u24ff"
+    "\u1100-\u11ff\u3005-\u3007\u3031-\u3035\u303b\u303c\u3041-\u3096\u309d-\u309f"
+    "\u30a1-\u30fa\u30fc-\u30ff\u3105-\u312f\u3131-\u318e\u31a0-\u31bf\u31f0-\u31ff"
+    "\u3400-\u4dbf\u4e00-\u9fff\ua960-\ua97c\uac00-\ud7a3\ud7b0-\ud7fb\uf900-\ufaff"
+    "\uff66-\uff9f\uffa0-\uffdc\U00020000-\U0003ffff"
+)
 _BEARER = rf"(?i:bearer){_SPACE}++(?:[A-Za-z0-9._~/=-]|{_INNER}){{8,}}"
 # A base64 value must not take the start of a key behind it, or that key's rest stays.
 # So it ends at its padding, and at any URL escape but those of its own signs (also
@@ -138,7 +148,7 @@ _SECRETS = re.compile(
             # one or more: a token written against a fixed-length one goes with it
             rf"{_EDGE}(?:{_TOKENS})+(?:{_BEARER})?",
             r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?:.*?-----END [A-Z ]*PRIVATE KEY-----|.*)",
-            rf"(?:\b|{_ESCAPE}){_BEARER}",
+            rf"(?:\b|(?<=[{_CJK}])|{_ESCAPE}){_BEARER}",
             _JWT_REST,
         ]
     ),
