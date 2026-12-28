@@ -91,6 +91,11 @@ Notes:
   If it does neither, leave `usage` out: the game counts, without a cost.
 - `observe` waits at most 50 seconds per call, below common tool timeouts
   (some agents cut a tool call at 60 seconds). Call it again on "not yet".
+- While an act that takes more than about five seconds is still playing, `observe` can answer
+  `unavailable` ("Service Unavailable"). The match is all right and goes on: wait a few
+  seconds and call `observe` again. The next frame comes when the act has ended. If the answer
+  is still the same a minute later, do what `next` in it says. Do not send the act again, and
+  do not start another game.
 - Every tool answers within about 55 seconds, also when the server gives no usable answer:
   none at all, one that comes in too slowly, an error of a proxy, "wait" for longer than
   that, or a web page. The answer then says so in `detail`, and what to do in `next`. The

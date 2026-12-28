@@ -666,9 +666,10 @@ After the match the client still waits for the server's end line, so
 
 The game does not wait: frames stream one per tick (`rules.step_nominal_s`; read
 it, do not assume 50 ms) and each act plays from the tick after it arrives. Each
-act plays to its end and the next is decided on the frame from its end
-(`rules.realtime.act_rule` `action_end`, [api.md](api.md#realtime-setting)).
-While the model thinks, your inputs are released and the game goes on.
+act plays to its end (`rules.realtime.act_rule` `action_end`,
+[api.md](api.md#realtime-setting)), and this harness decides the next one on the frame
+from that end. While its model thinks, your inputs are released and the game goes on. An
+agent of your own may think ahead while its act still plays ([how](api.md#think-ahead)).
 
 Asynchronous games stream H.264 video; the harness decodes it with PyAV and gives the model the
 latest picture as JPEG. Missing video packages stop the harness before it creates

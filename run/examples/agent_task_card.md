@@ -37,7 +37,12 @@ the permission: it ends when too many decisions in a row get no `act` in time.
    start again while it waits: a second start can open a second game. Go on with step 2;
    the first frame takes minutes, and longer while every machine is busy.
 2. Repeat until the match ends:
-   - Call `observe`. If it says "not yet", call it again.
+   - Call `observe`. If it says "not yet", call it again. If it says
+     `unavailable` ("Service Unavailable") right after an `act`,
+     that act is still playing and the match goes on: wait a few seconds and call
+     `observe` again. If it still says so a minute later, or fails in another way, do
+     what `next` in the answer says. If there is no `next`, call `status`; if that is
+     refused too, stop and tell your user what the answer says.
    - Look at the frame image before you decide. The game is paused while you
      think; you have about 110 seconds per decision. If no `act` arrives in that
      time, the game plays one step without input. The 16th such miss in a row

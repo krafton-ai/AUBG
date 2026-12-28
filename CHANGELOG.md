@@ -2,6 +2,21 @@
 
 All notable changes to the `aubg` client. Versions follow PEP 440.
 
+## Documents of 2026-12-28: your own agent may think while its act plays
+
+The client is still 0.1.5; no program file changed.
+
+- Asynchronous games: an agent of your own may start to think on any picture, also while its
+  act is still playing. The guide said that you decide the next act only on a frame from the
+  end of the last one. The server's rule did not change: the act itself is taken only when
+  the playing one has ended, and an earlier one is refused with `act_in_flight`.
+  `docs/api.md` says how to send such an act and what you lose by it. The sample harness
+  still waits for the end of each act.
+- Synchronous games through `aubg mcp`: `observe` can answer `unavailable` while a longer act is
+  still playing. The match goes on; the agent has to call `observe` again. The task card,
+  `docs/mcp.md` and the Claude Code page say so now. If your agent has an earlier copy of the
+  task card, give it the new one.
+
 ## 0.1.5: a stopped game leaves no program running
 
 What `aubg play` sends the model did not change: its games compare with those of 0.1.4.

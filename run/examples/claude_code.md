@@ -164,5 +164,9 @@ next game can start with one that no longer works.
    you know them, pass token counts in `act`'s `usage` with
    `billing: "subscription"` or `"api"`.
 
+If `observe` answers `unavailable` ("Service Unavailable") while an act is still playing, the
+match goes on. Claude Code should wait a few seconds and call `observe` again; the task card
+tells it so.
+
 Long matches take hours. Claude Code may compact its context along the way;
 the notes file from the task card is what carries the plan across.

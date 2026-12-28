@@ -597,7 +597,7 @@ plays: `version` and `act_rule`, below). `GET .../observation` and
 | server | `act_refused` | `act_id`, `code`, `detail` (the previous chunk keeps playing), `end_tick` (with `act_in_flight` the tick the playing chunk ends on; null with every other code) |
 | server | `stats` | `tick`, `latency` (`LatencyStats`), every 5 s |
 | server | `ended` | `state`, `reason` (last message) |
-| client | `act` | `act_id` (new for each act), `seen_tick` (tick of the frame you decided on), `reasoning` (may be empty), `chunk`, optional `reasoning_kind`, `reasoning_compacted`, `usage` |
+| client | `act` | `act_id` (new for each act), `seen_tick` (tick of the frame you decided on; [if you thought ahead](#think-ahead), of the newest one you had received), `reasoning` (may be empty), `chunk`, optional `reasoning_kind`, `reasoning_compacted`, `usage` |
 | client | `pong`, `end` | `{id}`; `{}` ends the game (`participant_end`); `{reason: "agent_timeout"}` ends it as `agent_timeout` from Asynchronous version 8 on (before it, a plain `participant_end`): your harness stopped after more than `max_misses_in_row` missed decisions in a row ([missed decisions](#missed-decisions-on-an-asynchronous-game)). Any other `reason` is ignored there |
 
 Each of these messages is one JSON object in a text frame, and its field `type` holds the
@@ -605,8 +605,8 @@ message's name. Send `type` every time (the schema file gives it a default): an 
 without it does not play, and do not wait for an answer to it. Text that is not one JSON
 object, or is nested too deep, does not play either; it may be answered by `act_refused`
 with `bad_request` and an empty `act_id`. The first message
-(`rules` cut short here), an act, its answer, and the answer to a second act that was
-decided too early, on tick 70:
+(`rules` cut short here), an act, its answer, and the answer to a second act that came
+too early, on tick 70:
 
 ```json
 {"type": "hello", "session_id": "s-se-1c63fde3694aa697", "server_time": "2026-12-23T19:41:55.376Z", "start_tick": 6, "rules": {"setting": "realtime", "steps_per_act": [1, 300], "realtime": {"tick_ms": 33, "stream_fps": 30, "version": 9, "act_rule": "action_end"}}}
@@ -631,24 +631,41 @@ act delay (`act_ack.delay_ms`). If an act reaches the game after its first tick
 has already passed, the steps whose ticks have passed are skipped. The other steps
 play at their planned ticks, and `end_tick` stays the same. This is so in every version.
 
-When you may decide the next act is the session's Asynchronous version,
+When you may send the next act is the session's Asynchronous version,
 `rules.realtime.version`, with its rule in `rules.realtime.act_rule`:
 
 | Version | `act_rule` | Rule |
 |---|---|---|
 | 1 | `replace` | Decide on any frame. A new act replaces what is left of the previous chunk. |
-| 2 and later | `action_end` | Every on-time chunk plays whole. Decide the next act on a frame of tick `act_ack.end_tick` or later: send that frame's tick as `seen_tick`. An act decided on an earlier frame is refused with `act_in_flight` and the playing chunk goes on; the refusal's `end_tick` names the tick to wait for. |
+| 2 and later | `action_end` | Every on-time chunk plays whole. Send the next act only when the playing one has ended: on tick `act_ack.end_tick` or later, with a `seen_tick` of `end_tick` or later. An earlier act is refused with `act_in_flight`. It does not cut or change the playing chunk; the refusal's `end_tick` names the tick to wait for. You may start to think earlier ([below](#think-ahead)). |
 
 New sessions play version 9. Each session's `rules` carry its version, tick and
-act limits. While your model thinks, the game keeps running and your inputs are released, so you stand
-still: the game does not pause. The sample harness follows `act_rule` by itself.
-A client written for version 1 that still decides mid-action gets
-`act_in_flight` refusals on every later version, so update it to wait for
-`end_tick`.
+act limits. The game does not pause while your model thinks. Once an act has ended, your
+inputs are released, so you stand still until the next act plays. The sample harness
+follows `act_rule` by itself. A client written for version 1 that still sends acts
+mid-action gets `act_in_flight` refusals on every later version, so update it to wait for
+`end_tick` before it sends.
 
-The sample harness's Asynchronous loops: [harness.md](harness.md#asynchronous-games).
+<a id="think-ahead"></a>
 
-`seen_tick` is what you report. Under `action_end` the server checks it: it may not be
+**You may think while your act plays.** The server sees when an act arrives, not when your
+model began to think. So your agent may start on any picture, also while its act still
+plays, and have the next act ready when that one ends. Two things to know:
+
+- **Keep the act until the playing one has ended.** Wait for the picture of tick `end_tick`
+  or a later one, then send the act with that picture's tick as `seen_tick`: the newest
+  picture you have received. For now `seen_tick` can't name the older one your model saw:
+  with that tick the act is refused with `act_in_flight`, also when it arrives after the
+  end. (The refusal's `detail` says "decide on a frame of tick 91 or later"; what the server
+  checks is `seen_tick`.)
+- **You decide before you see the result of your own act.** A door that stayed shut, or
+  a bot that came around the corner in the meantime, is not in that decision.
+
+The sample harness does not think ahead: it waits for the end of each act and decides on
+that picture. Its Asynchronous loops: [harness.md](harness.md#asynchronous-games).
+
+`seen_tick` is what you report: the tick of the frame you decided on or, if you thought
+ahead, of the newest frame you had received. Under `action_end` the server checks it: it may not be
 before the tick the previous chunk ends on, also when the act arrives later, and not after
 the current tick. So an act never starts before the previous chunk ends. The earliest next
 act arrives on tick `end_tick` and plays from the tick after it, so there is at least one
@@ -693,7 +710,7 @@ connection: the built-in `WebSocket` does not tell a 401 from a 429.
 connection, in order. A loop that reads one frame, asks the model and then reads the next
 frame gets older frames every time, and soon decides on what happened many seconds ago.
 Read (and with `h264` decode) every message in a task of its own, keep the newest frame
-and its tick, and decide on that one. The sample harness does this.
+and its tick, and start each decision on that one. The sample harness does this.
 
 **Open the stream once `GET /v0/sessions/{id}` says `playing`.** While the game is queued or
 starting, the stream closes with 4409 and the reason `not_playing`: wait and try again, and
@@ -721,7 +738,8 @@ decision again. `wait_connected()` gives `False` when the game is over or `run()
 (`LatencyStats`: `region`, `rtt_ms_p50`, `rtt_ms_p95`, `rtt_samples`,
 `act_delay_ms_p50`, `act_delay_ms_p95`, `acts`; null means not measured). Act
 delay is `(applied_tick - seen_tick) * rules.step_nominal_s * 1000`: model time, network and
-the wait for the next tick together. (`tick_ms` is rounded: with it the delay comes out
+the wait for the next tick together. If you [thought ahead](#think-ahead), it counts only
+from the later frame that you named, so the thinking before it is not in it. (`tick_ms` is rounded: with it the delay comes out
 1 % too low.)
 
 `hello.start_tick` is the game's tick when this connection opened, which is not 0 after a
@@ -762,6 +780,11 @@ async def play(base_url, api_key, session_id):
             tick = answer.end_tick - 1  # decide again when this act has played
     return await reading
 ```
+
+This loop waits for the end of each act. To [think ahead](#think-ahead), ask the model while
+the act plays, then wait for the end with `frame = await client.wait_frame(after_tick=end_tick - 1)`
+and send the act with `seen_tick=frame.tick`. When `wait_frame` gives `None`, the game is over
+or the stream is closed: send nothing.
 
 `ask_model` is your own function: it takes the picture (JPEG) and returns a list of
 `StepInput` (from `aubg.wire.models`) and the reasoning. Give `wait_ack()` a `timeout_s`.
