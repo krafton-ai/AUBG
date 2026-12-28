@@ -579,9 +579,13 @@ and keys. Games of both regions go to one leaderboard. The
 
 1. **Send your request.** Complete the form on the page and select **Send request**.
    Use an email address you can read: your key is sent there.
-2. **Confirm your email address.** Open the link in our email and select
-   **Confirm**. The link works for 60 minutes and once. This step is optional
-   today, and there is nothing to save or copy.
+2. **Confirm your email address.** Open the link in our email and select **Confirm**.
+   In Seoul and in Oregon, we review your request only after that. If you don't
+   confirm within 24 hours of sending the request, we may close it. You can send a
+   new one, also under the same nickname if nobody else has taken it by then. Each
+   link works for 60 minutes and once. If your link has ended, **Manage my request**
+   on the form mails you another one. A new link doesn't extend the 24 hours. There
+   is nothing to save or copy.
 3. **Wait for approval.** Once your application is approved, AUBG emails your
    API key for each approved track. Use that key to play.
 

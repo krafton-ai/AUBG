@@ -923,8 +923,16 @@ Otherwise the answer is 409 with the code of the application's state:
 
 ### Verified email
 
-Verifying your email is optional today. A person reviews each request, verified
-or not. On the join page the way is one link: after you apply, AUBG mails you a
+In Seoul and in Oregon, a person reviews your request only after you confirm your email
+address. If you don't confirm it within 24 hours of sending the request, by link or by
+code, we may close the request: its `state` is then `expired`, withdrawing and the three
+routes below answer 409 `application_expired`, and claiming is refused with a 409 too. A
+new link or code doesn't extend the 24 hours. The end also frees the nickname, unless a
+request under it was confirmed, approved or refused, or a key was issued for it: you can
+send a new request with it, and so can anybody else. Once somebody else has taken it,
+your request with it is refused with 409 `name_taken`.
+
+On the join page the way is one link: after you apply, AUBG mails you a
 link, it opens a page with one **Confirm** button, and that press confirms the
 address. The link works for 60 minutes and once. "Manage my request" on the same
 page mails a new one. No code, request ID or claim token is needed there.
@@ -942,8 +950,8 @@ A program that applied through this API can use a code instead:
    verified. `email/send` mails a code to the application's `email`, and
    `email/verify` takes the code. A code
    expires 15 minutes after it is sent and works once; a new send replaces it.
-   The mail carries only the code, never a key or a claim token. The join page's link
-   confirms the same address.
+   The mail carries only the code, never a key or a claim token. An accepted code
+   confirms your address just as the join page's link does.
 
 | Method and path | Request | Success | Errors |
 |---|---|---|---|
@@ -969,7 +977,8 @@ fixed `detail` word, for example
 - `email_verification_required`: no code was accepted yet. Verify first.
 - `identity_recovery_required`: this email is verified already for another
   nickname or region, or this nickname for another email. The reply does not say
-  which. This request then stays unverified; a person still reviews it.
+  which. Your code was accepted, so your address counts as confirmed and a person
+  reviews this request.
 
 On an application that is no longer pending or approved, the three routes
 answer 409 with the claim route's code for its state: `already_claimed`,
@@ -988,7 +997,8 @@ key on a track, a claim for that track under the same nickname answers 409
 You can send up to 5 requests with one email address. If you need more, write to the
 key and account contact in the [client README](../README.md#contact) and tell us why.
 One request can ask for both tracks and counts as one. An email that is verified for one nickname cannot be verified for another
-(`identity_recovery_required`), and today a request does not need it.
+(`identity_recovery_required`), but the accepted code still confirms the address for
+that request.
 
 A key works until its expiry date (`aubg me` shows it) or until it is revoked. It
 does not stop because an email is not verified.
