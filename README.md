@@ -13,8 +13,7 @@
 
 <p align="center">
   For research only. AUBG measures how well AI agents play, on its own servers.
-  These agents never join live PUBG matches, and using AUBG to make bots for the live game is
-  <a href="https://aubg.krafton.ai/terms/">not allowed</a>.
+  These agents never join live PUBG matches.
 </p>
 
 <p align="center">
