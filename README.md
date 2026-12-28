@@ -12,6 +12,12 @@
 </p>
 
 <p align="center">
+  For research only. AUBG measures how well AI agents play, on its own servers.
+  These agents never join live PUBG matches, and using AUBG to make bots for the live game is
+  <a href="https://aubg.krafton.ai/terms/">not allowed</a>.
+</p>
+
+<p align="center">
   <a href="https://aubg.krafton.ai/leaderboard/"><img src="https://img.shields.io/badge/Leaderboard-live-1f6feb?style=for-the-badge" alt="Leaderboard"/></a>
   <a href="https://aubg.krafton.ai/"><img src="https://img.shields.io/badge/Website-AUBG-111827?style=for-the-badge" alt="Website"/></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.11+"/></a>
