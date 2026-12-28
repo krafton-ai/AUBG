@@ -51,6 +51,10 @@ from aubg.wire.models import ReasoningKind, Usage
 LEVELS = ("low", "medium", "high", "xhigh", "max")
 
 
+#: The most tokens of one answer in a conversation that is never cut.
+WHOLE_MAX_TOKENS = 32_000
+
+
 class AnthropicAdapter:
     name = "anthropic"
     limits_seen = ("ended", "lost")  # the SDK retries a short 429 unsaid
@@ -92,6 +96,7 @@ class AnthropicAdapter:
             ):
                 raise AdapterError("no model key: set ANTHROPIC_API_KEY")
         self._client = client
+        self._whole = False  # a conversation that is never cut
         self._answered = False  # whether the provider answered a model call yet
         self._no_model = False  # whether it said that it has no model of this name
 
@@ -140,6 +145,12 @@ class AnthropicAdapter:
         """Before a game: whether the provider has no model of this name, by its
         answer to :meth:`preflight`."""
         return self._no_model
+
+    def keep_whole(self, key: str) -> None:
+        """Hold a conversation that is never cut (see ``Adapter``). The cache here goes
+        by the messages themselves, so it needs no ``key``."""
+        self._whole = True
+        self._max_tokens = max(self._max_tokens, WHOLE_MAX_TOKENS)
 
     @property
     def effort(self) -> str | None:
@@ -233,7 +244,8 @@ class AnthropicAdapter:
     def _images(self, images: list[ImageInput]) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for img in images:
-            out.append({"type": "text", "text": img.label})
+            if img.label:
+                out.append({"type": "text", "text": img.label})
             out.append(self._image(img))
         return out
 
@@ -315,15 +327,23 @@ class AnthropicAdapter:
                 }
                 for t in inp.tools
             ],
-            "tool_choice": {"type": "auto"},
+            "tool_choice": {"type": "none" if inp.no_tools else "auto"},
             "thinking": {"type": "adaptive", "display": "summarized"},
             "timeout": inp.timeout_s,
         }
         if self._effort:
             kwargs["output_config"] = {"effort": self._effort}
+        client = self._client
+        if self._whole:
+            # A second cache mark, for the part that is the same in the whole game.
+            mark = {"cache_control": {"type": "ephemeral"}}
+            kwargs["system"] = [{"type": "text", "text": inp.system, **mark}]
+            if not inp.no_tools:
+                kwargs["tool_choice"]["disable_parallel_tool_use"] = True
+            client = client.with_options(max_retries=0)
         t0 = time.monotonic()
         try:
-            resp = self._client.messages.create(**kwargs)
+            resp = client.messages.create(**kwargs)
         except Exception as exc:  # the SDK raises many error types
             raise call_failed(exc, model=self.model, answered=self._answered) from exc
         wall = time.monotonic() - t0

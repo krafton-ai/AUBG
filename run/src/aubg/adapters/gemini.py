@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import time
 from typing import Any
 
@@ -24,6 +25,7 @@ from aubg.adapters.base import (
     ImageInput,
     ModelTurn,
     ToolCall,
+    ToolResult,
     Turn,
     UserTurn,
     call_failed,
@@ -84,6 +86,10 @@ def _no_vertex(exc: Exception) -> str:
     )
 
 
+#: The id this adapter gives a tool call that came without one.
+OWN_ID = re.compile(r"call-\d+")
+
+
 class GeminiAdapter:
     name = "gemini"
     limits_seen = ("ended", "lost", "delayed")
@@ -96,6 +102,7 @@ class GeminiAdapter:
         model: str,
         *,
         thinking_budget: int | None = None,
+        effort: str | None = None,
         send_audio: bool = False,
         api_key: str | None = None,
         client: Any = None,
@@ -103,6 +110,8 @@ class GeminiAdapter:
     ) -> None:
         self.model = model
         self._budget = thinking_budget
+        self._asked_effort = effort
+        self._level: str | None = None  # sent only by a conversation that is never cut
         self._send_audio = send_audio
         try:
             from google.genai import types
@@ -138,6 +147,24 @@ class GeminiAdapter:
             "Gemini API, although GEMINI_API_KEY is set. Unset it to play on the "
             "Gemini API with that key."
         )
+
+    def keep_whole(self, key: str) -> None:
+        """Hold a conversation that is never cut (see ``Adapter``). Only then ``--effort``
+        is sent, as Gemini's thinking level. Google's cache needs no ``key``."""
+        needed = ("ThinkingLevel", "FunctionResponsePart")
+        if not all(hasattr(self._types, name) for name in needed):
+            raise AdapterError(
+                "this needs google-genai 1.56 or newer: pip install -U google-genai"
+            )
+        level = self._asked_effort or "medium"
+        known = [x.value for x in self._types.ThinkingLevel]
+        known = [x.lower() for x in known if x != "THINKING_LEVEL_UNSPECIFIED"]
+        if level not in known:
+            raise AdapterError(
+                f"--effort {level!r} is not one of Gemini's thinking levels "
+                f"({', '.join(known)})"
+            )
+        self._level = self.effort = level  # sent from now on, so also declared
 
     def preflight(self) -> None:
         """Before a game is requested: refuse a key the provider refuses, and Vertex AI
@@ -281,11 +308,57 @@ class GeminiAdapter:
         t = self._types
         out: list[Any] = []
         for img in images:
-            out.append(t.Part.from_text(text=img.label))
+            if img.label:
+                out.append(t.Part.from_text(text=img.label))
             out.append(t.Part.from_bytes(data=img.data, mime_type=img.mime))
         return out
 
+    def _whole_contents(self, turns: list[Turn]) -> list[Any]:
+        """The contents of a conversation that is never cut: each picture inside its
+        tool result, and user messages in a row as one. Tool results and a user message
+        stay apart, since Vertex AI refuses a content that mixes them."""
+        t = self._types
+        contents: list[Any] = []
+        before: type[Turn] | None = None
+        for turn in turns:
+            if isinstance(turn, AssistantTurn):
+                if getattr(turn.raw, "parts", None):
+                    contents.append(turn.raw)
+                    before = AssistantTurn
+                continue
+            if isinstance(turn, UserTurn):
+                parts = [t.Part.from_text(text=turn.text)]
+                parts += self._image_parts(turn.images)
+                if before is UserTurn:
+                    contents[-1].parts.extend(parts)
+                    continue
+            else:
+                parts = [self._result_part(r) for r in turn.results]
+            contents.append(t.Content(role="user", parts=parts))
+            before = type(turn)
+        return contents
+
+    def _result_part(self, r: ToolResult) -> Any:
+        t = self._types
+        pictures = [
+            t.FunctionResponsePart(
+                inline_data=t.FunctionResponseBlob(mime_type=img.mime, data=img.data)
+            )
+            for img in r.images
+        ]
+        return t.Part(
+            function_response=t.FunctionResponse(
+                # an id that this adapter made up itself is not Google's to know
+                id=None if OWN_ID.fullmatch(r.call_id) else r.call_id,
+                name=r.name,
+                response={"output": r.text},
+                parts=pictures or None,
+            )
+        )
+
     def _contents(self, turns: list[Turn]) -> list[Any]:
+        if self._level:
+            return self._whole_contents(turns)
         t = self._types
         contents: list[Any] = []
         for turn in turns:
@@ -324,16 +397,14 @@ class GeminiAdapter:
     def converse(self, inp: ConverseInput) -> ModelTurn:
         t = self._types
         thinking: dict[str, Any] = {"include_thoughts": True}
-        if self._budget is not None:
+        if self._level:
+            thinking["thinking_level"] = self._level.upper()
+        elif self._budget is not None:
             thinking["thinking_budget"] = self._budget
         # verify against the SDK docs: parameters_json_schema and tool_config
-        t0 = time.monotonic()
-        resp = self._generate(
-            self._contents(inp.turns),
-            inp.timeout_s,
-            system_instruction=inp.system,
-            thinking_config=t.ThinkingConfig(**thinking),
-            tools=[
+        offered: dict[str, Any] = {}
+        if not inp.no_tools:
+            offered["tools"] = [
                 t.Tool(
                     function_declarations=[
                         t.FunctionDeclaration(
@@ -344,10 +415,17 @@ class GeminiAdapter:
                         for spec in inp.tools
                     ]
                 )
-            ],
-            tool_config=t.ToolConfig(
+            ]
+            offered["tool_config"] = t.ToolConfig(
                 function_calling_config=t.FunctionCallingConfig(mode="AUTO")
-            ),
+            )
+        t0 = time.monotonic()
+        resp = self._generate(
+            self._contents(inp.turns),
+            inp.timeout_s,
+            system_instruction=inp.system,
+            thinking_config=t.ThinkingConfig(**thinking),
+            **offered,
         )
         wall = time.monotonic() - t0
 

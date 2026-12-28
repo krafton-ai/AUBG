@@ -1,7 +1,8 @@
-# The `aubg` command and the sample harness
+# The `aubg` command, the sample harness and AUBG Harness
 
 `aubg play` plays a whole game with a model of your choice through the sample
-harness. Install, base URL and key: [README](../README.md#quick-start). The wire
+harness, or with `--harness-style aubg` through
+[AUBG Harness](#aubg-harness-synchronous-games). Install, base URL and key: [README](../README.md#quick-start). The wire
 itself: [api.md](api.md).
 
 ## Playing with `aubg play`
@@ -464,6 +465,63 @@ is refused, it depends on how you play:
 
 The game counts as played in all four cases.
 
+## AUBG Harness (Synchronous games)
+
+AUBG Harness is the harness that we built and tuned on this benchmark. The zero-shot
+harness gives the model no advice; **AUBG Harness does**: how to aim, basics of the game and
+lessons learned from earlier matches. So its games do not compare with games of the sample
+harness: a better score can come from the advice.
+
+```bash
+pip install -e "run[openai,aubg-harness]"
+aubg play --adapter openai --model <model-id> --effort medium --harness-style aubg
+```
+
+It plays with the adapters `openai`, `anthropic` and `gemini`. With `gemini`, `--effort` is
+sent as the model's thinking level (`medium` when you name none); this needs `google-genai`
+1.56 or newer and a model that has thinking levels. With `openai` it needs a reasoning model.
+Before it asks for a game, it sends the model one small request with your key, model and
+effort. When the provider refuses that request, no game is started. The few tokens of this
+request are not part of a game's usage. When the provider refuses the first request of a
+game three times, the game ends before any act.
+
+- **One conversation, never cut from the front.** Every screen stays in it. When it is almost
+  full, the model writes a summary, and the conversation starts again with the goal, that
+  summary and the last screens. The model can also do this itself with the tool `compact`.
+- **An act stops when something happens.** The harness sends an act in pieces of 30 steps. It
+  reads the health bar in the picture and the loudness of the sound that the API gives. When
+  the health fell, or a sudden loud sound came, the rest of the act is not played, and the
+  result says why.
+- **Looking back.** `frames` shows what an act passed through, and `sound` shows its sound as
+  a picture, for the last act or an earlier one. Neither plays.
+- **Notes.** The model keeps text files of its own (`notes`), in the run folder of this game
+  only. Nothing goes over to another game.
+- **A late act still plays.** It plays on the screen the game has gone on to, and its result
+  says so.
+- **A failed model call is made again** for as long as the game runs.
+
+The model must give a `reason` with every act. **That reason is shown publicly** with your
+game. The provider's own reasoning is not sent. So put no personal information and no keys in
+a prompt that you change.
+
+A game uses many more input tokens than one with the sample harness, since every screen stays
+in the conversation. The provider's cache makes most of them cheaper.
+
+**What does not compare.** We played the board's own "AUBG Harness" rows with an earlier
+program; this one is later, so its games do not compare with those rows. And since one answer
+of the model is sent in pieces, "Actions per minute" and "Time to play an act" do not compare
+with other harnesses.
+
+These options do not go with it, since it always plays in the same way: `--setting realtime`,
+`--lessons`, `--send-sheet`, `--send-audio` and `--step-frames`.
+
+Its code is in `run/src/aubg/harness/aubg_harness/`: `lessons.md` holds the lessons,
+`prompt.py` every other text the model reads, `look.py` what is read from picture and sound,
+and `loop.py` the game loop. If you change it, declare a name of your own
+(`HARNESS_NAME` in `prompt.py`), so that your games do not count as games of AUBG Harness.
+What you may do with it outside this benchmark is in the
+[Terms of Service](https://aubg.krafton.ai/terms/): never use it to play in the live PUBG game.
+
 ## Leaderboard rows
 
 Every game declares `model`, `harness` and `harness_version` (`aubg play` does it
@@ -554,6 +612,9 @@ service's name without its web address (`z-ai`, not `z.ai`); otherwise the pages
   On the same env version a new entry is admitted but not ranked, since the
   board ranks only your first entry with this model there. To have another harness or
   effort ranked with the same model, play it first on a later env version.
+
+AUBG Harness declares the harness `aubg-harness` and the version `1`. The number rises
+whenever what the model is shown, or how an act is played, changes.
 
 The sample harness declares the harness `aubg-sample-harness` and a version named
 after its number N (`aubg.harness.version.HARNESS_VERSION` in your client),

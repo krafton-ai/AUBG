@@ -357,6 +357,8 @@ CONTEXT_FULL = re.compile(
 class SampleHarness:
     #: Whether a game is one conversation, whose text grows with every act.
     one_conversation = False
+    #: The harness name a game declares.
+    harness_name = HARNESS_NAME
 
     def __init__(
         self,
@@ -509,7 +511,7 @@ class SampleHarness:
         agent = AgentInfo(
             model=public_model(self.adapter.model)[:120],
             provider=self.adapter.provider,
-            harness=HARNESS_NAME,
+            harness=self.harness_name,
             harness_version=self.harness_version(),
             reasoning_budget=declared_budget(self.adapter),
         )
@@ -1258,6 +1260,8 @@ def refused_where(adapter: Adapter, setting: Setting, style: str) -> str | None:
     """What ``adapter`` cannot play of ``setting`` and ``style``, in words, or
     None when it can play them. The realtime setting needs ``decide`` or tools;
     the paused json style needs ``decide``."""
+    if setting == Setting.realtime and style == "aubg":
+        return "an Asynchronous game with --harness-style aubg"
     if setting == Setting.realtime:
         if plays_decide(adapter) or plays_realtime_tools(adapter):
             return None
@@ -1373,6 +1377,10 @@ def _play_session(
 
     if config.style == "json":
         return run_guarded(SampleHarness(client, adapter, config, clock=clock))
+    if config.style == "aubg":
+        from aubg.harness.aubg_harness.loop import AubgHarness
+
+        return run_guarded(AubgHarness(client, adapter, config, clock=clock))
     if config.style != "zero-shot":
         raise ValueError(f"unknown harness style {config.style!r}")
     if not callable(getattr(adapter, "converse", None)):

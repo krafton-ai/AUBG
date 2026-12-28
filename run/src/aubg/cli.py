@@ -238,6 +238,32 @@ def _check_lessons(args: argparse.Namespace) -> None:
         )
 
 
+def _settle_style(args: argparse.Namespace) -> None:
+    """``--harness-style aubg`` plays one way only: refuse an option that would change
+    it, before any game is requested."""
+    if args.harness_style != "aubg":
+        return
+    changed = [
+        (args.setting == Setting.realtime.value, "--setting realtime"),
+        (args.lessons is not None, "--lessons"),
+        (args.send_sheet is not None, "--send-sheet or --no-send-sheet"),
+        (args.send_audio is not None, "--send-audio or --no-send-audio"),
+        (args.step_frames != "all", "--step-frames"),
+    ]
+    if options := [name for on, name in changed if on]:
+        raise SystemExit(
+            f"aubg: --harness-style aubg does not go with {', '.join(options)}: AUBG "
+            "Harness plays Synchronous games, always in the same way"
+        )
+    args.provider_reasoning = False  # it sends only the reason the model writes
+    if args.session:
+        print(
+            f"aubg: resuming {args.session} with AUBG Harness: the game keeps the harness"
+            " name its start declared, so resume only a game that AUBG Harness started",
+            file=sys.stderr,
+        )
+
+
 def _address(client: AubgClient) -> str:
     """The API address in use, never with the user name or password it may hold."""
     url = urlsplit(client.base_url)
@@ -878,8 +904,8 @@ def _isolated(adapter: Any) -> bool:
     return isinstance(wrapper, str) and wrapper.endswith(WRAPPER_SUFFIX)
 
 
-def _default_label(model: str) -> str:
-    words = " + aubg sample harness"
+def _default_label(model: str, style: str = "zero-shot") -> str:
+    words = " + AUBG Harness" if style == "aubg" else " + aubg sample harness"
     return f"{model[: NAME_MAX - len(words)]}{words}"
 
 
@@ -1120,9 +1146,10 @@ START_MAY_BE_OPEN = (
 )
 #: ``aubg play`` declares this command's own harness, so a full entry is full for it.
 ENTRY_FULL_HINT = (
-    "aubg play always declares the harness aubg-sample-harness, and it has no option "
-    "for another name. This entry has all its games. Another --model, or another "
-    "--effort that the adapter declares, is another entry. To play under a harness "
+    "aubg play always declares the harness aubg-sample-harness (with --harness-style "
+    "aubg: aubg-harness), and it has no option for another name. This entry has all its "
+    "games. Another --model, or another --effort that the adapter declares, is another "
+    "entry. To play under a harness "
     "name of your own, play with your own harness: aubg start --model ... --harness ..."
 )
 #: How long before a window an Asynchronous start says it: longer than one such game.
@@ -1286,6 +1313,10 @@ def _play(
             _note_model(args)
         _check_lessons(args)
         prices = _read_prices(args.prices)
+        if args.harness_style == "aubg":
+            from aubg.harness.aubg_harness.loop import prepare
+
+            prepare(adapter)
         _note_effort(adapter, args)
         where = refused_where(adapter, Setting(args.setting), args.harness_style)
         if where is not None:
@@ -1301,6 +1332,10 @@ def _play(
         # Not for a resumed game: it saves nothing there, and the question takes time.
         if not args.session and (no_model := _no_such_model(adapter, args.model)):
             report("%s", no_model)
+        if args.harness_style == "aubg" and not args.session:
+            from aubg.harness.aubg_harness.loop import trial
+
+            trial(adapter)
         report(
             "The first frame takes minutes, and longer while every game machine is "
             "busy: your place in the queue is shown here. Keep this process running until "
@@ -1314,7 +1349,8 @@ def _play(
         for line in _public_lines(args, adapter.model):
             report("%s", line)
         cfg = HarnessConfig(
-            label=args.label or _default_label(public_model(adapter.model)),
+            label=args.label
+            or _default_label(public_model(adapter.model), args.harness_style),
             provider_reasoning=args.provider_reasoning,
             trace=args.trace,
             track=Track(args.track),
@@ -1772,6 +1808,7 @@ PLAY_MODULES = (
     "aubg.adapters.agent_trace",
     "aubg.adapters.tool_socket",
     "aubg.adapters.windows",
+    "aubg.harness.aubg_harness.loop",
     "aubg.harness.crash",
     "aubg.harness.realtime",
     "aubg.harness.realtime_tools",
@@ -1996,7 +2033,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     f.add_argument("--steps", type=int, nargs="*")
 
-    pl = sub.add_parser("play", help="play a match with the sample harness")
+    pl = sub.add_parser("play", help="play a match with one of the client's harnesses")
     pl.add_argument(
         "--adapter",
         required=True,
@@ -2024,7 +2061,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--label",
         default=None,
         type=_public_name,
-        help='"model + harness" (default "<model> + aubg sample harness"), never '
+        help='"model + harness" (default "<model> + aubg sample harness", or "<model> + '
+        'AUBG Harness"), never '
         f"a person's name. {LABEL_NOTICE}",
     )
     pl.add_argument(
@@ -2083,9 +2121,11 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument(
         "--harness-style",
         default="zero-shot",
-        choices=["zero-shot", "json"],
-        help="Synchronous: zero-shot (tools, one conversation; default) or json "
-        "(one JSON answer per decision with a notes file)",
+        choices=["zero-shot", "json", "aubg"],
+        help="Synchronous: zero-shot (tools, one conversation; default), json "
+        "(one JSON answer per decision with a notes file) or aubg (AUBG Harness: with "
+        "advice on how to play and lessons from earlier matches; openai, anthropic and "
+        "gemini)",
     )
     pl.add_argument(
         "--lessons",
@@ -2312,6 +2352,8 @@ def main(
         args.command != "play" or args.adapter != "codex-lean"
     ):
         raise SystemExit("a private model route requires play with codex-lean")
+    if args.command == "play":
+        _settle_style(args)
     factory = client_factory or _default_client
     if args.command == "mcp":
         return cmd_mcp(args)

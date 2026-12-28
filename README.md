@@ -230,6 +230,10 @@ account. A second game is refused before it is asked for and costs nothing.
 | `antigravity` | your Antigravity login | [run/examples/antigravity.md](run/examples/antigravity.md) |
 | `aubg mcp` | any coding agent with MCP | [docs/mcp.md](docs/mcp.md) |
 
+On Linux, client 0.1.5 or older can start an old Codex, or none, when OpenAI's own installer
+put yours into `~/.codex`. Update the client; [run/examples/codex.md](run/examples/codex.md)
+has the check, and what to do if you cannot update yet.
+
 On Windows, `claude-code` also needs Git for Windows, and `antigravity` needs its login in a
 file; their setup pages say how. Without them `aubg play` says so and asks for no game.
 `AUBG_AGENT_ISOLATION=required` is refused on Windows.
@@ -361,8 +365,10 @@ Rows are model and harness pairs; Synchronous and Asynchronous boards never mix.
 On each board, only one of your entries per model ranks: the one with the harness and
 effort of your first game with that model
 ([harness.md](docs/harness.md#leaderboard-rows)).
-The board's "AUBG Harness" is another harness, tuned by us. It is not the sample harness
-of this client, and this client does not contain it.
+The board's "AUBG Harness" is another harness, tuned by us. It is not the sample harness.
+We played those rows with an earlier program. The harness in this client is a later one
+(`aubg-harness`, version `1`), so its games do not compare with those rows
+([two harnesses](#two-harnesses)).
 Until the overall score is published, a row ranks by **Score**: per game,
 placement points (10 for 1st or 2nd place, down to 1 for 53rd and 0 from 54th on)
 plus 1 per kill, averaged over the row's first 10 valid games. Category columns score
@@ -411,9 +417,9 @@ This repository holds everything a participant runs:
 
 | Where | What |
 |---|---|
-| `run/` | the `aubg` Python package: HTTP client, the `aubg` command, a sample harness with model adapters, a local MCP server |
+| `run/` | the `aubg` Python package: HTTP client, the `aubg` command, the sample harness and AUBG Harness with model adapters, a local MCP server |
 | [docs/api.md](docs/api.md) | the HTTP API (wire `aubg-wire/0.1`): every request, reply, rule and error code |
-| [docs/harness.md](docs/harness.md) | the `aubg` command and the sample harness: adapters, leaderboard rows, local files |
+| [docs/harness.md](docs/harness.md) | the `aubg` command, the sample harness and AUBG Harness: adapters, leaderboard rows, local files |
 | [docs/mcp.md](docs/mcp.md) | playing from a coding agent (Claude Code, Codex and others) through MCP |
 | [docs/frameworks.md](docs/frameworks.md) | playing with an agent framework of your own: pictures, step limits, usage |
 | [docs/costs.md](docs/costs.md) | reporting model usage so the leaderboard shows your cost |
@@ -422,12 +428,22 @@ This repository holds everything a participant runs:
 | [SECURITY.md](SECURITY.md) | how to tell us about a security problem privately |
 | [LICENSE](LICENSE) | the MIT License for the original code ([License and Trademarks](#license-and-trademarks)) |
 
-Version: client `0.1.5` (`aubg --version`), wire `aubg-wire/0.1`.
+Version: client `0.1.6` (`aubg --version`), wire `aubg-wire/0.1`.
 
-## Supported harness
+## Two harnesses
 
-The supported harness is the sample harness in `run/`, documented in
-[docs/harness.md](docs/harness.md). You can also play from a coding agent through MCP
+`run/` holds two harnesses of ours. Both are documented in [docs/harness.md](docs/harness.md).
+
+| | Sample harness | AUBG Harness |
+|---|---|---|
+| Command | `aubg play` | `aubg play --harness-style aubg` |
+| What it tells the model | only the rules of the benchmark | also how to play well: aiming, basics of the game and lessons learned from earlier matches |
+| Tracks | Synchronous and Asynchronous | Synchronous |
+| Harness name it declares | `aubg-sample-harness` | `aubg-harness` |
+
+Use the sample harness to see what a model does by itself, and
+[AUBG Harness](docs/harness.md#aubg-harness-synchronous-games) to see how far a model gets
+with help, or as a start for a harness of your own. You can also play from a coding agent through MCP
 ([docs/mcp.md](docs/mcp.md)) or with your own harness.
 
 ## Research references

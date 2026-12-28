@@ -42,6 +42,7 @@ from aubg.adapters.base import (
     ToolCall,
     ToolResult,
     ToolResultsTurn,
+    ToolSpec,
     Turn,
     UserTurn,
 )
@@ -404,6 +405,17 @@ class ZeroShotHarness(SampleHarness):
 
     # ----------------------------------------------------------------- run
 
+    def _told(self, rules: Rules) -> tuple[str, list[ToolSpec]]:
+        """The system prompt and the tools of the whole game."""
+        settings = self.settings()
+        system = zs.system_prompt(rules, settings, self._lessons())
+        return system, zs.tool_specs(rules, settings)
+
+    def _first_turn(self, store: RunStore, obs: Observation, rules: Rules) -> UserTurn:
+        """The first message, with the first frame."""
+        text = zs.frame_text(obs.decision_seconds_left)
+        return UserTurn(text, [self._frame_image(store, obs)])
+
     def _run(self) -> RunSummary:
         sid = self.session_id = self._start()
         self._wait_out_losses(sid)
@@ -415,9 +427,7 @@ class ZeroShotHarness(SampleHarness):
         view = self.client.session(sid)
         rules = view.rules
         self._wait_out_losses(sid, rules)
-        settings = self.settings()
-        system = zs.system_prompt(rules, settings, self._lessons())
-        tools = zs.tool_specs(rules, settings)
+        system, tools = self._told(rules)
         #: The last played act's frames by step (``step_frames="all"``); None
         #: until an act has played.
         self._act_frames: dict[int, str] | None = None
@@ -447,12 +457,7 @@ class ZeroShotHarness(SampleHarness):
             d = _Decision(obs, self.clock())
             self._say_short_cap(sid)
             self._audio(store, obs)  # saved locally; act results carry sound
-            turns.append(
-                UserTurn(
-                    zs.frame_text(obs.decision_seconds_left),
-                    [self._frame_image(store, obs)],
-                )
-            )
+            turns.append(self._first_turn(store, obs, rules))
             while True:
                 d = self._play_decision(
                     sid, store, sc, rules, system, tools, turns, d, summary
@@ -652,7 +657,7 @@ class ZeroShotHarness(SampleHarness):
                 }
             )
             if err.status == 409 and err.code == "not_playing":
-                if err.maybe_played:  # and then it may have ended the game
+                if err.maybe_played or err.sent_before:  # it may have ended the game
                     self._usage_after_loss(store, d, summary, self._look_at(sid), err)
                 raise _Ended from err
             self._note_stale(err.code)

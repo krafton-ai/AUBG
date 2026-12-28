@@ -32,6 +32,20 @@ It needs the Codex CLI with `codex app-server` on `PATH` (or set `CODEX_BIN`) an
 a login stored in a file in `$CODEX_HOME` (or `~/.codex`). A login that Codex keeps in
 the system keyring is not read: set `cli_auth_credentials_store = "file"` in Codex's
 `config.toml` and sign in again. `aubg play` checks both before it asks for a game.
+
+**On Linux with client 0.1.5 or older, look where your Codex is:**
+`readlink -f "$(command -v codex)"`. OpenAI's own installer puts it into `~/.codex`, and with
+`bwrap` installed the client's sandbox hides that folder. Then another, often older Codex of
+your computer plays, or the game ends without an act (`codex app-server exited`), and
+`aubg doctor` does not notice it. If the path is inside `~/.codex`, update the client: 0.1.6
+finds that Codex. If you cannot update yet, play from a copy (about 500 MB), and make the copy
+again after each Codex update:
+
+```bash
+cp -rLTf ~/.codex/packages/standalone/current ~/codex-for-aubg
+export CODEX_BIN=~/codex-for-aubg/bin/codex
+```
+
 To play with an API key or an access token (ChatGPT Business and Enterprise), store it as
 the login first: `printenv OPENAI_API_KEY | codex login --with-api-key`, or
 `printenv CODEX_ACCESS_TOKEN | codex login --with-access-token`. Name the variable

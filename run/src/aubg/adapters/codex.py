@@ -860,6 +860,12 @@ class CodexAdapter(TracedAdapter):
                     if path.is_dir()
                     else ["--ro-bind", "/dev/null", str(path)]
                 )
+        # Codex's own installer puts the program into ~/.codex, which is empty here.
+        # Without it another Codex of the computer plays, or none starts.
+        hidden = [Path(os.path.expanduser(p)) for p in HIDDEN]
+        show = agent_cli.install_root(self._codex, hidden)
+        if show is not None:
+            box += ["--ro-bind", str(show), str(show)]
         for d in (self._home, self.workdir):
             box += ["--bind", str(d), str(d)]
         box += ["--ro-bind", str(self._skill_root), str(self._skill_root)]

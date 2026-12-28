@@ -2,6 +2,30 @@
 
 All notable changes to the `aubg` client. Versions follow PEP 440.
 
+## 0.1.6: AUBG Harness is in the client
+
+What `aubg play` sends the model without the new option did not change: its games compare with
+those of 0.1.5.
+
+- **AUBG Harness is in this client.** `aubg play --harness-style aubg` plays a Synchronous game
+  with the harness that we tuned on this benchmark. Unlike the sample harness, it tells the
+  model how to play well: aiming, basics of the game and lessons learned from earlier matches.
+  It needs `pip install -e "run[aubg-harness]"` and plays with `openai`, `anthropic` and
+  `gemini`. It declares the harness `aubg-harness`, version `1`
+  ([harness.md](docs/harness.md#aubg-harness-synchronous-games)). The sample harness did not
+  change. We played the board's own "AUBG Harness" rows with an earlier program, so games with
+  this one do not compare with them. Before it asks for a game, it sends the model one small
+  request: when the provider refuses it, for example because of a wrong model name, no game is
+  started.
+- With `codex` and `codex-lean` on Linux, a Codex from OpenAI's own installer (it lies in
+  `~/.codex/packages`) now plays. The client's sandbox hid that folder, so another Codex of
+  your computer was started instead. When that one was too old, or there was none, the game
+  ended without an act. `run/examples/codex.md` says how to look, and what to do with an older
+  client.
+- When the answer to a game's last act was lost, `aubg play` could send that act's token counts
+  a second time with the end of the game, and the board showed the cost of one decision too
+  much. It no longer does.
+
 ## Documents of 2026-12-28: your own agent may think while its act plays
 
 The client is still 0.1.5; no program file changed.

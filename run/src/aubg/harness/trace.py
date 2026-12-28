@@ -114,7 +114,7 @@ class HarnessTrace:
                 elif isinstance(turn, ToolResultsTurn):
                     # Never copy the output of a built-in file or shell tool.
                     messages.extend(
-                        r for r in turn.results if r.name in ("act", "frames")
+                        r for r in turn.results if r.name in ("act", "frames", "sound")
                     )
         for msg in messages:
             emit("model_input", "prompt", text=msg.text, **ref)

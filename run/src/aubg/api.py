@@ -230,6 +230,9 @@ class AubgError(Exception):
     maybe_played: bool = False
     #: True when no try of the request got as far as the server, so nothing began there.
     never_sent: bool = False
+    #: True when the server refused a request of which an earlier try may have arrived: its
+    #: answer was lost, so the refusal says nothing of that try.
+    sent_before: bool = False
     #: True when a proxy refused this computer's user and password.
     proxy_login: bool = False
     #: One sentence on what to do next, printed with the error.
@@ -956,6 +959,7 @@ class AubgClient:
                     refused = AubgError.from_response(resp)
                     if refused.status == 404 and not self.base_url.endswith("/v0"):
                         refused.hint = BASE_URL_HINT
+                    refused.sent_before = not never_sent
                     raise refused
                 last_exc = (
                     _foreign_error(resp.status_code)

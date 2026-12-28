@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "aubg"
-version = "0.1.5"
+version = "0.1.6"
 description = "Client, sample harness and local MCP server for the AUBG agent benchmark"
 license = "MIT"
 readme = "README.md"
@@ -32,6 +32,8 @@ isolation = ["cryptography>=50,<51"]
 openai = ["openai>=1.66"]
 anthropic = ["anthropic>=0.77"]
 gemini = ["google-genai>=1.22"]
+# AUBG Harness (`aubg play --harness-style aubg`): reads the picture and the sound.
+aubg-harness = ["numpy>=1.26", "pillow>=13"]
 # Realtime setting: WebSocket transport and H.264 pictures for the sample harness.
 # websockets 17 is the first that drops Authorization on a cross-origin redirect.
 realtime = ["websockets>=17", "av>=14,<17", "pillow>=13"]
@@ -43,6 +45,7 @@ all = [
     "openai>=1.66",
     "anthropic>=0.77",
     "google-genai>=1.22",
+    "numpy>=1.26",
     "websockets>=17",
     "av>=14,<17",
 ]
@@ -51,7 +54,7 @@ all = [
 aubg = "aubg.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8.3", "ruff>=0.8.4", "websockets>=17", "av>=14,<17", "pillow>=13", "cryptography>=50,<51"]
+dev = ["pytest>=8.3", "ruff>=0.8.4", "websockets>=17", "av>=14,<17", "pillow>=13", "numpy>=1.26", "cryptography>=50,<51"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/aubg"]

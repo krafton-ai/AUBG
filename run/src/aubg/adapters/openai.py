@@ -74,6 +74,7 @@ class OpenAIAdapter:
                 raise AdapterError("no model key: set OPENAI_API_KEY") from exc
         self._client = client
         self._answered = False  # whether the provider answered a model call yet
+        self._whole: str | None = None  # the key of a conversation that is never cut
 
     def preflight(self) -> None:
         """Before a game is requested: refuse a key the provider refuses."""
@@ -91,6 +92,10 @@ class OpenAIAdapter:
                 self.model, timeout=KEY_CHECK_S
             )
         )
+
+    def keep_whole(self, key: str) -> None:
+        """Hold a conversation that is never cut (see ``Adapter``)."""
+        self._whole = key
 
     @property
     def effort(self) -> str | None:
@@ -180,15 +185,16 @@ class OpenAIAdapter:
 
     # ------------------------------------------------------- tool conversation
 
-    @staticmethod
-    def _image_items(images: list[ImageInput]) -> list[dict[str, Any]]:
+    def _image_items(self, images: list[ImageInput]) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for img in images:
             b64 = base64.b64encode(img.data).decode()
-            out.append({"type": "input_text", "text": img.label})
-            out.append(
-                {"type": "input_image", "image_url": f"data:{img.mime};base64,{b64}"}
-            )
+            if img.label:
+                out.append({"type": "input_text", "text": img.label})
+            item = {"type": "input_image", "image_url": f"data:{img.mime};base64,{b64}"}
+            if self._whole:
+                item["detail"] = "original"
+            out.append(item)
         return out
 
     def _input(self, turns: list[Turn]) -> list[dict[str, Any]]:
@@ -203,14 +209,19 @@ class OpenAIAdapter:
             else:
                 images: list[dict[str, Any]] = []
                 for r in turn.results:
+                    output: Any = r.text
+                    if self._whole:  # the pictures belong to their result
+                        output = [{"type": "input_text", "text": r.text}]
+                        output += self._image_items(r.images)
+                    else:
+                        images += self._image_items(r.images)
                     items.append(
                         {
                             "type": "function_call_output",
                             "call_id": r.call_id,
-                            "output": r.text,
+                            "output": output,
                         }
                     )
-                    images += self._image_items(r.images)
                 if images:  # function outputs carry text; the frames follow
                     items.append({"role": "user", "content": images})
         return items
@@ -230,15 +241,28 @@ class OpenAIAdapter:
                 }
                 for t in inp.tools
             ],
-            "tool_choice": "auto",
-            "max_output_tokens": self._max_out,
+            "tool_choice": "none" if inp.no_tools else "auto",
             "timeout": inp.timeout_s,
         }
         if self._effort:
             kwargs["reasoning"] = {"effort": self._effort, "summary": self._summary}
+        client = self._client
+        if self._whole:
+            kwargs |= {
+                "parallel_tool_calls": False,
+                "store": False,
+                "include": ["reasoning.encrypted_content"],
+                "text": {"verbosity": "low"},
+                "extra_body": {"prompt_cache_key": self._whole},
+            }
+            if self._effort:
+                kwargs["reasoning"]["context"] = "all_turns"
+            client = client.with_options(max_retries=0)
+        else:
+            kwargs["max_output_tokens"] = self._max_out
         t0 = time.monotonic()
         try:
-            resp = self._client.responses.create(**kwargs)
+            resp = client.responses.create(**kwargs)
         except Exception as exc:  # the SDK raises many error types
             raise self._failed(exc) from exc
         wall = time.monotonic() - t0

@@ -381,7 +381,13 @@ class Adapter(Protocol):
     as not known. ``counts_every_call`` is true while the adapter's answers carry the
     token counts of every model call it made, so the harness can say at the game's end
     that no call is missing; leave it out when a call may go uncounted, such as one the
-    provider's library sent again by itself."""
+    provider's library sent again by itself.
+
+    ``keep_whole(key)`` is there when ``converse`` can hold a conversation that is never
+    cut (AUBG Harness, :mod:`aubg.harness.aubg_harness`). From then on it sends pictures
+    inside the tool results they belong to, asks for one tool call at a time where the
+    provider can, tries a failed call once only (the harness waits and tries again), and
+    lets the provider cache the conversation (``key`` names it)."""
 
     name: str
     provider: str
@@ -457,6 +463,8 @@ class ConverseInput:
     tools: list[ToolSpec]
     turns: list[Turn]
     timeout_s: float = 90.0
+    #: The answer is to be words only, although the tools stay named.
+    no_tools: bool = False
 
 
 @dataclass
