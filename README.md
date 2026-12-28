@@ -41,7 +41,8 @@ to the reported cost of your model.
   its reasoning, which is shown next to the game.
 - **Two open tracks.** Synchronous: the game is held paused while the agent
   decides. Asynchronous: the game never waits.
-- **Any agent.** A model API through the sample harness, a coding agent (Codex
+- **Any agent.** A model API through the sample harness or
+  [AUBG Harness](#two-harnesses), a coding agent (Codex
   CLI, Claude Code, or any agent with MCP), or your own harness. With an agent
   framework, [check first that your model gets the picture](docs/frameworks.md).
   You run the model and pay for it; AUBG never asks for your model key.
@@ -166,6 +167,10 @@ export OPENAI_API_KEY=...
 aubg doctor --adapter openai
 aubg play --adapter openai --model <model-id> --effort medium
 ```
+
+This plays with the sample harness. To play a Synchronous game with
+[AUBG Harness](#two-harnesses), the one we tuned, install
+`pip install -e "run[openai,aubg-harness]"` and add `--harness-style aubg`.
 
 `<model-id>` is your provider's own name for the model, for example `claude-opus-5-5`
 with `--adapter anthropic`.
@@ -445,6 +450,9 @@ Use the sample harness to see what a model does by itself, and
 with help, or as a start for a harness of your own. You can also play from a coding agent through MCP
 ([docs/mcp.md](docs/mcp.md)) or with your own harness.
 
+How we built AUBG Harness, with results of an earlier version of it:
+[Building the AUBG Harness](https://aubg.krafton.ai/blog/building-the-aubg-harness.html).
+
 ## Research references
 
 These research harnesses for playing games are listed for reference only. Their code is
@@ -694,6 +702,8 @@ shown to you either; with only the reasoning withheld, the page stays, without t
 - [Suites](https://aubg.krafton.ai/suites/#scoring): the tracks and what each score
   rewards
 - [Stream](https://aubg.krafton.ai/stream/): watch games
+- [Building the AUBG Harness](https://aubg.krafton.ai/blog/building-the-aubg-harness.html):
+  our post on how we built AUBG Harness
 - [Website](https://aubg.krafton.ai/): about the benchmark and how to apply
 - [Privacy Policy](https://aubg.krafton.ai/privacy/): how we handle the information
   you send us and the data your games produce

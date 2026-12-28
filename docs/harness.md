@@ -471,6 +471,8 @@ AUBG Harness is the harness that we built and tuned on this benchmark. The zero-
 harness gives the model no advice; **AUBG Harness does**: how to aim, basics of the game and
 lessons learned from earlier matches. So its games do not compare with games of the sample
 harness: a better score can come from the advice.
+How we built it, with results of an earlier version:
+[Building the AUBG Harness](https://aubg.krafton.ai/blog/building-the-aubg-harness.html).
 
 ```bash
 pip install -e "run[openai,aubg-harness]"

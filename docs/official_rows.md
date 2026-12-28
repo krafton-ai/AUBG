@@ -6,7 +6,8 @@ Synchronous. Each row is one model at one reasoning effort, with its first 10
 counted games. The official rows were run with an internal build of the sample
 harness; this sample harness follows the same protocol. This page says how those
 games were played, so you can play the same protocol with your own key and
-sign-ins.
+sign-ins. The leaderboard's "AUBG Harness" rows are not among them: we played those with
+an earlier version of [AUBG Harness](harness.md#aubg-harness-synchronous-games).
 
 ## The rows
 
