@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "aubg"
-version = "0.1.6"
-description = "Client, sample harness and local MCP server for the AUBG agent benchmark"
+version = "0.1.8"
+description = "Client, sample harness, AUBG Harness and local MCP server for the AUBG agent benchmark"
 license = "MIT"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -36,7 +36,13 @@ gemini = ["google-genai>=1.22"]
 aubg-harness = ["numpy>=1.26", "pillow>=13"]
 # Realtime setting: WebSocket transport and H.264 pictures for the sample harness.
 # websockets 17 is the first that drops Authorization on a cross-origin redirect.
-realtime = ["websockets>=17", "av>=14,<17", "pillow>=13"]
+# PyAV before 17.1 has no ready package for Python 3.15.
+realtime = [
+    "websockets>=17",
+    "av>=14,<17; python_version < '3.15'",
+    "av>=17.1,<20; python_version >= '3.15'",
+    "pillow>=13",
+]
 all = [
     # The isolated sandbox is Linux only; an Intel Mac has no ready package from 49 on.
     "cryptography>=50,<51; sys_platform == 'linux'",
@@ -47,14 +53,24 @@ all = [
     "google-genai>=1.22",
     "numpy>=1.26",
     "websockets>=17",
-    "av>=14,<17",
+    "av>=14,<17; python_version < '3.15'",
+    "av>=17.1,<20; python_version >= '3.15'",
 ]
 
 [project.scripts]
 aubg = "aubg.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8.3", "ruff>=0.8.4", "websockets>=17", "av>=14,<17", "pillow>=13", "numpy>=1.26", "cryptography>=50,<51"]
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.8.4",
+    "websockets>=17",
+    "av>=14,<17; python_version < '3.15'",
+    "av>=17.1,<20; python_version >= '3.15'",
+    "pillow>=13",
+    "numpy>=1.26",
+    "cryptography>=50,<51",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/aubg"]

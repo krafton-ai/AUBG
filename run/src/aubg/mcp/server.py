@@ -209,6 +209,13 @@ WHY = (
 # Rules an agent needs nothing of here: the client sends what the server takes.
 RULES_NOT_SHOWN = {"optional_act_fields", "reasoning_max_bytes"}
 
+# Some agent frameworks pass on only the text of a tool's answer (#636). This server
+# cannot see that, so the first frame's text says that a picture belongs to it.
+PICTURE_NOTICE = (
+    "A picture of the frame comes with this answer. If you see no picture, your program "
+    "dropped it: open the file in files.image. If you cannot, tell your user before you act."
+)
+
 TOOL_DESCRIPTIONS: dict[str, str] = {
     "start_match": (
         "Start a match (or rejoin the one this key already has open). Each new match "
@@ -240,6 +247,9 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "a list of {keys, buttons, dx, dy, scroll, repeat} steps, each "
         "rules.step_nominal_s of game time (status gives the rules). "
         "You may add a short note in why. "
+        "dx and dy are mouse counts per step, up to rules.max_dx_per_step and "
+        "rules.max_dy_per_step. A larger value is not refused: the same total turn is "
+        "played over more steps, and in the added steps no key or button is held. "
         "Returns accepted, or the refusal code and detail at once. The next frame "
         "comes from observe."
     ),
@@ -329,9 +339,12 @@ class ToolContext:
                 self._clocks[session_id] = held
             return self._clocks[session_id]
 
-    def note_seen(self, session_id: str, obs: Observation) -> None:
+    def note_seen(self, session_id: str, obs: Observation) -> bool:
+        """Whether this is the first frame this server hands over in the game."""
         with self._lock:
+            first = session_id not in self._seen
             self._seen[session_id] = (obs.obs_id, obs.step, self.clock())
+        return first
 
     def seen(self, session_id: str, obs_id: str) -> tuple[int | None, float | None]:
         """``(step, time handed over)`` of ``obs_id`` if observe gave it out."""
@@ -382,6 +395,11 @@ class ToolContext:
     def note_playing(self, session_id: str, obs_id: str) -> None:
         with self._lock:
             self._playing[session_id] = obs_id
+
+    def playing(self, session_id: str) -> str | None:
+        """The ``obs_id`` of an act whose reply is still to come."""
+        with self._lock:
+            return self._playing.get(session_id)
 
     def note_settled(self, session_id: str, obs_id: str | None = None) -> None:
         """No reply is awaited any more: for ``obs_id``, or for any act."""
@@ -822,7 +840,18 @@ def tool_observe(
         for _ in range(64):
             remaining = bound - (ctx.clock() - start)
             wait = max(0.0, min(remaining, POLL_WAIT_S))
-            o = ctx.client.observe(session_id, wait_s=round(wait))
+            playing = ctx.playing(session_id)
+            try:
+                o = ctx.client.observe(session_id, wait_s=round(wait))
+            except AubgError as err:
+                if playing is None or not _refused_for_an_act(err):
+                    raise
+                pause = max(1.0, err.retry_after or 0.0)
+                note = " ".join(late) or None
+                if ctx.clock() - start + pause >= bound:
+                    break  # still playing: "not yet"
+                ctx.sleep(pause)
+                continue
             if act is not None and not asked and _is_frame_of(act, o):
                 # Nothing newer: the act first, with all the time the call has left.
                 words = _ask_again(ctx, session_id, act, ctx.act_wait_s)
@@ -832,7 +861,7 @@ def tool_observe(
             if isinstance(o, Observation):  # first: its decision time runs
                 paths, image, missing = _save_observation(ctx, session_id, o)
                 late += missing
-                ctx.note_seen(session_id, o)
+                first = ctx.note_seen(session_id, o)
             if act is not None:
                 late += _after_the_frame(ctx, session_id, act, o, ask=asked)
             note = " ".join(late) or None
@@ -844,6 +873,7 @@ def tool_observe(
             if isinstance(o, Observation):
                 out = _out(
                     {
+                        **({"image": PICTURE_NOTICE} if first else {}),
                         "obs_id": o.obs_id,
                         "step": o.step,
                         "decision_seconds_left": o.decision_seconds_left,
@@ -1045,6 +1075,13 @@ def _ask_again(
     ctx.set_reply(session_id, act.obs_id, out)
     act.sent.log_reply(out)
     return f"Your act for {act.obs_id} was played."
+
+
+def _refused_for_an_act(err: AubgError) -> bool:
+    """The server's own 503 to a read. While an act of the game is served, some servers
+    refuse the picture so, in a healthy game: with an act open it means "still playing".
+    A gateway's 503 has no ``code`` of the server's."""
+    return err.status == 503 and err.body.get("code") == "unavailable"
 
 
 def _is_frame_of(act: _UnsettledAct, seen: Any) -> bool:

@@ -162,8 +162,13 @@ a 400/401/403/404/413/422 that has a `code`, unless its `detail` says when to tr
 ```
 queued --> starting --> playing --> done
    |           |           |
-   +--(end)--> done        +------> failed     (failed when the reason is infra_failure)
+   |           +-----------+------> failed     (when the reason is infra_failure)
+   |           |
+   +---(end)---+------------------> done
 ```
+
+A game whose machine does not start goes from `starting` straight to `failed`. It uses none of
+your key's games.
 
 `EndReason`:
 
@@ -239,15 +244,13 @@ for a while, and an end sent then may count the game.
 The sample harness does that for a game it plays, and leaves the game open if the
 network stays away longer. If the session view answers by then and the call still fails,
 that is a crash. It retries what else can be retried (a 500 within its budget, refused
-acts) and, when a Synchronous game it started still fails, ends it with
+acts) and, when a game it started still fails, Synchronous or Asynchronous, ends it with
 `POST /end` and a `crash` report built from the caught
 error (`CrashReport`, below). It prints the error and exits 1. Do not copy this end for a
 failure of your own program or your model: the server confirms only its own failures, so
 the game counts. An answer that
 leaves nothing to end (401, 403, 404, 409 `not_playing`, 503 `maintenance`, or a
-game already over) is only raised. In an Asynchronous game it prints the error and
-exits 1, but sends no end and no report: the match goes on without input. Go on with
-`aubg play --session <session_id>`, or end the game with `aubg end <session_id>`.
+game already over) is only raised.
 
 Within a per-key allowance (one crash in ten of your Synchronous games, at least
 one) a confirmed crash is given back about ten minutes after its end:
@@ -262,10 +265,10 @@ your key's games, and a crashed one its place on its entry. A start refused in t
 its way back and when to try again.
 
 An Asynchronous game is not given back by itself after a crash, with or without a
-report, unless your client [never connected](#a-game-you-never-connected-to). If
-its stream broke on our side and the game still counts as played, write to us with
-the session id ([Contact](../README.md#contact)): we check the server's records of
-that game and, when they show it, give the game back by hand.
+report, unless your client [never connected](#a-game-you-never-connected-to).
+Every day we look for games whose stream broke on our side, and
+we give such a game back by hand when our records show that the break spoiled it. You can
+also write to us with the session id ([Contact](../README.md#contact)).
 
 `aubg` clients up to 0.1.2 end an Asynchronous game by mistake when they resume it without
 `--setting realtime`: update the client. In your own client, on 409 `wrong_setting`, connect
@@ -459,7 +462,7 @@ elimination data before the `Result`.
     `self_hosted`), `gpu_seconds`. `model_wall_s` is the seconds your
     model call for this act took (for an API model the provider call, for a
     self-hosted model the call to its server), measured around that call
-    alone; the board's Model time is its mean per decision, and a client that
+    alone, without a refused try or the wait after it; the board's Model time is its mean per decision, and a client that
     sends none shows "Not recorded" there.
 - Top-level `keys`, `buttons`, `dx`, `dy`, `steps` and `scroll` (outside
   `chunk`) are refused with 400 `old_act_form`.
@@ -809,8 +812,9 @@ before version 8 is a plain end (`participant_end`).
 ## Entry applications
 
 Games need an application and an approval. Make your first application on the join
-page (`<base URL>/join/`): a site that mails a confirm link takes it nowhere else, and
-`POST /applications` answers 403 with the page's address. One request can ask for both tracks and
+page (`<base URL>/join/`). If the site confirms your email address with a link, the API does
+not take a first application: `POST /applications` answers 403 with the page's address.
+One request can ask for both tracks and
 gives you a key for each. If you already have a key and want the other track, write to the
 key and account contact in the [client README](../README.md#contact), from the address of
 your request, with your nickname and the track; never put your key in the email. With your
@@ -826,7 +830,7 @@ for it.
 | `POST /applications/{id}/withdraw` | bearer: the claim token | 200 `ApplicationView` (`withdrawn`) | 404; 409 `already_claimed`, `application_expired`, `not_approved` |
 
 - `ApplicationCreate`: `name` (`^[A-Za-z0-9._-]{1,40}$`, your nickname on the
-  leaderboard, such as `team-aubg`; shown publicly. Do not enter personal
+  leaderboard: choose one of your own. It is shown publicly. Do not enter personal
   information (such as your real name, email or phone number)), required
   private `applicant_name` (1 to 200 characters),
   `email` (an ASCII email address, at most 254 characters), optional `affiliation`

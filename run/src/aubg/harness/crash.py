@@ -1,9 +1,9 @@
-"""The paused sample harness never leaves a game running after an unexpected error.
+"""The sample harness never leaves a game running after an unexpected error.
 
 The run loop retries what can be retried: connection errors, timeouts and 429,
 500, 502, 503 and 504 answers within the API client's budget, refused acts (409
 ``obs_stale``, ``obs_expired``, ``act_in_flight``: observe again), local act
-refusals and failed model calls (a neutral act). An error that still leaves the
+refusals (asked again, then a missed decision) and failed model calls (a missed decision). An error that still leaves the
 loop after the game started and before its result was read is a crash:
 :func:`run_guarded` ends the game with a crash report built from the caught error
 (``EndRequest.crash``: the error's type, a short message with secrets and paths
@@ -23,7 +23,8 @@ open in the same way, and its words say how to resume it.
 
 The server gives a game back only when its own records confirm the report (it
 failed, with a 5xx answer, the request the client stopped on), within a per-key
-allowance.
+allowance, and only a paused game. A real-time game is ended the same way, so that
+it does not go on without input, but counts as played.
 
 Some API errors are raised as before, without an end: the game is already over
 (409 ``not_playing``, or its view says it ended; after a 404 its result is read, as at
@@ -172,7 +173,7 @@ def run_guarded(harness: SampleHarness) -> RunSummary:
         summary = harness.summary
         if sid is None or (summary is not None and summary.result is not None):
             raise  # no game yet, or its result is read: nothing to end
-        if harness._not_played_on(summary.own_acts if summary is not None else 0):
+        if harness._not_played_on(harness._acts_accepted()):
             raise  # the command failed, not the game: the right one plays on
         # The run already failed: its own requests from here keep the ordinary
         # budget, never the wait a queued session gets through a server outage.
@@ -245,7 +246,7 @@ def _crashed(harness: SampleHarness, sid: str, exc: Exception) -> RunSummary:
     from aubg.harness.loop import resume_words
 
     summary = _summary(harness, sid)
-    crash = crash_report(exc, acts=summary.acts)
+    crash = crash_report(exc, acts=harness._acts_accepted())
     said = f"Your client crashed at act {crash.act}: {crash.error}"
     if crash.message:
         said += f": {crash.message}"
@@ -262,11 +263,14 @@ def _crashed(harness: SampleHarness, sid: str, exc: Exception) -> RunSummary:
             harness.cfg.setting,
             harness.rules,
             harness.client.away_s,
+            style=harness.cfg.style,
         )
     if note is None:
+        # A 5xx answer of the server is its own failure: nothing here to fix.
+        theirs = isinstance(exc, AubgError) and exc.status >= 500 and not exc.foreign
         note = (
             f"The game was ended. Check `aubg result {sid}` to see whether it"
-            " counted; fix the cause and run it again."
+            f" counted; {'' if theirs else 'fix the cause and '}run it again."
         )
     with contextlib.suppress(OSError):  # a full disk must not hide the crash
         harness.say_model_notes(summary)

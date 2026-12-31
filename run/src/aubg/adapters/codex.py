@@ -14,12 +14,15 @@ holds; no API key is passed). Codex stays the agent it is:
   as user input, since an image inside a tool output reaches the model as text.
 * Codex's basic tools stay on: shell commands in the work folder (no network:
   the ``workspace-write`` sandbox, or the permission profile under
-  ``read_deny``), viewing images and web search. Tools that reach the machine's screen or
-  browser, apps, plugins and MCP servers are turned off. Codex 0.177.3 still offers
-  most models its sub-agent tools: the model's entry in its catalog
-  (``multi_agent_version``) decides, not the ``multi_agent`` feature turned off here.
+  ``read_deny``) and viewing images. Web search (not allowed in ranked games;
+  ``web_search`` turns it on), tools that reach the machine's screen or browser, apps,
+  plugins and MCP servers are turned off, and so are the tools that start a second
+  agent (``NO_AGENTS``).
   The zero-shot harness puts each act's sound in the work folder as a WAV file
-  (``sound/<first>-<last>.wav``) and names it in the act result.
+  (``sound/<first>-<last>.wav``) and names it in the act result. A model that
+  understands sound (:mod:`aubg.adapters.model_needs`) gets it beside the act's picture
+  instead, as one recording for each ear. When its provider refuses a call because of the
+  sound, the same call goes out again without it, and the rest of the game has the files.
 * On Linux with ``bwrap`` installed, the app server runs in a sandbox of its own
   that hides the usual credential folders (this tool's key, SSH, cloud and git
   logins, the Codex home it was copied from) and gives it a private ``/tmp``.
@@ -27,8 +30,9 @@ holds; no API key is passed). Codex stays the agent it is:
   --read-deny``). With ``read_deny`` on, on Linux as on macOS, Codex's own
   command sandbox runs with a permission profile (one layer, without the bwrap
   box) that denies the agent's commands the same folders, the login home, the
-  games folder and any ``--deny-path``, and the game does not start unless
-  Codex reports that profile active. On Linux the profile also denies every
+  games folder and any ``--deny-path``. A game whose Codex does not report that
+  profile active ends at its first model call, before a command runs, and counts
+  as played. On Linux the profile also denies every
   entry of the game's Codex home but its ``tmp`` folder (Codex runs its sandbox
   helper from there), other users' home folders, the user's runtime folder and
   the docker sockets (``/run/user/<uid>``, ``$XDG_RUNTIME_DIR``, ``DOCKER_HOST``)
@@ -54,8 +58,9 @@ default: ``~/.cache/aubg/traces/<session_id>.jsonl`` (:mod:`aubg.adapters.agent_
 
 Codex keeps the conversation itself, so the harness's image trimming does not
 apply to what Codex holds. Token usage is what Codex reports, one act late: it
-reports a model sampling only when the sampling ends, and a sampling that calls
-a tool ends after the tool's answer.
+reports a model sampling right after the tool call that ends it, when the act is on its
+way already. The report of the last one is still unread when the game is over
+(:meth:`CodexAdapter.unreported_usage`).
 
 The subscription's rate-limit windows (how much of each window is used, and when
 it resets) are kept as Codex reports them: one ``account/rateLimits/read`` when
@@ -68,6 +73,7 @@ server.
 from __future__ import annotations
 
 import base64
+import contextlib
 import errno
 import hashlib
 import json
@@ -81,13 +87,12 @@ import sys
 import threading
 import time
 from collections import Counter
-from datetime import UTC, datetime
 from ipaddress import IPv4Address
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 from urllib.parse import urlsplit
 
-from aubg.adapters import agent_cli, isolation
+from aubg.adapters import agent_cli, hearing, isolation, model_needs
 from aubg.adapters.agent_cli import (
     PRIVATE_READ_LIMIT,
     new_game,
@@ -107,6 +112,7 @@ from aubg.adapters.agent_trace import (
     CodexReader,
     TracedAdapter,
 )
+from aubg.adapters.aside import MOST_REFUSED, NOT_PLAYING, Asides
 from aubg.adapters.base import (
     AdapterError,
     AdapterFatal,
@@ -117,11 +123,14 @@ from aubg.adapters.base import (
     ImageInput,
     ModelTurn,
     ToolCall,
+    ToolResult,
     ToolResultsTurn,
     UserTurn,
     call_missed,
+    call_not_counted,
     first_call_refused,
     refused_at_first,
+    rerouted,
     usage_limit,
 )
 from aubg.adapters.isolation_proxy import BRIDGE_AUTHORITY
@@ -131,11 +140,25 @@ from aubg.wire.models import ReasoningKind, Usage
 #: The name this adapter adds to the harness version (``harness-N-...-codexskill``):
 #: Codex's own instructions come first and the harness's prompt is a skill.
 WRAPPER = "codexskill"
+#: The rules' own turn, when they come before the first frame (:meth:`read_rules`),
+#: and the answer to a tool called in it.
+RULES_ONLY = (
+    "The match has not begun. The first decision frame comes in the next message."
+)
+NO_FRAME_YET = (
+    "No decision frame has been shown yet; the first one comes in the next message."
+)
 SKILL_NAME = "aubg-match"
 #: Codex's words for a ``turn/steer`` into a turn it has ended.
 NO_TURN = "no active turn to steer"
 #: How long the end of such a turn may still take to arrive.
 TURN_END_S = 5.0
+#: How long the end of a conversation that the game has left may take.
+LAST_WORD_S = 5.0
+#: How long the message of a refusal waits for Codex to take it: an Asynchronous
+#: match runs on meanwhile. Codex 0.177.3 took such a text in about 1 ms, and each of
+#: 177 messages with pictures in four kept logs in under 2 s.
+REFUSAL_S = 2.0
 SKILL_DESCRIPTION = (
     "Play one AUBG battle-royale match: how the match runs, the act and frames "
     "tools, and the controls."
@@ -159,6 +182,17 @@ FEATURES_OFF = (
     "realtime_conversation",
     "concurrent_reasoning_summaries",
 )
+#: Turned off by its config key: a Codex that does not know the name then says so
+#: and starts, while ``--disable`` ends it. With ``instant_interrupt`` on (Codex
+#: 0.177.3), the pictures of an act (``turn/steer``) end the wait of the script
+#: that a GPT model calls the act in, and the model reads "Script running with cell
+#: ID N" in place of the act's answer.
+FEATURES_OFF_BY_KEY = ("instant_interrupt",)
+#: Codex's setting that takes its sub-agent tools away. The feature ``multi_agent`` alone
+#: does not: for most models the entry in Codex's model catalog (``multi_agent_version``)
+#: decides, and Codex 0.177.3 then offers the tools. A Codex older than 0.145.0
+#: stops at this setting, but such a one already stops at a name in ``FEATURES_OFF``.
+NO_AGENTS = "agents.enabled=false"
 #: Folders the sandboxed app server never sees (an empty folder over each).
 HIDDEN = (
     "~/.config/aubg",
@@ -214,15 +248,46 @@ ENV_DROP = ("AUBG_", "OPENAI_", "ANTHROPIC_", "GEMINI_", "AWS_")
 LOGIN_ENV = ("CODEX_API_KEY", "CODEX_ACCESS_TOKEN")
 #: Where each game's folders go: the Codex home, the work folder and the skill.
 GAMES_DIR = Path("~/.cache/aubg/codex").expanduser()
+#: The first request to Codex's program, and the one for its own model list.
+INITIALIZE: tuple[str, dict[str, Any]] = (
+    "initialize",
+    {
+        "clientInfo": {"name": "aubg", "version": "1"},
+        "capabilities": {"experimentalApi": True},
+    },
+)
+MODEL_LIST: tuple[str, dict[str, Any]] = ("model/list", {"includeHidden": True})
+MODEL_LIST_S = 60.0  # it can ask OpenAI for the list
+#: What the player reads when a model that hears gets files. No list comes from a slow or
+#: broken start, and from a Codex too old to know the request.
+DEAF_CODEX = (
+    "This Codex passes no sound on to {0}, so the game's sound goes to the agent as "
+    "files. A newer Codex may pass it on."
+)
+NO_MODEL_LIST = (
+    "Codex did not say whether it passes sound on to {0}, so the game's sound goes to "
+    "the agent as files. Starting the command again, or a newer Codex, may help."
+)
 RATE_LIMITS_READ = "account/rateLimits/read"
 RATE_LIMITS_UPDATED = "account/rateLimits/updated"
 #: Codex's notice that the provider answers with another model than the one asked for.
 MODEL_REROUTED = "model/rerouted"
-_IMAGE_DATA = re.compile(r"data:(image/[a-z+]+);base64,([A-Za-z0-9+/=]+)")
+_IMAGE_DATA = re.compile(r"data:((?:image|audio)/[a-z+]+);base64,([A-Za-z0-9+/=]+)")
 
 
 def _data_url(img: ImageInput) -> str:
     return f"data:{img.mime};base64,{base64.b64encode(img.data).decode()}"
+
+
+def _no_sound(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``items`` without their recordings and the words before each."""
+    kept: list[dict[str, Any]] = []
+    for item in items:
+        if item["type"] == "audio":
+            kept.pop()
+        else:
+            kept.append(item)
+    return kept
 
 
 def _image_ref(m: re.Match[str]) -> str:
@@ -422,9 +487,36 @@ def _toml(text: str) -> str:
     return json.dumps(text, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
-class CodexAdapter(TracedAdapter):
+#: The message with which Codex reports the tokens of a finished model sampling.
+RAW_ITEM = "rawResponseItem/completed"
+TOKEN_REPORT = "thread/tokenUsage/updated"
+
+
+def _model_list(proc: subprocess.Popen[str]) -> list[Any] | None:
+    """The models a fresh ``codex app-server`` names; None when it gives no list."""
+    assert proc.stdin is not None and proc.stdout is not None
+    answer: dict[str, Any] = {}
+    try:
+        for n, (method, params) in enumerate((INITIALIZE, MODEL_LIST)):
+            proc.stdin.write(
+                json.dumps({"id": n, "method": method, "params": params}) + "\n"
+            )
+            proc.stdin.flush()
+            answer = {}
+            while answer.get("id") != n or "method" in answer:
+                if not (line := proc.stdout.readline()):
+                    return None
+                with contextlib.suppress(json.JSONDecodeError):
+                    answer = json.loads(line)
+    except (OSError, ValueError):  # it was stopped meanwhile
+        return None
+    return (answer.get("result") or {}).get("data")
+
+
+class CodexAdapter(TracedAdapter, Asides):
     name = "codex"
     limits_seen = ("ended", "lost", "delayed")
+    loses_calls = True  # one that is cut off is in none of its reports
     _lean_route: isolation.LeanRoute | None = None
     provider = "openai"
     accepts_audio = False
@@ -433,6 +525,12 @@ class CodexAdapter(TracedAdapter):
     #: before a game starts (``plays_decide``), and the realtime setting plays
     #: it with the real-time tool loop (:mod:`aubg.harness.realtime_tools`).
     plays_decide = False
+    CONVERSATION = (
+        *("_inbox", "_next_id", "_thread_id", "_turn_id", "_pending", "_seen"),
+        *("_skill_sent", "_turn_error", "_usage_total", "_usage_prev"),
+        *("_samplings", "_context", "_newest", "_sound_s", "_tail"),
+        "_counts_anew",
+    )
     #: Codex features this adapter turns off.
     features_off: tuple[str, ...] = FEATURES_OFF
     #: Keys the app server gets in spite of their names.
@@ -451,7 +549,7 @@ class CodexAdapter(TracedAdapter):
         login_home: Path | None = None,
         games_dir: Path | None = None,
         sandbox: bool | None = None,
-        web_search: bool = True,
+        web_search: bool = False,
         read_deny: bool = False,
         deny_paths: tuple[str | Path, ...] = (),
         login_writeback: bool = True,
@@ -460,7 +558,16 @@ class CodexAdapter(TracedAdapter):
         trace: bool | None = None,
         keep_harness_log: bool | None = None,
         pass_env: tuple[str, ...] = (),
+        model_hears: bool | None = None,
     ) -> None:
+        #: The model gets the sound itself; off for the rest of a game whose provider
+        #: refused it (:meth:`_without_sound`).
+        self.accepts_audio = (
+            model_needs.needs(self.name, model).sound
+            if model_hears is None
+            else model_hears
+        )
+        self._why_files = ""  # why a model that hears gets files in this game
         if deny_paths and not read_deny:
             raise AdapterError("deny_paths needs read_deny")
         if read_deny and sandbox:
@@ -591,11 +698,29 @@ class CodexAdapter(TracedAdapter):
             self.limit_refusals = 0
             #: Decisions saved that a fault outside the model would have cost.
             self.recovered = {"turn_reopened": 0}
+            if self.accepts_audio:
+                self.recovered |= {"sound_refused": 0, "sound_shed": 0}
+            #: What the model was told since its last act, without the sound, to send it
+            #: again: the act's result with the frame, then refusals and other results.
+            self._newest: list[dict[str, Any]] = []
+            #: Seconds of sound that the conversation holds, also if it was refused.
+            self._sound_s = 0.0
+            self._tail = hearing.Tail()
+            self._shed = True  # until Codex refuses it (_shed_sound)
+            self._counts_anew = False
             #: Every change of the model that Codex reported in this game.
             self.model_rerouted: list[dict[str, Any]] = []
             self._usage_total: dict[str, int] = {}
             self._usage_prev: dict[str, int] = {}
+            self._answered = False  # a model call of this game was answered
             self._samplings = 0  # token reports since the previous act
+            self._context = 0  # the input tokens of the newest one
+            self._asides = []
+            self._opened = 0
+            #: Which queue takes a message, once there is a second conversation: by its
+            #: thread, and by the range of its request ids (``ID_RANGE``).
+            self._queues: dict[str | int, queue.Queue[dict[str, Any] | None]] = {}
+            self._send_lock = threading.Lock()  # two conversations write
             self._limits_lock = threading.Lock()
             self._limits_read_id: int | None = None
             # Per limit id (a subscription can meter several limits): its first
@@ -655,14 +780,18 @@ class CodexAdapter(TracedAdapter):
 
     @property
     def notice(self) -> str | None:
-        """What to tell the player before a game that is paid by the token."""
-        if self.login != "api_key":
-            return None
-        return (
-            f"The Codex login in {self._login_home} is an API key: OpenAI bills your "
-            "account for every token of the game. To play on a ChatGPT plan, run "
-            "`codex login` first."
-        )
+        """What to tell the player before a game that is paid by the token, or whose
+        sound Codex would leave out."""
+        said = []
+        if self.login == "api_key":
+            said.append(
+                f"The Codex login in {self._login_home} is an API key: OpenAI bills your "
+                "account for every token of the game. To play on a ChatGPT plan, run "
+                "`codex login` first."
+            )
+        if self._why_files:
+            said.append(self._why_files.format(self.model))
+        return " ".join(said) or None
 
     @property
     def no_sandbox(self) -> str | None:
@@ -779,6 +908,36 @@ class CodexAdapter(TracedAdapter):
                 self._program_env(),
                 self.workdir,
             )
+        if self.accepts_audio and not (passes := self._passes_sound()):
+            self.accepts_audio = False
+            self._why_files = DEAF_CODEX if passes is False else NO_MODEL_LIST
+            self.recovered = {"turn_reopened": 0}
+
+    def _passes_sound(self) -> bool | None:
+        """Whether this Codex says that the model takes sound; None when it gave no list.
+        When its list does not name sound, it leaves the sound out of the call without a
+        word. The list belongs to the version: with one login, 0.177.3 names sound for a
+        model and 0.172.0 does not."""
+        with self._gate.starting():
+            proc = self._spawn()
+        # In a thread of its own: npm's ``codex`` starts the program as its child, which
+        # can outlive it and hold the pipe open.
+        answers: queue.Queue[list[Any] | None] = queue.Queue()
+        threading.Thread(
+            target=lambda: answers.put(_model_list(proc)), daemon=True
+        ).start()
+        try:
+            models = answers.get(timeout=MODEL_LIST_S)
+        except queue.Empty:
+            models = None
+        finally:
+            stop_program(proc)
+        if models is None:
+            return None
+        return any(
+            m.get("model") == self.model and "audio" in m.get("inputModalities", ())
+            for m in models
+        )
 
     def _profile_options(self) -> list[str]:
         """The options that put Codex's commands under the permission profile."""
@@ -803,9 +962,13 @@ class CodexAdapter(TracedAdapter):
     def argv(self) -> list[str]:
         """The app server's command line, inside the sandbox when it is on."""
         cmd = [self._codex, "app-server"]
+        for feat in FEATURES_OFF_BY_KEY:
+            cmd += ["-c", f"features.{feat}=false"]
         for feat in self.features_off:
             cmd += ["--disable", feat]
         cmd += [
+            "-c",
+            NO_AGENTS,
             "-c",
             f'web_search="{"live" if self._web_search else "disabled"}"',
             "-c",
@@ -878,14 +1041,7 @@ class CodexAdapter(TracedAdapter):
     def _start(self) -> None:
         with self._gate.starting():
             self._start_program()
-        self._call(
-            "initialize",
-            {
-                "clientInfo": {"name": "aubg", "version": "1"},
-                "capabilities": {"experimentalApi": True},
-            },
-            timeout=60,
-        )
+        self._call(*INITIALIZE, timeout=60)
         self._send({"method": "initialized"})
         # Not waited for: the reader thread takes the answer when it comes, and
         # a server that does not answer (an API-key login) changes nothing.
@@ -894,10 +1050,15 @@ class CodexAdapter(TracedAdapter):
         self._send({"id": self._limits_read_id, "method": RATE_LIMITS_READ})
 
     def _start_program(self) -> None:
+        self._proc = self._spawn()
+        self._reader_thread = threading.Thread(target=self._read, daemon=True)
+        self._reader_thread.start()
+
+    def _spawn(self) -> subprocess.Popen[str]:
         self._skill_root.mkdir(parents=True, exist_ok=True)
         env = self._program_env()
         try:
-            self._proc = popen(
+            return popen(
                 self.argv(),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -914,14 +1075,14 @@ class CodexAdapter(TracedAdapter):
             raise AdapterError(
                 f"cannot start codex app-server ({self._codex}): {exc}"
             ) from exc
-        self._reader_thread = threading.Thread(target=self._read, daemon=True)
-        self._reader_thread.start()
 
     def _read(self) -> None:
         try:
             self._read_messages()
         finally:  # a turn never waits for a reader that is gone
-            self._inbox.put(None)
+            queues = [self._inbox, *list(self._queues.values())]
+            for inbox in {id(q): q for q in queues}.values():
+                inbox.put(None)
 
     def _read_messages(self) -> None:
         assert self._proc is not None and self._proc.stdout is not None
@@ -956,8 +1117,28 @@ class CodexAdapter(TracedAdapter):
                 self._trace("<", msg)
             if msg.get("method") == MODEL_REROUTED:
                 self.model_rerouted.append(_rerouted(msg.get("params"), self.model))
-            self._inbox.put(msg)
+            self._queue_of(msg).put(msg)
             self.agent_trace.observe(msg)
+
+    def _queue_of(self, msg: dict[str, Any]) -> queue.Queue[dict[str, Any] | None]:
+        """The queue of the conversation a message belongs to: the only one there is, or
+        the one of its thread or of the request it answers. What names neither (the
+        account, the settings) goes to the conversation that plays."""
+        if not self._queues:
+            return self._inbox
+        key: Any = None
+        if "method" in msg:
+            params = msg.get("params")
+            if isinstance(params, dict):
+                key = params.get("threadId") or (params.get("thread") or {}).get("id")
+        elif isinstance(msg.get("id"), int):
+            key = msg["id"] // ID_RANGE
+        found = self._queues.get(key, self._inbox)
+        result = msg.get("result")
+        if isinstance(result, dict) and isinstance(result.get("thread"), dict):
+            # A thread that starts: its first message can come right behind this one.
+            self._queues[str(result["thread"].get("id"))] = found
+        return found
 
     def _note_limits(self, snaps: dict[str, dict[str, Any]], *, start: bool) -> None:
         """Merge rate-limit snapshots, each into its own limit. Updates are
@@ -1032,8 +1213,9 @@ class CodexAdapter(TracedAdapter):
             )
         self._trace(">", msg)
         try:
-            self._proc.stdin.write(json.dumps(msg) + "\n")
-            self._proc.stdin.flush()
+            with self._send_lock:
+                self._proc.stdin.write(json.dumps(msg) + "\n")
+                self._proc.stdin.flush()
         except (BrokenPipeError, ValueError) as exc:
             raise self._exited() from exc
 
@@ -1058,22 +1240,28 @@ class CodexAdapter(TracedAdapter):
                 self._inbox.queue.appendleft(m)
 
     def _get(self, deadline: float) -> dict[str, Any]:
-        left = deadline - time.monotonic()
-        if left <= 0:
-            raise TimeoutError
-        try:
-            msg = agent_cli.next_message(self._inbox, left)
-        except queue.Empty as exc:
-            raise TimeoutError from exc
-        if msg is None:
-            self._inbox.put(None)  # every later read fails the same way
-            raise self._exited()
-        return msg
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError
+            try:
+                msg = agent_cli.next_message(self._inbox, left)
+            except queue.Empty as exc:
+                raise TimeoutError from exc
+            if msg is None:
+                self._inbox.put(None)  # every later read fails the same way
+                raise self._exited()
+            if msg.get("method") != RAW_ITEM:
+                return msg
+            told = msg["params"]
+            self._tail.add(told["turnId"], told["item"])
 
     def _exited(self) -> AdapterFatal:
         """The app-server's exit ends the game: this adapter never starts it
         again in a game, so every later turn could only fail (harness 10: both
         tracks end the game as failed on :class:`AdapterFatal`)."""
+        if self._cut_off:
+            return AdapterFatal("the game ended")
         code: int | None = None
         if self._proc is not None:
             try:
@@ -1107,6 +1295,9 @@ class CodexAdapter(TracedAdapter):
         )
         if SKILL_NAME not in json.dumps(listed):
             raise AdapterFatal(f"codex does not list the {SKILL_NAME} skill")
+        self._open_thread(inp)
+
+    def _open_thread(self, inp: ConverseInput) -> None:
         tools = [
             {
                 "type": "function",
@@ -1123,6 +1314,9 @@ class CodexAdapter(TracedAdapter):
             "cwd": str(self.workdir),
             "ephemeral": True,
         }
+        if self.accepts_audio:  # for _shed_sound; its files go into the game's home
+            params |= {"ephemeral": False, "historyMode": "paginated"}
+            params["experimentalRawEvents"] = True
         if not self._uses_profile:
             # Commands write only in the work folder and have no network; under
             # read_deny the permission profile says the same (see argv()), and
@@ -1140,6 +1334,7 @@ class CodexAdapter(TracedAdapter):
                     f"(active: {active!r}); the game does not start"
                 )
         self._thread_id = res["thread"]["id"]
+        self._tail = hearing.Tail()
 
     def _user_input(self, turns: list[UserTurn]) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
@@ -1153,47 +1348,107 @@ class CodexAdapter(TracedAdapter):
             for img in t.images:
                 items.append({"type": "text", "text": img.label})
                 items.append({"type": "image", "url": _data_url(img)})
+            items += self._sound(t.audio_wav)
         return items
+
+    def _sound(self, wav: bytes | None) -> list[dict[str, Any]]:
+        """An act's sound for a model that hears: one recording for each ear."""
+        if wav is None or not self.accepts_audio:
+            return []
+        items: list[dict[str, Any]] = []
+        for words, recording in hearing.ears(wav):
+            items.append({"type": "text", "text": words})
+            items.append({"type": "audio", "url": hearing.data_url(recording)})
+        if items:
+            self._sound_s += hearing.seconds(wav)
+        return items
+
+    def _give(self, method: str, params: dict[str, Any], timeout: float) -> Any:
+        """A message for the model. When Codex itself does not take its sound (too much
+        of it, a format it does not know), the same message without it."""
+        items = params["input"]
+        try:
+            return self._call(method, params, timeout=timeout)
+        except AdapterError as err:
+            silent = _no_sound(items)
+            if silent == items or not hearing.refused({"message": str(err)}):
+                raise
+            self._stop_sound()
+            items[:] = silent
+        return self._call(method, params, timeout=timeout)
+
+    def _stop_sound(self) -> None:
+        """From here on the game has its sound as files, as with a model that does not
+        hear."""
+        self.accepts_audio = False
+        self.recovered["sound_refused"] += 1
+
+    def _shown(self, r: ToolResult) -> list[dict[str, Any]]:
+        """A result as a message: its text, its images and the act's sound."""
+        lead = "Images for the" if r.images else "The"
+        items: list[dict[str, Any]] = [
+            {"type": "text", "text": f"{lead} {r.name} result: {r.text}"}
+        ]
+        for img in r.images:
+            items.append({"type": "text", "text": img.label})
+            items.append({"type": "image", "url": _data_url(img)})
+        return items + self._sound(r.audio_wav)
 
     def _answer(self, results: ToolResultsTurn) -> list[dict[str, Any]]:
         """Answer the open tool call. Its images go into the running turn as user
-        input first (``turn/steer``), and the tool output says so. When Codex has
-        ended the turn meanwhile, nothing waits for the answer: the same input is
-        returned, and a new turn starts with it."""
+        input first (``turn/steer``), and the tool output says so. A refusal goes
+        there too, without images: a GPT model calls the tool in a script, and one
+        that does not print the answer would hide it. It waits ``REFUSAL_S`` at most;
+        then the call is answered without it. When Codex has ended the turn
+        meanwhile, nothing waits for the answer: the same input is returned, and a
+        new turn starts with it."""
         req = self._pending
         assert req is not None
         call_id = req["params"]["callId"]
         found = [r for r in results.results if r.call_id == call_id] or results.results
         r = found[0]
+        self._tail.acted()
         text = r.text
+        told = [] if r.name == "act" and not r.is_error else self._newest
+        self._newest = [
+            *told,
+            {"type": "text", "text": f"The {r.name} result: {text}"},
+        ]
         if not r.images and self._turn_has_ended():
             self._pending = None
             self._read_off_ended_turn()
             return [{"type": "text", "text": f"The {r.name} result: {r.text}"}]
-        if r.images and self._turn_id:
-            steer: list[dict[str, Any]] = [
-                {"type": "text", "text": f"Images for the {r.name} result: {r.text}"}
-            ]
-            for img in r.images:
-                steer.append({"type": "text", "text": img.label})
-                steer.append({"type": "image", "url": _data_url(img)})
+        if (r.images or r.is_error) and self._turn_id:
+            steer = self._shown(r)
+            # Codex can report the message before it answers.
+            if self.accepts_audio or self._sound_s:
+                self._tail.sent(steer[0]["text"], r)
             try:
-                self._call(
+                self._give(
                     "turn/steer",
                     {
                         "threadId": self._thread_id,
                         "expectedTurnId": self._turn_id,
                         "input": steer,
                     },
-                    timeout=60,
+                    timeout=60 if r.images else REFUSAL_S,
                 )
             except AdapterError as err:
-                if isinstance(err, AdapterFatal) or NO_TURN not in str(err):
+                self._tail.not_sent(steer[0]["text"])
+                if isinstance(err, AdapterFatal):
                     raise
-                self._pending = None
-                self._read_off_ended_turn()
-                return steer
-            text += " (Its images follow as a user message.)"
+                ended = not r.images and self._turn_has_ended()
+                if ended or NO_TURN in str(err):
+                    self._pending = None
+                    self._read_off_ended_turn()
+                    return steer
+                if r.images:
+                    raise
+                # A refusal is whole in the tool output: the call goes on.
+            else:
+                self._newest = told + _no_sound(steer)
+                what = "Its images follow" if r.images else "This text follows"
+                text += f" ({what} as a user message.)"
         self._send(
             {
                 "id": req["id"],
@@ -1268,6 +1523,55 @@ class CodexAdapter(TracedAdapter):
     def decide(self, inp: DecisionInput) -> Decision:
         raise AdapterError("the codex adapter plays the zero-shot harness only")
 
+    def read_rules(self, inp: ConverseInput) -> dict[str, Any] | None:
+        """Before the first frame: start Codex and give it the rules (a turn of
+        their own), so that the first decision needs only the frame. Returns that
+        turn's tokens and answer; the tokens are counted with the first act."""
+        deadline = time.monotonic() + inp.timeout_s
+        if self._proc is None:
+            self._start()
+        if self._thread_id is None:
+            self._start_thread(inp)
+        if self._skill_sent:
+            return None
+        before = dict(self._usage_prev)
+        samplings = 0
+        own: dict[str, Any] = {"calls": 0, "answer": "", "tools_refused": []}
+        try:
+            self._start_turn([UserTurn(RULES_ONLY)], [])
+            while True:
+                turn = self._until_call_or_end(max(deadline - time.monotonic(), 0.0))
+                samplings += (turn.usage.calls or 0) if turn.usage else 0
+                if turn.usage is not None:
+                    own["calls"] = samplings
+                    for key in (
+                        "input_tokens",
+                        "cached_input_tokens",
+                        "output_tokens",
+                        "reasoning_tokens",
+                    ):
+                        own[key] = own.get(key, 0) + (getattr(turn.usage, key) or 0)
+                own["answer"] = "\n".join(
+                    t for t in (own["answer"], turn.assistant.text) if t
+                )
+                own["tools_refused"] += [c.name for c in turn.assistant.tool_calls]
+                if self._turn_id is None:
+                    return own
+                refused = [
+                    ToolResult(c.id, c.name, NO_FRAME_YET, is_error=True)
+                    for c in turn.assistant.tool_calls
+                ]
+                if self._answer(ToolResultsTurn(refused)):
+                    return own  # the turn had ended meanwhile
+        except AdapterFatal:
+            raise
+        except AdapterError:
+            self._skill_sent = False  # the first decision brings the rules again
+            raise
+        finally:
+            self._usage_prev = before
+            self._samplings += samplings
+
     def converse(self, inp: ConverseInput) -> ModelTurn:
         if self._proc is None:
             self._start()
@@ -1278,38 +1582,56 @@ class CodexAdapter(TracedAdapter):
         results = [t for t in new if isinstance(t, ToolResultsTurn)]
         users = [t for t in new if isinstance(t, UserTurn)]
         unread: list[dict[str, Any]] = []
+        shed: list[ToolResult] = []
         if self._pending is not None and results:
-            unread = self._answer(results[-1])
+            shed = self._shed_sound(results[-1], inp)
+            again = [item for r in shed for item in self._shown(r)]
+            unread = again or self._answer(results[-1])
         if users or unread:
             if self._turn_id is not None:
                 self._interrupt()  # the harness moved on (a missed decision)
-            params: dict[str, Any] = {
-                "threadId": self._thread_id,
-                "input": unread + self._user_input(users),
-                "summary": self._summary,
-            }
-            if self._effort:
-                params["effort"] = self._effort
-            try:
-                res = self._call("turn/start", params, timeout=60)
-                turn = res.get("turn") if isinstance(res, dict) else None
-                turn_id = turn.get("id") if isinstance(turn, dict) else None
-                if not isinstance(turn_id, str) or not turn_id:
-                    # No turn to wait on: not an acknowledgement.
-                    raise AdapterError("codex turn/start answered without a turn id")
-                self._turn_id = turn_id
-            except BaseException:
-                self._turn_start_refused = True
-                raise
-            self._turns_acknowledged += 1
-            self.recovered["turn_reopened"] += bool(unread)
-            if "effort" in params:
-                self._accepted_efforts[params["effort"]] += 1
+            self._start_turn(users, unread)
+            self.recovered["turn_reopened"] += bool(unread) and not shed
         if self._turn_id is None:
             raise AdapterError("no open turn and no new message")
-        return self._until_call_or_end(inp.timeout_s)
+        return self._until_call_or_end(inp.timeout_s, inp)
 
-    def _until_call_or_end(self, timeout_s: float) -> ModelTurn:
+    def _start_turn(self, users: list[UserTurn], first: list[dict[str, Any]]) -> None:
+        params: dict[str, Any] = {
+            "threadId": self._thread_id,
+            "input": first + self._user_input(users),
+            "summary": self._summary,
+        }
+        if self._effort:
+            params["effort"] = self._effort
+        try:
+            res = self._give("turn/start", params, timeout=60)
+            turn = res.get("turn") if isinstance(res, dict) else None
+            turn_id = turn.get("id") if isinstance(turn, dict) else None
+            if not isinstance(turn_id, str) or not turn_id:
+                # No turn to wait on: not an acknowledgement.
+                raise AdapterError("codex turn/start answered without a turn id")
+            self._turn_id = turn_id
+            self._tail.turns.append(turn_id)
+        except BaseException:
+            self._turn_start_refused = True
+            raise
+        self._newest = [i for i in _no_sound(params["input"]) if i["type"] != "skill"]
+        self._turns_acknowledged += 1
+        if "effort" in params:
+            self._accepted_efforts[params["effort"]] += 1
+
+    def _refuse_request(self, msg: dict[str, Any]) -> None:
+        self._send(
+            {
+                "id": msg["id"],
+                "error": {"code": -32601, "message": "not supported"},
+            }
+        )
+
+    def _until_call_or_end(
+        self, timeout_s: float, inp: ConverseInput | None = None
+    ) -> ModelTurn:
         t0 = time.monotonic()
         deadline = t0 + timeout_s * self._timeout_scale
         thoughts: list[str] = []
@@ -1333,13 +1655,8 @@ class CodexAdapter(TracedAdapter):
                     if not isinstance(args, dict):
                         call.error = "arguments must be an object"
                     return self._turn([call], texts, thoughts, t0, reasoning_kind)
-                if "id" in msg and method:  # another server request: refuse it
-                    self._send(
-                        {
-                            "id": msg["id"],
-                            "error": {"code": -32601, "message": "not supported"},
-                        }
-                    )
+                if "id" in msg and method:  # another server request
+                    self._refuse_request(msg)
                     continue
                 if method == "item/completed":
                     item = params.get("item") or {}
@@ -1351,11 +1668,10 @@ class CodexAdapter(TracedAdapter):
                             reasoning_kind = ReasoningKind.raw
                     elif item.get("type") == "agentMessage" and item.get("text"):
                         texts.append(item["text"])
-                elif method == "thread/tokenUsage/updated":
-                    self._usage_total = (params.get("tokenUsage") or {}).get(
-                        "total"
-                    ) or {}
-                    self._samplings += 1
+                    elif item.get("type") == "contextCompaction":
+                        self._tail.summed = True
+                elif method == TOKEN_REPORT:
+                    self._note_tokens(params)
                 elif method == "error":
                     # Codex retries most of these by itself, so a turn that
                     # runs out of time has only this to say why.
@@ -1373,7 +1689,10 @@ class CodexAdapter(TracedAdapter):
                         if limited is not None:
                             raise limited
                         err = turn.get("error") or {}
-                        if not self._usage_total and _first_refused(err):
+                        if self._sound_s and inp and hearing.refused(err):
+                            self._without_sound(inp)
+                            continue
+                        if not self._answered and _first_refused(err):
                             raise refused_at_first(
                                 "codex", self.model, str(err.get("message"))[:400]
                             )
@@ -1391,6 +1710,112 @@ class CodexAdapter(TracedAdapter):
             if self._turn_error:
                 late += f"; Codex's last error: {self._turn_error}"
             raise call_missed(late, timed_out=not self._turn_error) from exc
+
+    def _shed_sound(
+        self, results: ToolResultsTurn, inp: ConverseInput
+    ) -> list[ToolResult]:
+        """Once the conversation holds much sound (:data:`hearing.SHED_AT_S`), take the
+        recordings out and leave everything else: the turns since the last time are taken
+        back and put in again without them; what came before stays in the provider's
+        cache. Codex's own summary leaves the recordings out too, but a turn that holds
+        one cannot be taken back: there only a new turn starts. Returns the results that
+        a new turn has to start with, or none: nothing has changed. A model that does
+        not hear has no seconds of sound."""
+        req, r = self._pending, results.results[-1]
+        summed = self._tail.summed and self._sound_s > 0
+        if (
+            not (summed or self._sound_s >= hearing.SHED_AT_S)
+            or not (self._shed and r.name == "act" and r.images)
+            or not (req and req["params"]["callId"] == r.call_id and self._tail.turns)
+        ):
+            return []
+        items = self._tail.silent(f"{r.text} (Its images follow as a user message.)")
+        if items is None:
+            return []
+        thread = {"threadId": self._thread_id}
+        end = {**thread, "turnId": self._turn_id}
+        back = {**thread, "beforeTurnId": self._tail.turns[0]}
+        try:
+            self._call("turn/interrupt", end, timeout=30)
+        except AdapterFatal:
+            raise
+        except AdapterError:
+            return []  # the turn is over: its next one can be taken back
+        self._pending = None
+        show = [*self._tail.unread, r]
+        self._read_off_ended_turn()
+        self._note_waiting_tokens()  # before the totals go back with the turns
+        try:
+            if not summed:
+                self._call("thread/revert", back, timeout=30)
+        except AdapterFatal:
+            raise
+        except AdapterError:
+            self._shed = False  # the game goes on with its recordings
+            return show
+        self._tail, self._sound_s = hearing.Tail(), 0.0
+        if summed:
+            return show
+        self._counts_anew = True
+        try:
+            self._call("thread/inject_items", {**thread, "items": items}, timeout=60)
+        except AdapterFatal:
+            raise
+        except AdapterError:
+            self._shed = self._skill_sent = False  # the rules went back too
+            self._begin_again(inp)
+        else:
+            self.recovered["sound_shed"] += 1
+        return show
+
+    def _begin_again(self, inp: ConverseInput) -> None:
+        """A new conversation in the place of this one; its first turn brings the rules."""
+        self._open_thread(inp)
+        # The new conversation counts from 0; what no act has carried stays owed.
+        self._usage_prev = {k: -self._owed(k) for k in self._usage_total}
+        self._usage_total = {}
+        self._counts_anew = False
+        self._turn_error = None
+        self._sound_s = 0.0
+        self._skill_sent = False
+
+    def _without_sound(self, inp: ConverseInput) -> None:
+        """The provider refused a call because of the sound in the conversation. Codex
+        0.177.3 keeps a refused recording, so it would send it again with every later
+        call: a new conversation starts, with the rules and what the model was told since
+        its last act, without the sound. If that fails too, the decision is missed and the next one tries."""
+        self._begin_again(inp)
+        self._stop_sound()
+        try:
+            self._start_turn([], self._user_input([]) + self._newest)
+        except AdapterError:
+            self._skill_sent = False  # the rules may not have arrived
+            raise
+
+    def _note_tokens(self, params: dict[str, Any]) -> None:
+        """One model call's token report: the thread's running totals."""
+        report = params.get("tokenUsage") or {}
+        before = int(self._usage_total.get("inputTokens") or 0)
+        if self._counts_anew:  # the totals went back with the turns (_shed_sound)
+            self._counts_anew = False
+            total, last = report.get("total") or {}, report.get("last") or {}
+            self._usage_prev = {
+                k: int(n or 0) - int(last.get(k) or 0) - self._owed(k)
+                for k, n in total.items()
+            }
+        self._usage_total = report.get("total") or {}
+        self._answered = True
+        self._samplings += 1
+        newest = (report.get("last") or {}).get("inputTokens")
+        if newest is None:
+            newest = int(self._usage_total.get("inputTokens") or 0) - before
+        self._context = int(newest)
+
+    def _owed(self, key: str) -> int:
+        """Tokens that Codex has reported and no act has carried yet."""
+        return int(self._usage_total.get(key) or 0) - int(
+            self._usage_prev.get(key) or 0
+        )
 
     def _sign_in_again(self, err: dict[str, Any]) -> str:
         """What to do when Codex's login stops working in the middle of a game: the
@@ -1425,35 +1850,166 @@ class CodexAdapter(TracedAdapter):
         t0: float,
         reasoning_kind: ReasoningKind,
     ) -> ModelTurn:
-        # Each act carries the samplings Codex finished since the previous act
-        # (its running totals, differenced): every sampling counts once.
+        return ModelTurn(
+            assistant=AssistantTurn("\n".join(texts), calls, raw=None),
+            reasoning="\n\n".join(thoughts) or None,
+            reasoning_kind=reasoning_kind,
+            usage=self._take_usage(round(time.monotonic() - t0, 3)),
+        )
+
+    def unreported_usage(self) -> Usage | None:
+        """For the game's end: the samplings that Codex has reported since the last act.
+        Nothing more is asked of it, and its other messages stay where they are."""
+        self._note_waiting_tokens()
+        return self._take_usage(None) if self._samplings else None
+
+    def _note_waiting_tokens(self) -> None:
+        with self._inbox.mutex:
+            waiting = list(self._inbox.queue)
+            self._inbox.queue.clear()
+            for msg in waiting:
+                if msg is not None and msg.get("method") == TOKEN_REPORT:
+                    self._note_tokens(msg.get("params") or {})
+                else:
+                    self._inbox.queue.append(msg)
+
+    def _take_usage(self, wall_s: float | None) -> Usage:
+        """What no act has carried yet. Each act carries the samplings Codex finished
+        since the previous act (its running totals, differenced): each counts once."""
         tot, prev = self._usage_total, self._usage_prev
         keys = (
             "inputTokens",
             "cachedInputTokens",
+            "cacheWriteInputTokens",
             "outputTokens",
             "reasoningOutputTokens",
         )
         delta = {k: max(0, int(tot.get(k) or 0) - int(prev.get(k) or 0)) for k in keys}
         self._usage_prev = dict(tot)
         samplings, self._samplings = self._samplings, 0
-        usage = Usage(
+        # Codex fills in 0 where it has no count, and one that does not fit into the
+        # input would take the price from the whole act.
+        written = delta["cacheWriteInputTokens"]
+        fits = delta["cachedInputTokens"] + written <= delta["inputTokens"]
+        return Usage(
             provider=self.provider,
             model=self.model,
             calls=samplings,
             input_tokens=delta["inputTokens"],
             cached_input_tokens=delta["cachedInputTokens"],
+            cache_write_input_tokens=written if written and fits else None,
             output_tokens=delta["outputTokens"],
             reasoning_tokens=delta["reasoningOutputTokens"],
-            model_wall_s=round(time.monotonic() - t0, 3),
+            model_wall_s=wall_s,
             billing="api" if self.login == "api_key" else "subscription",
         )
-        return ModelTurn(
-            assistant=AssistantTurn("\n".join(texts), calls, raw=None),
-            reasoning="\n\n".join(thoughts) or None,
-            reasoning_kind=reasoning_kind,
-            usage=usage,
-        )
+
+    # ------------------------------------------- a second conversation (aside.py)
+
+    @property
+    def context_tokens(self) -> int:
+        return self._context
+
+    @property
+    def context_weight(self) -> int:
+        return self._context + round(self._sound_s * hearing.SECOND_AS_TOKENS)
+
+    def _second(self) -> Self:
+        """A second thread of the same app server."""
+        if self._thread_id is None or not self._still_there():
+            raise AdapterError("Codex does not play yet")
+        if not self._queues:  # the game's first conversation
+            self._queues = {0: self._inbox, self._thread_id: self._inbox}
+        self._opened += 1
+        agent = self._copy()
+        agent._trace = self._trace  # type: ignore[method-assign]  # one log, one state
+        agent._inbox = queue.Queue()
+        agent._next_id = self._opened * ID_RANGE
+        self._queues[self._opened] = agent._inbox
+        agent._thread_id = agent._turn_id = agent._pending = agent._turn_error = None
+        agent._seen = agent._samplings = agent._context = 0
+        agent._newest, agent._sound_s = [], 0.0
+        agent._tail, agent._counts_anew = hearing.Tail(), False
+        agent._skill_sent = False
+        agent._usage_total, agent._usage_prev = {}, {}
+        agent._turns_acknowledged, agent._accepted_efforts = 0, Counter()
+        agent.recovered = dict.fromkeys(self.recovered, 0)
+        return agent
+
+    def _get_ready(self, inp: ConverseInput) -> None:
+        deadline = time.monotonic() + inp.timeout_s * self._timeout_scale
+        self._open_thread(inp)
+        self._start_turn([t for t in inp.turns if isinstance(t, UserTurn)], [])
+        refused = 0
+        try:
+            while True:
+                msg = self._get(deadline)
+                method, params = msg.get("method"), msg.get("params") or {}
+                if method == "item/tool/call" and "id" in msg:
+                    refused += 1
+                    if refused > MOST_REFUSED:
+                        raise AdapterError("it kept calling tools instead of answering")
+                    content = [{"type": "inputText", "text": NOT_PLAYING}]
+                    answer = {"contentItems": content, "success": False}
+                    self._send({"id": msg["id"], "result": answer})
+                elif method and "id" in msg:
+                    self._refuse_request(msg)
+                elif method == TOKEN_REPORT:
+                    self._note_tokens(params)
+                elif method == "error":
+                    self.limit_refusals += _limit_refused(params.get("error"))
+                elif method == "turn/completed":
+                    self._turn_id = None
+                    turn = params.get("turn") or {}
+                    if turn.get("status") == "failed":
+                        err = turn.get("error") or {}
+                        self.limit_refusals += _limit_refused(err)
+                        raise AdapterError(f"codex turn failed: {err.get('message')}")
+                    return
+        except TimeoutError as exc:
+            raise call_missed("it did not answer in time", timed_out=True) from exc
+
+    def _still_there(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def _cut(self) -> None:
+        self._cut_off = True
+        self._inbox.put(None)
+
+    def _leave(self) -> None:
+        asked = self._turn_id is not None and self._pending is None
+        counted = self._samplings
+        try:
+            if self._thread_id and self._turn_id:
+                deadline = time.monotonic() + LAST_WORD_S * self._timeout_scale
+                stop = {"threadId": self._thread_id, "turnId": self._turn_id}
+                self._call("turn/interrupt", stop, timeout=LAST_WORD_S)
+                while True:
+                    msg = self._get(deadline)
+                    if msg.get("method") == "thread/tokenUsage/updated":
+                        self._note_tokens(msg.get("params") or {})
+                    elif msg.get("method") == "turn/completed":
+                        break
+        except (AdapterError, TimeoutError):
+            pass
+        self._turn_id = self._pending = None
+        with self._inbox.mutex:
+            left = [m for m in self._inbox.queue if m is not None]
+            self._inbox.queue.clear()
+        for msg in left:
+            if msg.get("method") == "thread/tokenUsage/updated":
+                self._note_tokens(msg.get("params") or {})
+        if asked and self._samplings == counted:
+            call_not_counted(self)  # cut off before its token report
+
+    def _own_usage(self) -> Usage | None:
+        # No wall time: the player waited for none of these calls.
+        usage = self._take_usage(0.0)
+        return usage if usage.calls else None
+
+    def _add_up(self, agent: Any) -> None:
+        self._turns_acknowledged += agent._turns_acknowledged
+        self._accepted_efforts += agent._accepted_efforts
 
     def close(self) -> None:
         """Stop the app server, copy a refreshed login back (only when the main
@@ -1464,6 +2020,7 @@ class CodexAdapter(TracedAdapter):
         if self._proc is not None:
             stop_program(self._proc)
             self._proc = None
+        self._stop_asides()  # their program has ended with it
         game_login = self._home / LOGIN_FILE
         main_login = self._login_home / LOGIN_FILE
         if self._login_writeback and _refreshed(
@@ -1491,6 +2048,9 @@ class CodexAdapter(TracedAdapter):
             self._lock.close()  # releases the user's Codex game lock
             self._lock = None
 
+
+#: The request ids of a second conversation start at a multiple of this.
+ID_RANGE = 1_000_000
 
 #: Codex's own error codes for an account whose allowance is used up. A short rate
 #: limit (``rateLimitExceeded``) or an overloaded server is not one: it passes.
@@ -1533,20 +2093,11 @@ def _first_refused(err: dict[str, Any]) -> bool:
 
 
 def _rerouted(params: Any, asked: str) -> dict[str, Any]:
-    """One ``model/rerouted`` notice for the game's record: when, the model asked for,
-    the model given and Codex's reason; None for what the notice does not say."""
+    """One ``model/rerouted`` notice for the game's record (:func:`rerouted`)."""
     said = params if isinstance(params, dict) else {}
-
-    def word(key: str) -> str | None:
-        value = said.get(key)
-        return value[:100] if isinstance(value, str) and value else None
-
-    return {
-        "t_utc": datetime.now(UTC).isoformat(timespec="seconds"),
-        "asked": word("fromModel") or asked,
-        "given": word("toModel"),
-        "reason": word("reason"),
-    }
+    return rerouted(
+        said.get("fromModel") or asked, said.get("toModel"), said.get("reason")
+    )
 
 
 def _limit_refused(err: Any) -> bool:

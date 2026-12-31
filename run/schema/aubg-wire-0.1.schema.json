@@ -422,7 +422,7 @@
           "type": "string"
         },
         "name": {
-          "description": "Your public leaderboard nickname, such as team-aubg. Shown publicly. Do not enter personal information (such as your real name, email or phone number).",
+          "description": "Your public leaderboard nickname: choose one of your own. Shown publicly. Do not enter personal information (such as your real name, email or phone number).",
           "pattern": "^[A-Za-z0-9._-]{1,40}$",
           "title": "Name",
           "type": "string"

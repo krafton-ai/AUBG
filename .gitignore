@@ -1,0 +1,7 @@
+# What a game leaves on your computer: never commit it
+aubg-runs/
+
+# Python
+.venv/
+__pycache__/
+*.egg-info/

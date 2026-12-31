@@ -45,6 +45,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from aubg import __version__
 from aubg.api import AubgError
 from aubg.network import env_setting
 from aubg.progress import report
@@ -85,10 +86,26 @@ def runs_root(root: str | Path | None = None) -> Path:
     return Path(env_setting("AUBG_RUNS_DIR") or DEFAULT_ROOT)
 
 
+def _shown_whole(text: str) -> bool:
+    """Whether stderr, where the commands are printed, can show every sign of *text*."""
+    try:
+        text.encode(getattr(sys.stderr, "encoding", None) or "utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def folder_option(root: str | Path | None) -> str:
     """``--runs-dir`` with the whole path of *root*, for a command that must find these
     files from any folder. Quoted for the shell of this system."""
     path = str(runs_root(root).absolute())
+    if os.name != "nt" and not _shown_whole(path):
+        # In ASCII, as the bytes the shell puts back together.
+        path = "".join(
+            chr(b) if 32 <= b < 127 and b not in b"\\'" else f"\\{b:03o}"
+            for b in os.fsencode(path)
+        )
+        return f"--runs-dir $'{path}'"
     quoted = subprocess.list2cmdline([path]) if os.name == "nt" else shlex.quote(path)
     return f"--runs-dir {quoted}"
 
@@ -449,25 +466,47 @@ def note_declared(
     *,
     harness: str | None = None,
     reasoning_budget: str | None = None,
+    style: str | None = None,
+    plays: str | None = None,
 ) -> None:
-    """Keep the model a start declared, for ``aubg result --all``, and with a
-    *harness* the names for :func:`declared_names`. A game keeps the names of its first
-    start: a later one that only comes back to it changes nothing on the server. The
-    game has started: a folder that cannot be written changes nothing."""
-    if not model or declared_model(RunStore(session_id, root)):
+    """Keep the model a start declared, for ``aubg result --all``, with a *harness* the
+    names for :func:`declared_names`, and from ``aubg play`` its ``--harness-style`` as
+    *style* and the harness's name and version as *plays*, for :func:`declared`.
+    A game keeps the names of its first start: a later one that only comes back to it
+    changes nothing on the server. The game has started: a folder that cannot be written
+    changes nothing."""
+    if not model or declared(RunStore(session_id, root), "model"):
         return
-    names = {"model": model, "harness": harness, "reasoning_budget": reasoning_budget}
+    names = {
+        "model": model,
+        "harness": harness,
+        "reasoning_budget": reasoning_budget,
+        "style": style,
+        "plays": plays,
+        "client": __version__ if plays else None,
+    }
     record = json.dumps({k: v for k, v in names.items() if v}) + "\n"
     with contextlib.suppress(OSError):
         RunStore(session_id, root).write_atomic(DECLARED, record.encode())
 
 
-def declared_model(run: RunStore) -> str | None:
+def declared(run: RunStore, key: str) -> str | None:
+    """What :func:`note_declared` kept as *key*; None when this folder does not say it:
+    an older client's game, or one started elsewhere."""
     try:
-        model = json.loads((run.dir / DECLARED).read_text("utf-8"))["model"]
+        value = json.loads((run.dir / DECLARED).read_text("utf-8"))[key]
     except (OSError, ValueError, KeyError, TypeError):
         return None
-    return model if isinstance(model, str) and model else None
+    return value if isinstance(value, str) and value else None
+
+
+def style_option(style: str | None) -> str:
+    """The option that names this ``--harness-style``; empty for the default one."""
+    return f"--harness-style {style}" if style not in (None, "zero-shot") else ""
+
+
+def declared_model(run: RunStore) -> str | None:
+    return declared(run, "model")
 
 
 def entry_name(name: str) -> str:

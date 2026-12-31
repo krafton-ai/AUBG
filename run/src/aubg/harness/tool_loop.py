@@ -18,7 +18,9 @@ contact sheet of the chunk just played, so the match is one conversation.
   the server ends it.
 * Every frame message and tool result says ``decision_seconds_left``.
 * Only the newest ``keep_image_messages`` image-bearing messages keep their
-  images; older ones are replaced by a short note, so long matches fit.
+  images; older ones are replaced by a short note, so long matches fit. For an
+  adapter with ``max_pictures`` this is done in one cut, once a call would hold
+  more images than that, and never in between.
 * An act's reasoning is the provider's reasoning summary of the decision's
   model turns and the ``reasoning`` argument, both when both exist, else
   whichever exists, else none (empty).
@@ -29,10 +31,17 @@ from __future__ import annotations
 import contextlib
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, TypeVar
 
-from aubg.act import ActValidationError, prepare_act, truncate_utf8
+from aubg.act import (
+    TRUNCATION_MARK,
+    ActValidationError,
+    prepare_act,
+    truncate_utf8,
+    utf8_len,
+)
 from aubg.adapters.base import (
     AdapterError,
     AdapterFatal,
@@ -45,10 +54,11 @@ from aubg.adapters.base import (
     ToolSpec,
     Turn,
     UserTurn,
+    count_images,
 )
 from aubg.api import FIRST_FRAME_WAIT_S, AubgError
 from aubg.harness import zero_shot as zs
-from aubg.harness.loop import RunSummary, SampleHarness
+from aubg.harness.loop import CONTEXT_FULL, RunSummary, SampleHarness
 from aubg.media import is_jpeg, model_image, read_picture
 from aubg.progress import (
     machine_start_words,
@@ -69,6 +79,7 @@ from aubg.wire.models import (
     ObservationNone,
     ReasoningKind,
     Rules,
+    SessionState,
     SessionView,
     StepInput,
     Usage,
@@ -84,6 +95,10 @@ class _Decision:
     rounds: int = 0
     refusals: int = 0
     usage: Usage | None = None
+    #: Each model call for this frame: its images and its own counts.
+    calls: list[dict[str, Any]] = field(default_factory=list)
+    #: Why images went before the adapter's most was reached: "size" or "context".
+    early_cuts: list[str] = field(default_factory=list)
     summaries: list[str] = field(default_factory=list)
     timing: ActTiming | None = None
 
@@ -101,16 +116,23 @@ class _Ended(Exception):
         self.drain = drain
 
 
-def trim_images(turns: list[Turn], keep: int) -> None:
+def _media_holders(turn: Turn) -> list[UserTurn | ToolResult]:
+    """The parts of a message that hold images or sound."""
+    parts: list[Any] = []
+    if isinstance(turn, UserTurn):
+        parts = [turn]
+    elif isinstance(turn, ToolResultsTurn):
+        parts = turn.results
+    return [p for p in parts if p.images or p.audio_wav]
+
+
+def trim_images(turns: list[Turn], keep: int) -> bool:
     """Keep the images (and sound) of the newest ``keep`` image-bearing
-    messages; older ones get a short note instead."""
+    messages; older ones get a short note instead. Whether any was taken out."""
     seen = 0
+    cut = False
     for turn in reversed(turns):
-        holders: list[Any] = []
-        if isinstance(turn, UserTurn) and (turn.images or turn.audio_wav):
-            holders = [turn]
-        elif isinstance(turn, ToolResultsTurn):
-            holders = [r for r in turn.results if r.images or r.audio_wav]
+        holders = _media_holders(turn)
         if not holders:
             continue
         seen += 1
@@ -119,7 +141,41 @@ def trim_images(turns: list[Turn], keep: int) -> None:
         for h in holders:
             h.images = []
             h.audio_wav = None
-            h.text = f"{h.text} {zs.IMAGES_REMOVED}"
+            text = h.text.removesuffix(f" {zs.SOME_IMAGES_REMOVED}")
+            h.text = f"{text} {zs.IMAGES_REMOVED}"
+            cut = True
+    return cut
+
+
+def _too_much(turns: list[Turn], most: int) -> bool:
+    """Whether one call would hold more than ``most`` images or too many bytes."""
+    holders = [h for turn in turns for h in _media_holders(turn)]
+    size = sum(len(i.data) for h in holders for i in h.images)
+    size += sum(len(h.audio_wav or b"") for h in holders)
+    return count_images(turns) > most or size > zs.CUT_MEDIA_BYTES
+
+
+def cut_images(turns: list[Turn], keep: int, most: int) -> bool:
+    """:func:`trim_images`, and where the newest ``keep`` messages alone still hold
+    too much, their oldest images too: never the newest image, nor the frame the
+    model decides on. Whether any was taken out."""
+    held = [turn for turn in turns if _media_holders(turn)]
+    cut = trim_images(turns, keep)
+    if emptied := [turn for turn in held if not _media_holders(turn)]:
+        emptied[-1].settled = True
+    holders = [h for turn in turns for h in _media_holders(turn)]
+    images = [i for h in holders for i in h.images]
+    frames = [i for i in images if i.label == zs.FRAME_LABEL]
+    kept = {id(i) for i in (*images[-1:], *frames[-1:])}
+    for h in holders:
+        for image in [i for i in h.images if id(i) not in kept]:
+            if not _too_much(turns, most):
+                return cut
+            h.images = [i for i in h.images if i is not image]
+            text = h.text.removesuffix(f" {zs.SOME_IMAGES_REMOVED}")
+            h.text = f"{text} {zs.SOME_IMAGES_REMOVED}"
+            cut = True
+    return cut
 
 
 def act_reasoning(
@@ -127,16 +183,21 @@ def act_reasoning(
 ) -> tuple[str, ReasoningKind | None]:
     """An act's reasoning: the provider's reasoning summaries of the decision's
     turns and the model's own ``reasoning`` argument, both when both exist
-    (summary first), so neither is lost."""
+    (summary first), so neither is lost. Where the two are over the size limit the
+    summary is cut, not the model's own words."""
+    limit = rules.reasoning_max_bytes
     summary = "\n\n".join(s.strip() for s in summaries if s and s.strip())
     own = call.arguments.get("reasoning")
-    own = own.strip() if isinstance(own, str) else ""
+    own = truncate_utf8(own.strip(), limit) if isinstance(own, str) else ""
+    if summary and own:
+        room = limit - utf8_len(own) - len("\n\n")
+        summary = truncate_utf8(summary, room) if room > len(TRUNCATION_MARK) else ""
     text = "\n\n".join(t for t in (summary, own) if t)
     if summary:
         kind: ReasoningKind | None = ReasoningKind.summary
     else:
         kind = ReasoningKind.self_report if own else None
-    return truncate_utf8(text, rules.reasoning_max_bytes), kind
+    return truncate_utf8(text, limit), kind
 
 
 FrameSource = TypeVar("FrameSource")
@@ -149,8 +210,10 @@ def frames_result(
     *,
     left: Callable[[], float] | None = None,
     describe: Callable[[FrameSource], str] | None = None,
+    resumed: bool = False,
 ) -> ToolResult:
-    """Read only requested steps of the last played act, in request order."""
+    """Read only requested steps of the last played act, in request order.
+    ``resumed``: this command took over a game another one may have played."""
 
     def refused(why: str) -> ToolResult:
         text = zs.frames_refused_text(why, left() if left else None)
@@ -164,7 +227,8 @@ def frames_result(
     ):
         return refused(f"steps is a list of 1 to {zs.MAX_FRAMES_PER_CALL} step numbers")
     if not available:
-        return refused(zs.NO_FRAMES["before_act" if available is None else "empty_act"])
+        first = "resumed" if resumed else "before_act"
+        return refused(zs.NO_FRAMES[first if available is None else "empty_act"])
     unknown = [s for s in steps if s not in available]
     if unknown:
         return refused(zs.frames_range_text(min(available), max(available), unknown))
@@ -215,6 +279,7 @@ class ZeroShotHarness(SampleHarness):
             send_sheet=self._sheet_on(),
             send_audio=self._audio_on(),
             keep_image_messages=self.cfg.keep_image_messages,
+            max_pictures=self._max_pictures(),
             decision_margin_s=self.cfg.decision_margin_s,
             max_refusals=self.cfg.max_refusals,
             frames_tool=self.cfg.step_frames == "all",
@@ -249,6 +314,8 @@ class ZeroShotHarness(SampleHarness):
         name = zs.sound_name(d.obs.step + 1, obs.step)
         path = folder.parent / name
         try:
+            # Not there yet when the model got the sound itself until now.
+            folder.mkdir(exist_ok=True)
             path.write_bytes(wav)
         except OSError as err:  # a full disk: this result names no sound
             with contextlib.suppress(OSError):
@@ -273,8 +340,11 @@ class ZeroShotHarness(SampleHarness):
         return self.cfg.send_sheet is True
 
     def _audio_on(self) -> bool:
-        """On unless turned off, for adapters whose provider takes sound."""
-        wanted = self.cfg.send_audio is not False
+        """For adapters whose provider takes sound: as asked for, else the adapter's
+        default."""
+        wanted = self.cfg.send_audio
+        if wanted is None:
+            wanted = getattr(self.adapter, "audio_by_default", True)
         return wanted and bool(getattr(self.adapter, "accepts_audio", False))
 
     # ------------------------------------------------------------- helpers
@@ -298,7 +368,13 @@ class ZeroShotHarness(SampleHarness):
             store.save_bytes("frames", url, data)
             return data
 
-        return frames_result(call, self._act_frames, read, left=lambda: self._left(d))
+        return frames_result(
+            call,
+            self._act_frames,
+            read,
+            left=lambda: self._left(d),
+            resumed=self.cfg.session_id is not None,
+        )
 
     def _sheet_image(self, store: RunStore, reply: ActReply) -> ImageInput | None:
         af = reply.act_frames
@@ -309,13 +385,57 @@ class ZeroShotHarness(SampleHarness):
         data, mime = model_image(sheet)
         return ImageInput(data, mime, zs.SHEET_LABEL)
 
-    def _trim_images(self, turns: list[Turn]) -> None:
-        trim_images(turns, self.cfg.keep_image_messages)
+    def _max_pictures(self) -> int:
+        return int(getattr(self.adapter, "max_pictures", 0) or 0)
+
+    def _trim_images(
+        self, turns: list[Turn], d: _Decision, *, full: bool = False
+    ) -> bool:
+        """Take old images out where it is time to (``full``: the model's context is).
+        Whether any was taken out."""
+        keep, most = self.cfg.keep_image_messages, self._max_pictures()
+        if not most:
+            return trim_images(turns, keep)
+        if not (full or _too_much(turns, most)):
+            return False
+        early = count_images(turns) <= most
+        cut = cut_images(turns, keep, most)
+        if cut and early:
+            d.early_cuts.append("context" if full else "size")
+        return cut
+
+    def _note_call(self, d: _Decision, images: int, usage: Usage | None) -> None:
+        """Keep one answered call's own counts: an act's usage is their sum."""
+        if getattr(self.adapter, "harness_wrapper", ""):
+            return  # an agent CLI: what each of its calls holds is not seen here
+        d.calls.append(
+            {
+                "images": images,
+                **{
+                    name: count
+                    for name in (
+                        "input_tokens",
+                        "cached_input_tokens",
+                        "cache_write_input_tokens",
+                        "output_tokens",
+                    )
+                    if (count := getattr(usage, name, None)) is not None
+                },
+            }
+        )
 
     def _await_frame(
-        self, sid: str, wait: float, *, after: str | None = None, first: bool = False
+        self,
+        sid: str,
+        wait: float,
+        *,
+        after: str | None = None,
+        first: bool = False,
+        starting: Callable[[], None] | None = None,
     ) -> Observation:
-        """The next frame needing a decision (not ``after``), or raise _Ended."""
+        """The next frame needing a decision (not ``after``), or raise _Ended.
+        ``starting`` is called once, when an answer without a frame says that the game
+        has left the queue."""
         idle = 0
         while True:
             o = self.client.observe(sid, wait_s=wait)
@@ -328,6 +448,9 @@ class ZeroShotHarness(SampleHarness):
                     phase = "Waiting for the game to end."
                     report("%s Server state: %s.", phase, o.state.value, phase=phase)
                     raise _Ended
+                if starting is not None and o.state != SessionState.queued:
+                    starting()
+                    starting = None
                 phase = (
                     "Waiting for the first frame."
                     if first
@@ -444,6 +567,7 @@ class ZeroShotHarness(SampleHarness):
         ending = view.ending or view.state in TERMINAL_STATES
         # A resumed session may already have accepted acts.
         self._initial_acts = view.acts_used
+        self._acts_in_doubt = 0
         d: _Decision | None = None
 
         try:
@@ -452,7 +576,14 @@ class ZeroShotHarness(SampleHarness):
             # The first wait may be long: say a place in the queue before it.
             phase = place_words(view) or "Waiting for the first frame."
             report("%s", phase, phase=phase)
-            obs = self._await_frame(sid, min(wait, FIRST_FRAME_WAIT_S), first=True)
+            prepare = getattr(self.adapter, "prepare", None)
+            starting = partial(prepare, system, tools) if callable(prepare) else None
+            if starting is not None and view.state != SessionState.queued:
+                starting()
+                starting = None
+            obs = self._await_frame(
+                sid, min(wait, FIRST_FRAME_WAIT_S), first=True, starting=starting
+            )
             report("First frame received.", phase="Preparing the next action.")
             d = _Decision(obs, self.clock())
             self._say_short_cap(sid)
@@ -470,7 +601,7 @@ class ZeroShotHarness(SampleHarness):
             # As on the real-time track: no turn can play any more, so end the
             # game as failed rather than miss every decision until the server
             # ends the match.
-            if not self._stays_open(sid, err, summary, summary.own_acts):
+            if not self._stays_open(sid, err, summary, summary.acts):
                 summary.errors.append(str(err))
                 summary.agent_failed = True
                 report("%s.", err, phase="Waiting for the game to end.")
@@ -531,6 +662,7 @@ class ZeroShotHarness(SampleHarness):
         wait = min(self.cfg.observe_wait_s, rules.observation_max_wait_s)
         margin = self.cfg.decision_margin_s
         d.timing = ActTiming(obs_received=d.at)
+        asked_again = False
         report(
             "Preparing act %s.", summary.acts + 1, phase="Preparing the next action."
         )
@@ -538,7 +670,7 @@ class ZeroShotHarness(SampleHarness):
             left = self._left(d)
             if left <= margin or d.refusals >= self.cfg.max_refusals:
                 return self._missed(sid, store, turns, d, wait, summary)
-            self._trim_images(turns)
+            self._trim_images(turns, d)
             inp = ConverseInput(
                 system,
                 tools,
@@ -550,12 +682,31 @@ class ZeroShotHarness(SampleHarness):
             )
             if d.timing.model_request is None:
                 d.timing.model_request = self.clock()
+            images = count_images(turns)
             try:
                 self.trace.request(inp, obs_ref=d.obs.obs_id)
                 turn = self._call_tools(inp)
             except AdapterFatal:
                 raise  # the agent cannot play on: run() ends the game as failed
             except AdapterError as err:
+                if (
+                    self._max_pictures()
+                    and not asked_again
+                    and CONTEXT_FULL.search(str(err))
+                    and self._trim_images(turns, d, full=True)
+                ):
+                    # No act came of this call, so asking again sends none twice.
+                    asked_again = True
+                    if err.limited:
+                        self._uncounted_calls -= 1
+                        self._lost_calls -= 1
+                    d.calls.append({"images": images, "error": str(err)})
+                    self.trace.event("refusal", text=str(err))
+                    report(
+                        "The conversation no longer fits in the model's context: older "
+                        "pictures were taken out and the model is asked once more."
+                    )
+                    continue
                 d.timing.model_failed = True
                 summary.fallbacks += 1
                 self._model_failed(err)
@@ -567,6 +718,7 @@ class ZeroShotHarness(SampleHarness):
             # with the eventual act. Missing usage remains an unpriced call.
             self._lost_calls -= 1
             self._count_answer(turn.usage)
+            self._note_call(d, images, turn.usage)
             usage = turn.usage or Usage(calls=1, model=self.adapter.model)
             if self.cfg.prices is not None:
                 usage = self.cfg.prices.price(usage)
@@ -576,6 +728,9 @@ class ZeroShotHarness(SampleHarness):
             turns.append(turn.assistant)
             self._turn_answered(turn)
             if not turn.assistant.tool_calls:
+                hint = getattr(self.adapter, "no_tool_call_hint", None)
+                if hint and summary.acts == 0 and summary.missed == 0:
+                    report(hint)
                 return self._missed(sid, store, turns, d, wait, summary)
 
             results: list[ToolResult] = []
@@ -662,6 +817,8 @@ class ZeroShotHarness(SampleHarness):
                 raise _Ended from err
             self._note_stale(err.code)
             if err.code in RETRY_OBSERVE_CODES or err.status == 409:
+                if err.maybe_played:  # its first form: the game may have one act more
+                    self._acts_in_doubt += 1
                 # Not applied. If the frame moved on, the decision was missed;
                 # if the same frame still waits, the decision stays open. The
                 # refused act carried this usage: logged before the wait, so a
@@ -766,7 +923,14 @@ class ZeroShotHarness(SampleHarness):
         summary.missed += 1
         self._unsend(store, d)
         store.log_act(
-            {"obs_id": d.obs.obs_id, "missed": True, "rounds": d.rounds, "sent": False}
+            {
+                "obs_id": d.obs.obs_id,
+                "missed": True,
+                "rounds": d.rounds,
+                "sent": False,
+                **({"model_calls": d.calls} if d.calls else {}),
+                **({"early_cuts": d.early_cuts} if d.early_cuts else {}),
+            }
         )
         report(
             "No act for this frame; waiting for the next one.",
@@ -797,17 +961,15 @@ class ZeroShotHarness(SampleHarness):
         view: SessionView | None,
         err: AubgError,
     ) -> None:
-        """Whether *d*'s act went out with its counts, by the acts the game has. The
-        server's count is up to two seconds old while the game runs, less than the tries
-        of an act take, and it stays old once the game is over: then the same number as
-        before proves nothing."""
-        over = err.code == "not_playing" or (
-            view is not None and view.state in TERMINAL_STATES
-        )
-        if view is not None and view.acts_used > self._initial_acts + summary.acts:
+        """Keep the counts of *d*'s act for the game's end, unless the act took them.
+        Acts whose first form the server may have played (``maybe_played``) are not in
+        ``summary.acts``: up to that many acts more than expected prove nothing."""
+        acts = self._initial_acts + summary.acts
+        played = self._act_went_in(view, acts, err, self._acts_in_doubt)
+        if played:
             self._log_usage(store, d)
         else:
-            self._unsend(store, d, sure=view is not None and not over)
+            self._unsend(store, d, sure=played is False)
 
     def _unsend(self, store: RunStore, d: _Decision, *, sure: bool = True) -> None:
         """*d*'s calls went out on no act the server keeps: logged, and kept for
@@ -826,8 +988,7 @@ class ZeroShotHarness(SampleHarness):
     def _log_refused(self, store: RunStore, d: _Decision) -> None:
         """The server refused the act that carried *d*'s calls: it need not keep
         their counts, so the game's end names them without."""
-        if d.usage is not None:
-            self._refused_calls += 1 if d.usage.calls is None else d.usage.calls
+        self._note_refused(d.usage)
         self._log_usage(store, d)
 
     def _log_usage(
@@ -869,6 +1030,10 @@ class ZeroShotHarness(SampleHarness):
             "done": reply.done,
             "reason": reply.reason,
         }
+        if d.calls:
+            record["model_calls"] = d.calls
+        if d.early_cuts:
+            record["early_cuts"] = d.early_cuts
         if d.timing is not None:
             record["timing"] = d.timing.record(sc)
         tokens = usage_tokens(req.usage)
@@ -878,6 +1043,9 @@ class ZeroShotHarness(SampleHarness):
         if req.usage is not None:
             self.ledger.add(d.obs.obs_id, req.usage)
             store.log_usage(
-                {"obs_id": d.obs.obs_id, **req.usage.model_dump(exclude_none=True)}
+                {
+                    "obs_id": d.obs.obs_id,
+                    **req.usage.model_dump(exclude_none=True),
+                }
             )
         d.usage = None

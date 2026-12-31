@@ -15,12 +15,20 @@ sign-in; no API key is used or passed on). Antigravity stays the agent it is:
   (the model sees ``mcp_aubg_act`` and ``mcp_aubg_frames``). Antigravity starts
   :mod:`aubg.adapters.mcp_relay` for it, which relays the protocol over a Unix
   socket in the game's folder to this process, so a tool call waits for the
-  harness's answer. The images of an answer go back as MCP image content;
-  Antigravity saves each one in the game's folder, names the file in the tool
-  result and gives the model the image with the result.
+  harness's answer. Antigravity ends a tool call after 180 s by itself; it takes
+  another limit only from ``config/mcp_config.json`` of its home, not from
+  ``session/new``, so the server stands there too, with a limit no act reaches.
+  The images of an answer go back as MCP image content. Antigravity (seen with
+  1.5.26 and 1.6.3) gives the model an image under 16 KB with the result. It saves
+  a larger one, as a decision frame is, in the game's folder, and the result only
+  names the file: the model would see the frame only once it opens that file
+  (``read_file``), one more answer of the model for every act. So a result with an
+  image that large goes back as text alone, the turn is cancelled, and the result's
+  own text and images follow as the next message (``session/prompt``), whose images
+  the model sees at once.
 * Antigravity's basic tools stay on: commands (run in the work folder), reading
-  and viewing files, writing and editing files in the work folder, and web
-  search. Every tool call Antigravity asks permission for
+  and viewing files, writing and editing files in the work folder. Web search is
+  off (not allowed in ranked games; ``web_search`` turns it on). Every tool call Antigravity asks permission for
   (``session/request_permission``) is allowed only when it is one of these,
   and a write only inside the work folder; anything else is refused, which
   ends Antigravity's turn. Its other tools ask no permission (sub-agents,
@@ -64,6 +72,9 @@ Antigravity's folder for the game is deleted when the game ends (it holds the
 login), so the adapter keeps a trace of the game from Antigravity's messages, on
 by default: ``~/.cache/aubg/traces/<session_id>.jsonl``
 (:mod:`aubg.adapters.agent_trace`).
+
+The harness's prompt goes out while the game starts (:meth:`AntigravityAdapter.prepare`),
+so the answer to it takes no time of the first decision.
 
 Antigravity keeps the conversation itself, so the harness's image trimming does
 not apply to what it holds. ACP reports token usage only when a turn
@@ -142,7 +153,9 @@ from aubg.adapters.base import (
     DecisionInput,
     ModelTurn,
     ToolCall,
+    ToolResult,
     ToolResultsTurn,
+    ToolSpec,
     UserTurn,
     answered_late,
     usage_limit,
@@ -161,13 +174,18 @@ WRAPPER = "agymsg"
 #: not a clean play; a second exit ends the game as failed (it would most
 #: likely meet the same cause again).
 MAX_RESTARTS = 1
+#: How long the rules' answer may take when they go out before the first frame
+#: (:meth:`AntigravityAdapter.prepare`); after that they are sent once more, with a turn.
+EARLY_RULES_S = 180.0
 #: The ACP version this adapter speaks.
 ACP_VERSION = 1
 #: The reasoning efforts ``--effort`` takes (each model lists the ones it has).
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 #: The prefix of the harness's tools as the model sees them (``mcp_aubg_act``).
 TOOL_PREFIX = f"mcp_{MCP_SERVER}_"
-#: Antigravity's tools that stay on, with ``search_web`` unless turned off. Any
+#: How long Antigravity lets one tool call run, in seconds; its own limit is 180.
+TOOL_TIMEOUT_S = 6 * 3600
+#: Antigravity's tools that stay on, and ``search_web`` when ``web_search`` is on. Any
 #: other tool the model calls ends its turn.
 TOOLS = (
     "run_command",
@@ -244,6 +262,12 @@ ENV_DROP_EXACT = (
 GAMES_DIR = Path("~/.cache/aubg/antigravity").expanduser()
 
 _INTERRUPTED = "The decision moved on; a new message follows."
+#: Antigravity shows the model an image of a tool's result only under this size.
+SHOWN_IN_RESULT = 16 * 1024
+#: The answer to a call whose result follows as the next message.
+RESULT_FOLLOWS = "Done. The result and its images follow in the next message."
+#: How long Antigravity may take to note such an answer before its turn is cancelled.
+NOTED_WAIT_S = 1.0
 _NO_FRAME_YET = (
     "No decision frame has been shown yet; the first one comes in the next message."
 )
@@ -394,7 +418,7 @@ class AntigravityAdapter(TracedAdapter):
         login_home: Path | None = None,
         games_dir: Path | None = None,
         sandbox: bool | None = None,
-        web_search: bool = True,
+        web_search: bool = False,
         log_path: Path | None = None,
         timeout_scale: float = 1.0,
         trace: bool | None = None,
@@ -443,9 +467,9 @@ class AntigravityAdapter(TracedAdapter):
             raise AdapterError(
                 f"no Antigravity login in {login_file}: on a Mac `agy` keeps the "
                 "sign-in in the Keychain, and this adapter reads only that file, so "
-                "signing in again does not help by itself. The Windows part of "
+                'signing in again does not help by itself. The part "On a Mac" of '
                 "run/examples/antigravity.md names the setting with which `agy` "
-                "keeps it in the file; we have not tried it on a Mac"
+                "should keep it in the file; we have not tried it on a Mac"
             )
         if login is None:
             raise AdapterError(
@@ -554,6 +578,19 @@ class AntigravityAdapter(TracedAdapter):
         self._selections: list[tuple[str, str | None]] = []
         self._seen = 0  # harness turns already given to Antigravity
         self._prompt_sent = False
+        #: Starts agy and sends the rules while the game starts (:meth:`prepare`).
+        self._early: threading.Thread | None = None
+        self._early_error: Exception | None = None
+        #: The harness's prompt in this game (:func:`aubg.usage.write_rules_early`):
+        #: whether it went out while the game started, the seconds from its first
+        #: sending to the model's answer (None: no answer), and whether it had to be
+        #: sent a second time because the first had none.
+        self.rules_early: dict[str, Any] = {
+            "sent_early": False,
+            "seconds": None,
+            "sent_again": False,
+        }
+        self._rules_sent_at: float | None = None
         self._fatal: AdapterError | None = None
         self._restarts = 0  # agy started again after an exit, this game
         #: Which start of agy the reader thread belongs to: a reader of an
@@ -568,6 +605,8 @@ class AntigravityAdapter(TracedAdapter):
         self._pending: tuple[McpConn, Any, str] | None = None
         #: ACP tool call ids of the harness's tools, by tool, oldest first.
         self._call_ids: dict[str, deque[str]] = {}
+        #: Antigravity said that a tool call is done (``tool_call_update``).
+        self._noted = False
         self._cancelled = False  # this turn was cancelled by the adapter
         #: Turn usage no act has carried yet, and how many turns it sums.
         self._usage: dict[str, int] = dict.fromkeys(_USAGE_KEYS, 0)
@@ -701,6 +740,20 @@ class AntigravityAdapter(TracedAdapter):
             if stat.S_ISREG(st.st_mode):
                 self._log_read.setdefault(path.name, st.st_size)
 
+    def _write_tool_limit(self) -> None:
+        """Put the tool server's time limit where agy reads it."""
+        servers = {
+            s["name"]: {
+                "command": s["command"],
+                "args": s["args"],
+                "timeoutSeconds": TOOL_TIMEOUT_S,
+            }
+            for s in self.mcp_servers()
+        }
+        config = self._gemini / "config" / "mcp_config.json"
+        config.parent.mkdir(mode=0o700, exist_ok=True)
+        write_private(config, json.dumps({"mcpServers": servers}))
+
     def _start_program(self) -> None:
         # Antigravity's own messages go to the trace log, or to a file whose end
         # an exit error quotes.
@@ -726,6 +779,7 @@ class AntigravityAdapter(TracedAdapter):
     def _launch(self) -> None:
         """Start agy and open its session (the tool server already listens)."""
         with self._gate.starting():
+            self._write_tool_limit()
             self._start_program()
         init = self._request(
             "initialize",
@@ -1167,6 +1221,8 @@ class AntigravityAdapter(TracedAdapter):
                     # work folder): the turn stops here.
                     self._trace_log.write("!", {"refused_tool": name})
                     self._cancel()
+            elif kind == "tool_call_update" and update.get("status") == "completed":
+                self._noted = True
             return False
         if self._turn is not None and msg.get("id") == self._turn and method is None:
             self._end_turn(msg)
@@ -1250,14 +1306,41 @@ class AntigravityAdapter(TracedAdapter):
 
     # ----------------------------------------------------------- tool bridge
 
-    def _answer(self, results: ToolResultsTurn) -> None:
+    def _answer(self, results: ToolResultsTurn) -> UserTurn | None:
         """Answer the open tool call with its result: the text, then each image
-        after its label, as MCP content."""
+        after its label, as MCP content. With an image that Antigravity would only
+        save as a file, the answer says that the result follows, and the result is
+        returned as the message to send next."""
         assert self._pending is not None
         conn, rid, call_id = self._pending
         found = [r for r in results.results if r.call_id == call_id] or results.results
-        self._bridge.answer(conn, rid, found[0])
+        result = found[0]
+        large = any(len(img.data) >= SHOWN_IN_RESULT for img in result.images)
+        if not large or result.is_error:
+            self._bridge.answer(conn, rid, result)
+            self._pending = None
+            return None
+        self._noted = False
+        self._bridge.answer(conn, rid, ToolResult(call_id, result.name, RESULT_FOLLOWS))
         self._pending = None
+        self._wait_noted()
+        return UserTurn(result.text, result.images)
+
+    def _wait_noted(self) -> None:
+        """Wait until Antigravity has noted the answer to its call, so that the
+        cancelled turn keeps it: it says so with a ``tool_call_update``."""
+        until = time.monotonic() + NOTED_WAIT_S
+        said = _Said()
+        while self._turn is not None and not self._noted:
+            try:
+                kind, item = self._get(until)
+            except TimeoutError:
+                return
+            if kind == "call":
+                conn, rid, _params = item
+                self._bridge.refuse(conn, rid, _INTERRUPTED)
+            elif kind == "out":
+                self._event(item, said)
 
     # ------------------------------------------------------------- turns
 
@@ -1274,9 +1357,16 @@ class AntigravityAdapter(TracedAdapter):
         self._turn = rid
         self._cancelled = False
 
-    def _send_rules(self, system: str, deadline: float) -> None:
-        """The first message: the harness's prompt; wait for the model's answer."""
+    def _send_rules(self, system: str, deadline: float, early: bool = False) -> None:
+        """The first message: the harness's prompt; wait for the model's answer.
+        ``early``: it goes out before the first frame."""
+        now = time.monotonic()
         self._prompt([{"type": "text", "text": system}])
+        if self._rules_sent_at is None:
+            self._rules_sent_at = now
+            self.rules_early["sent_early"] = early
+        elif self.rules_early["seconds"] is None:
+            self.rules_early["sent_again"] = True
         said = _Said()
         while self._turn is not None:
             try:
@@ -1289,6 +1379,9 @@ class AntigravityAdapter(TracedAdapter):
                 self._bridge.refuse(conn, rid, _NO_FRAME_YET)
             elif kind == "out":
                 self._event(item, said)
+        if self.rules_early["seconds"] is None:  # not for an agy started again later
+            took = time.monotonic() - self._rules_sent_at
+            self.rules_early["seconds"] = round(took, 3)
         if not self._bridge.listed.is_set():
             raise self._fail(f"agy did not connect the {MCP_SERVER} tool server")
         self._prompt_sent = True
@@ -1374,27 +1467,95 @@ class AntigravityAdapter(TracedAdapter):
             with quick_presses_wait():
                 tried.close()
 
-    def converse(self, inp: ConverseInput) -> ModelTurn:
-        t0 = time.monotonic()
-        deadline = t0 + inp.timeout_s * self._timeout_scale
+    def prepare(self, system: str, tools: list[ToolSpec]) -> None:
+        """While the game starts: open the session and send the harness's prompt, in a
+        thread of its own. The model answers that message first, which some take most
+        of a decision for; without this the first decision pays for it. The messages
+        and their order are the same either way."""
+        if self._early is not None or self._proc is not None:
+            return
+
+        def work() -> None:
+            inp = ConverseInput(system, tools, [])
+            try:
+                self._open(inp)
+                deadline = time.monotonic() + EARLY_RULES_S * self._timeout_scale
+                self._send_rules(system, deadline, early=True)
+            except AdapterFatal as err:
+                self._fatal = err
+            except AdapterError:
+                pass  # agy exited or was slow: the first turn starts it or asks again
+            except Exception as err:  # handed to the first turn
+                self._early_error = err
+
+        self._early = threading.Thread(
+            target=work, name="aubg-agent-rules", daemon=True
+        )
+        self._early.start()
+
+    def _early_done(self, deadline: float) -> bool:
+        """Wait for :meth:`prepare`'s thread until *deadline*; whether it has ended.
+        Until then nothing else may read agy's messages."""
+        while self._early is not None and self._early.is_alive():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return False
+            self._early.join(min(left, 0.5))  # Ctrl-C is heard between the waits
+        return True
+
+    def _open(self, inp: ConverseInput) -> None:
+        try:
+            self._start(inp)
+        except AdapterFatal as err:
+            self._fatal = err
+            raise
+        except AdapterError as err:  # no session: no later turn can play
+            raise self._fail(f"{err}{ENDS_GAME}") from err
+
+    def read_rules(self, inp: ConverseInput) -> dict[str, Any]:
+        """Before an Asynchronous game's first frame: start agy and give it the rules
+        (their own turn), so that the first decision needs only the frame. Unlike
+        :meth:`prepare` it waits for the answer; one game uses one of the two.
+        Returns how it went (``rules_early``)."""
+        deadline = time.monotonic() + inp.timeout_s * self._timeout_scale
+        self._ready(inp)
+        if not self._prompt_sent:
+            try:
+                self._send_rules(inp.system, deadline, early=True)
+            finally:
+                self._call_ids.clear()  # an act tried before any frame was refused
+        return dict(self.rules_early)
+
+    def _ready(self, inp: ConverseInput) -> None:
+        """agy runs, started or started again when it is not; raises when the
+        game cannot be played on."""
         if self._fatal is not None:
             raise self._fatal
         if self._gone():
             self._restart(inp)
         if self._proc is None:
-            try:
-                self._start(inp)
-            except AdapterFatal as err:
-                self._fatal = err
-                raise
-            except AdapterError as err:  # no session: no later turn can play
-                raise self._fail(f"{err}{ENDS_GAME}") from err
+            self._open(inp)
+
+    def converse(self, inp: ConverseInput) -> ModelTurn:
+        t0 = time.monotonic()
+        deadline = t0 + inp.timeout_s * self._timeout_scale
+        if not self._early_done(deadline):
+            # The answer to the rules is still coming: this turn is late, and the
+            # next one brings the newest frame.
+            self._seen = len(inp.turns)
+            raise answered_late()
+        if self._early_error is not None:
+            error, self._early_error = self._early_error, None
+            raise error
+        self._ready(inp)
         new = inp.turns[self._seen :]
         self._seen = len(inp.turns)
         results = [t for t in new if isinstance(t, ToolResultsTurn)]
         users = [t for t in new if isinstance(t, UserTurn)]
         if self._pending is not None and results:
-            self._answer(results[-1])
+            follows = self._answer(results[-1])
+            if follows is not None:
+                users.insert(0, follows)
         if not self._prompt_sent:
             self._send_rules(inp.system, deadline)
         if users:
@@ -1491,6 +1652,15 @@ class AntigravityAdapter(TracedAdapter):
     def unreported_usage(self) -> Usage | None:
         """For the game's end: the usage no act carried. A turn still open is
         cancelled first, since Antigravity reports a turn's usage when it ends."""
+        if not self._early_done(time.monotonic()):  # the rules' answer
+            if self._turn is None:
+                return None  # agy is only starting
+            try:
+                self._cancel()
+            except AdapterError:
+                pass
+            if not self._early_done(time.monotonic() + 30 * self._timeout_scale):
+                return None
         if self._proc is not None and self._turn is not None:
             try:
                 self._interrupt()
@@ -1506,6 +1676,7 @@ class AntigravityAdapter(TracedAdapter):
         folder)."""
         self._gate.shut()
         self._stop()
+        self._early_done(time.monotonic() + 10)  # agy is gone, so it ends at once
         self._bridge.close()
         self._copy_login_back()
         self._trace_log.close()

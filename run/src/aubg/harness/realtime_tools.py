@@ -73,7 +73,6 @@ stream, start-up and ending as the real-time harness.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import threading
 import time
 from collections.abc import Callable, Iterable
@@ -98,6 +97,8 @@ from aubg.adapters.base import (
 )
 from aubg.api import AubgClient
 from aubg.harness import zero_shot as zs
+from aubg.harness.crash import run_guarded
+from aubg.harness.fresh import FreshConversation, fresh_name
 from aubg.harness.loop import (
     HarnessConfig,
     RunSummary,
@@ -109,13 +110,13 @@ from aubg.harness.realtime import (
     AsyncSleep,
     RealtimeHarness,
 )
-from aubg.harness.stop import run_game
 from aubg.harness.tool_loop import (
     act_reasoning,
     delivery_row,
     frames_result,
     trim_images,
 )
+from aubg.network import env_setting
 from aubg.progress import report
 from aubg.realtime import (
     Connector,
@@ -131,15 +132,28 @@ from aubg.usage import merge_usage
 from aubg.wire.clock import live_tick_hz
 from aubg.wire.models import (
     ActRequest,
-    EndReason,
     ReasoningKind,
     Rules,
+    SessionState,
+    SessionView,
+    Setting,
     StepInput,
     Usage,
 )
 from aubg.wire.stream import StreamAct, StreamActAck, StreamActRefused
 
 T = TypeVar("T")
+
+#: The agent gets the rules while the session waits for its match, in a turn of their
+#: own (``read_rules`` of :class:`aubg.adapters.base.Adapter`), and decides its first
+#: act on the first frame. ``0``: rules and first frame come together, once the match
+#: plays, as up to harness 11. The same for every player of a match, please.
+RULES_EARLY_ENV = "AUBG_RULES_EARLY"
+#: What the harness version says when it is switched off.
+RULES_LATE_FLAG = "late"
+#: The game's record of that turn: its seconds and, where the agent's program gives
+#: them, its tokens, its answer and the tools it was refused.
+RULES_EARLY_FILE = "rules_early.json"
 
 
 @dataclass
@@ -205,13 +219,16 @@ class RealtimeToolHarness(RealtimeHarness):
         self._act_frames: dict[int, Frame] | None = None
         #: An agent turn is running in its thread (the game may have ended).
         self._agent_busy = False
-        #: Missed decisions since the last played act (the paused server's
-        #: count): more than ``rules.max_misses_in_row`` ends the game.
-        self._misses_in_row = 0
-        # For each unanswered act, remember the miss total and decision tick
-        # at send time. A late acceptance cannot clear subsequent misses.
-        self._pending: dict[str, tuple[int, int]] = {}
         self._late_refusals: list[str] = []
+        self._fresh = FreshConversation(adapter, config, self.trace)
+        can = callable(getattr(adapter, "read_rules", None))
+        self._rules_early = can and env_setting(RULES_EARLY_ENV) != "0"
+        self._rules_late = can and not self._rules_early
+        #: The thread that gives the agent the rules early, what went wrong in
+        #: it, and the rules it was given.
+        self._early: threading.Thread | None = None
+        self._early_error: Exception | None = None
+        self._early_system: str | None = None
 
     def settings(self) -> zs.ZeroShotSettings:
         return zs.ZeroShotSettings(
@@ -223,7 +240,8 @@ class RealtimeToolHarness(RealtimeHarness):
             decision_margin_s=self.cfg.decision_margin_s,
             max_refusals=self.cfg.max_refusals,
             realtime=True,
-            wrapper=str(getattr(self.adapter, "harness_wrapper", "") or ""),
+            wrapper=str(getattr(self.adapter, "harness_wrapper", "") or "")
+            + (f"-{RULES_LATE_FLAG}" if self._rules_late else ""),
             turn_budget_s=(
                 0.0
                 if self.cfg.realtime_turn_timeout_s == zs.REALTIME_TURN_BUDGET_S
@@ -233,7 +251,10 @@ class RealtimeToolHarness(RealtimeHarness):
 
     def harness_version(self) -> str:
         """Include the frames flag whenever the agent can open earlier steps."""
-        return zs.harness_version(self.settings())
+        name = zs.harness_version(self.settings())
+        if not self._fresh.possible:
+            return name
+        return fresh_name(name, self.cfg.fresh_at_tokens)
 
     # ------------------------------------------------------------- helpers
 
@@ -327,11 +348,78 @@ class RealtimeToolHarness(RealtimeHarness):
             raise _GameOver
         return fut.result()
 
+    def _while_waiting(self, view: SessionView) -> None:
+        """Give the agent the rules as soon as its match is being set up, in a
+        thread of its own; the first decision waits for it (:meth:`_rules_read`).
+        A resumed game plays already: its first message brings the rules."""
+        if (
+            not self._rules_early
+            or self._early is not None
+            or self.cfg.session_id
+            or view.ending
+            or view.state != SessionState.starting
+            or view.setting != Setting.realtime
+            or view.rules.realtime is None
+        ):
+            return
+        settings = self.settings()
+        system = zs.system_prompt(view.rules, settings)
+        inp = ConverseInput(
+            system,
+            zs.tool_specs(view.rules, settings),
+            [],
+            timeout_s=self.cfg.realtime_turn_timeout_s,
+        )
+
+        def work() -> None:
+            t0 = self.clock()
+            try:
+                own = self.adapter.read_rules(inp)  # type: ignore[attr-defined]
+                took = self.clock() - t0
+                report("The agent read the rules in %.0f s.", took)
+            except Exception as err:  # raised or reported at the first decision
+                self._early_error = err
+                return
+            # The turn on its own. Its tokens stand in the first act's too.
+            record: dict[str, Any] = {
+                "seconds": round(took, 3),
+                "tokens_also_in": "the first act",
+            }
+            try:
+                self._store(view.session_id).write_json(
+                    RULES_EARLY_FILE, {**record, **(own or {})}
+                )
+            except OSError as err:  # a record, not the game
+                report("%s was not written: %s", RULES_EARLY_FILE, err)
+
+        report("Giving the agent the rules while the match is set up.")
+        self._early_system = system
+        self._early = threading.Thread(target=work, name="aubg-rules", daemon=True)
+        self._early.start()
+
+    def _rules_read(self, inp: ConverseInput) -> ConverseInput:
+        """Wait for the turn that gives the rules early, at most this decision's
+        time: the agent takes one turn at a time. When that turn failed, the
+        first message brings the rules, as without it. What is left of the
+        decision's time goes on."""
+        if self._early is None:
+            return inp
+        t0 = self.clock()
+        self._early.join(inp.timeout_s)
+        if self._early.is_alive():
+            raise AdapterError("the agent still reads the rules")
+        err, self._early, self._early_error = self._early_error, None, None
+        if isinstance(err, AdapterFatal) or not isinstance(err, AdapterError | None):
+            raise err  # the agent cannot play on, or a fault of the client's own
+        if err is not None:
+            report("The rules come with the first frame: %s", err)
+        return replace(inp, timeout_s=max(inp.timeout_s - (self.clock() - t0), 0.0))
+
     def _converse(self, inp: ConverseInput) -> ModelTurn | None:
         """One agent turn; None when it failed (each distinct error text is
         reported once per game, as the other harnesses do)."""
         try:
-            return self._call_tools(inp)
+            return self._call_tools(self._rules_read(inp))
         except AdapterFatal:
             raise  # the agent cannot play on: _play ends the game
         except AdapterError as err:
@@ -379,6 +467,8 @@ class RealtimeToolHarness(RealtimeHarness):
         settings = self.settings()
         system = zs.system_prompt(rules, settings)
         tools = zs.tool_specs(rules, settings)
+        if self._early_system not in (None, system):
+            summary.errors.append("the rules changed after the agent had read them")
         sc = self._sc or SessionClock(self.clock)
         turns: list[Turn] = []
         try:
@@ -438,6 +528,9 @@ class RealtimeToolHarness(RealtimeHarness):
                         rtc, rules, store, turns, look, summary, refused_out=True
                     )
                     continue
+                if look.deadline is None:  # between two decisions
+                    used = self._fresh.step(store, system, tools, turns, summary.acts)
+                    look.usage = merge_usage(look.usage, used)
                 # One budget per decision, as on the paused clock: its first
                 # model call sets the deadline, and every later call of the
                 # same decision gets only what is left.
@@ -546,6 +639,9 @@ class RealtimeToolHarness(RealtimeHarness):
                     rtc, rules, store, sc, tools, turns, look, turn, summary
                 )
         finally:
+            if self._fresh.on:
+                used = await asyncio.to_thread(self._fresh.finish, store)
+                look.usage = merge_usage(look.usage, used)
             await self._late_usage(look)
             self._log_unsent(store, look)
 
@@ -592,25 +688,8 @@ class RealtimeToolHarness(RealtimeHarness):
         in a row ends the game ``agent_timeout``, as the paused server ends it,
         and raises _GameOver."""
         self._log_unsent(store, look)
-        summary.missed += 1
-        self._misses_in_row += 1
-        if self._misses_in_row <= rules.max_misses_in_row:
-            return
-        report(
-            "%s missed decisions in a row; ending the game.",
-            self._misses_in_row,
-            phase="Waiting for the game to end.",
-        )
-        if not self._over(rtc):
-            reason = EndReason.agent_timeout.value
-            try:
-                await rtc.end(reason=reason)
-            except StreamError:
-                await asyncio.to_thread(
-                    partial(self.client.end, rtc.session_id, reason=reason)
-                )
-            self._end_requested = True
-        raise _GameOver
+        if await self._count_miss(rtc, rules, summary):
+            raise _GameOver
 
     async def _new_message(
         self,
@@ -680,6 +759,7 @@ class RealtimeToolHarness(RealtimeHarness):
                         self._act_frames,
                         lambda frame: frame.data,
                         describe=partial(self._frame_text, rules),
+                        resumed=self.cfg.session_id is not None,
                     )
                 )
                 continue
@@ -746,7 +826,11 @@ class RealtimeToolHarness(RealtimeHarness):
             )
             frame = await self._frame_after(rtc, look.frame.tick)
             text = self._refused_text(look, code, detail)
-            return self._result(rtc, rules, call, text, frame, error=True), frame, True
+            return (
+                self._call_result(rtc, rules, call, text, frame, error=True),
+                frame,
+                True,
+            )
 
         look.timing.act_sent = self.clock()
         extra: dict[str, Any] = {
@@ -776,7 +860,7 @@ class RealtimeToolHarness(RealtimeHarness):
             summary.errors.append(f"act not sent: {err.code}")
             frame = await self._frame_after(rtc, look.frame.tick)
             text = zs.realtime_not_sent_text(err.code)
-            result = self._result(rtc, rules, call, text, frame, error=True)
+            result = self._call_result(rtc, rules, call, text, frame, error=True)
             return result, frame, False
         if req.usage is not None:
             self.ledger.add(act.act_id, req.usage)
@@ -811,7 +895,7 @@ class RealtimeToolHarness(RealtimeHarness):
             if frame is None:
                 frame = await self._frame_after(rtc, look.frame.tick)
             text = self._refused_text(look, answer.code.value, answer.detail)
-            result = self._result(rtc, rules, call, text, frame, error=True)
+            result = self._call_result(rtc, rules, call, text, frame, error=True)
             return result, frame, True
         if answer is None:
             text = zs.realtime_played_text(steps, None, None)
@@ -844,25 +928,20 @@ class RealtimeToolHarness(RealtimeHarness):
                 else answer.applied_tick + steps
             )
             played = (answer.applied_tick, end)
-        result = self._result(rtc, rules, call, text, frame, act=played)
+        result = self._call_result(rtc, rules, call, text, frame, act=played)
         self._log_delivery(store, rtc, act.act_id, answer, steps, frame, result)
         return result, frame, False
 
     def _collect_late_receipts(self, rtc: RealtimeClient, summary: RunSummary) -> None:
-        for act_id, (missed, tick) in list(self._pending.items()):
-            receipt = rtc.acks.get(act_id)
-            if receipt is None:
-                continue
-            del self._pending[act_id]
-            if isinstance(receipt, StreamActRefused):
+        for tick, answer in self._settle_late(rtc, summary):
+            if isinstance(answer, StreamActRefused):
                 self._late_refusals.append(
                     zs.realtime_late_refusal_text(
-                        tick, receipt.code.value, receipt.detail
+                        tick, answer.code.value, answer.detail
                     )
                 )
             else:
                 summary.acts += 1
-                self._misses_in_row = min(self._misses_in_row, summary.missed - missed)
 
     def _summarize_receipts(self, rtc: RealtimeClient, summary: RunSummary) -> None:
         self._collect_late_receipts(rtc, summary)
@@ -930,7 +1009,7 @@ class RealtimeToolHarness(RealtimeHarness):
         self._act_frames = {t: f for t, f in covered.items() if t < decision.tick}
         return decision
 
-    def _result(
+    def _call_result(
         self,
         rtc: RealtimeClient,
         rules: Rules,
@@ -972,19 +1051,7 @@ class RealtimeToolHarness(RealtimeHarness):
 
     def _log_unsent(self, store: RunStore, look: _Look) -> None:
         """Keep calls no act carried for the end and the local total."""
-        if look.usage is None:
-            return
-        if self.cfg.prices is not None:
-            look.usage = self.cfg.prices.price(look.usage)
-        self._unsent = merge_usage(self._unsent, look.usage)
-        self.ledger.add(f"unsent-{look.frame.tick}", look.usage)
-        store.log_usage(
-            {
-                "unsent": True,
-                "seen_tick": look.frame.tick,
-                **look.usage.model_dump(exclude_none=True),
-            }
-        )
+        self._keep_look(store, look.frame.tick, look.usage)
         look.usage = None
 
 
@@ -1003,8 +1070,4 @@ def run_realtime_tools_session(
     harness = RealtimeToolHarness(
         client, adapter, config, clock=clock, sleep=sleep, connect=connect
     )
-    try:
-        return run_game(harness.run_async())
-    finally:
-        with contextlib.suppress(OSError):
-            harness.keep_rerouted()
+    return run_guarded(harness)

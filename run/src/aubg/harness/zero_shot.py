@@ -19,13 +19,21 @@ Everything here goes into the harness version (:mod:`aubg.harness.version`).
 from __future__ import annotations
 
 from collections.abc import Collection
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from functools import partial
+from itertools import product
 from typing import Any
 
 from aubg.act import chunk_json_schema
 from aubg.adapters.base import ToolSpec
-from aubg.harness.version import REFERENCE_RULES, fingerprint, version_name
-from aubg.wire.keys import ALT_KEYS, CONTROL_KEYS, REFUSED_KEYS, SYSTEM_COMBOS
+from aubg.harness import rules_text
+from aubg.harness.version import (
+    REFERENCE_RULES,
+    custom_name,
+    edited,
+    fingerprint,
+    version_name,
+)
 from aubg.wire.models import RealtimeRules, Rules, Setting
 
 STYLE = "zero-shot"
@@ -71,6 +79,13 @@ class ZeroShotSettings:
     #: Images of the newest this many image-bearing messages stay in the
     #: conversation; older ones are replaced by a short note.
     keep_image_messages: int = 3
+    #: 0: the rule above holds before every model call. More: nothing is taken out
+    #: until a call would hold more than this many images (or more than
+    #: :data:`CUT_MEDIA_BYTES`, or the provider says that the context is full); then the
+    #: rule above is applied once, so between two cuts the conversation only grows and
+    #: the provider's cache can read it. For an adapter that asks for it
+    #: (``max_pictures``), in Synchronous games.
+    max_pictures: int = 0
     #: Seconds kept back from ``decision_seconds_left`` for the act's round trip.
     decision_margin_s: float = 15.0
     #: Refused act calls in one decision before the decision is left as missed.
@@ -113,9 +128,11 @@ class ZeroShotSettings:
     turn_budget_s: float = 0.0
 
 
-#: The real-time decision budget, the same 110 s as the paused track's
-#: ``decision_budget_s``.
-REALTIME_TURN_BUDGET_S = 110.0
+#: Images and sound of one call, before base64 makes them a third larger. Google's audio
+#: page: "Maximum request size is 20 MB total (including prompts and all files)".
+CUT_MEDIA_BYTES = 12_000_000
+
+REALTIME_TURN_BUDGET_S = rules_text.REALTIME_TURN_BUDGET_S
 
 
 #: At most this many UTF-8 bytes of a lessons file go into the prompt.
@@ -133,79 +150,6 @@ def lessons_section(text: str) -> list[str]:
         "you judge best.",
         body.strip() or "(none yet)",
     ]
-
-
-def _seconds(n: float) -> str:
-    return f"{n:,.0f}"
-
-
-def _wall(seconds: int) -> str:
-    if seconds % 3600 == 0:
-        hours = seconds // 3600
-        return f"{hours} hour" + ("" if hours == 1 else "s")
-    return f"{seconds:,} seconds"
-
-
-def _opponents(rules: Rules) -> str:
-    return f"{rules.opponents.count} bots" if rules.opponents else "bots"
-
-
-def _join(items: list[str]) -> str:
-    if len(items) <= 1:
-        return "".join(items)
-    return ", ".join(items[:-1]) + " or " + items[-1]
-
-
-def _refused_lines(rules: Rules) -> list[str]:
-    keys = set(rules.keys)
-    lines: list[str] = []
-    refusable = [k for k in REFUSED_KEYS if k in keys]
-    if refusable:
-        menu = "Escape opens the game menu. " if "Escape" in keys else ""
-        names = _join(refusable).replace(" or ", " and ")
-        if menu and refusable == ["Escape"]:
-            names = "It"
-        lines.append(f"- {menu}{names} may be refused.")
-    parts: list[str] = []
-    for mods in (ALT_KEYS, CONTROL_KEYS):
-        held = sorted(m for m in mods if m in keys)
-        combo_keys = [k for m, k in SYSTEM_COMBOS if m == mods and k in keys]
-        if held and combo_keys:
-            parts.append(f"{' or '.join(held)} with {_join(combo_keys)}")
-    if parts:
-        shift = (
-            " (with or without LeftShift)"
-            if "LeftShift" in keys and any("Control" in p for p in parts)
-            else ""
-        )
-        lines.append(
-            f"- A step that holds {', or '.join(parts)}{shift}, is refused and not "
-            "played. A second such act in the same match ends it as a security "
-            "violation."
-        )
-    lines.append(
-        "- Leaving the game window, or using a key outside this list, ends the "
-        "match at once; it is not scored."
-    )
-    return lines
-
-
-def _objective(rules: Rules) -> str:
-    return (
-        f"You are playing one match of a battle-royale shooter on the "
-        f"{rules.map.title()} map against {_opponents(rules)}. Goal: survive as "
-        "long as you can and be the last one alive; eliminations count next."
-    )
-
-
-def _caps(rules: Rules) -> str:
-    caps = (
-        [f"{_seconds(rules.game_time_cap_s)} seconds of game time"]
-        if (rules.game_time_cap_s)
-        else []
-    )
-    caps.append(f"{_wall(rules.wall_cap_s)} of wall time")
-    return " or ".join(caps)
 
 
 def turn_budget_s(settings: ZeroShotSettings) -> float:
@@ -243,22 +187,19 @@ def _realtime_match(rules: Rules, settings: ZeroShotSettings) -> list[str]:
 
 
 def _decision_lines(
-    rules: Rules, settings: ZeroShotSettings, budget_s: float
+    rules: Rules, settings: ZeroShotSettings, budget_s: float, margin_s: float = 0.0
 ) -> list[str]:
     """The decision budget, the missed-decision rule and the match caps, in
     the same words on both tracks: only the numbers come from each clock."""
     return [
         "- Each decision answers one frame and ends when you call the act tool. "
-        f"You have {_seconds(budget_s)} seconds per decision, round trip included"
+        + rules_text.budget(budget_s, margin_s)
         + (
             "; time spent on the frames tool counts toward it."
             if settings.frames_tool
             else "."
         ),
-        "- A decision that ends without an act is a missed decision: no input is "
-        f"played. More than {rules.max_misses_in_row} missed decisions in a row "
-        "end the match.",
-        f"- A match ends after at most {_caps(rules)}.",
+        *rules_text.missed_and_caps(rules),
     ]
 
 
@@ -314,7 +255,10 @@ def _paused_match(rules: Rules, settings: ZeroShotSettings) -> list[str]:
         "Match",
         "- The game is paused while you decide. It advances only while an act "
         f"plays, in steps of {step_ms} ms.",
-        *_decision_lines(rules, settings, rules.decision_budget_s),
+        rules_text.HELD_BETWEEN_ACTS,
+        *_decision_lines(
+            rules, settings, rules.decision_budget_s, settings.decision_margin_s
+        ),
     ]
 
 
@@ -351,7 +295,7 @@ def system_prompt(rules: Rules, settings: ZeroShotSettings, lessons: str = "") -
                 "The game keeps running between frames."
             )
     lines = [
-        _objective(rules),
+        rules_text.objective(rules),
         "",
         *match,
         "",
@@ -393,7 +337,7 @@ def _act_and_keys(rules: Rules, settings: ZeroShotSettings) -> list[str]:
         f"{DEFAULT_CONTROLS} {MOUSE}",
         "",
         "Refused input",
-        *_refused_lines(rules),
+        *rules_text.refused_lines(rules),
     ]
 
 
@@ -559,6 +503,8 @@ def frames_range_text(low: int, high: int, unknown: list[int]) -> str:
 #: Why a ``frames`` call with nothing to show was refused.
 NO_FRAMES = {
     "before_act": "no act has played yet",
+    "resumed": "no act has played since this game was resumed, and the frames of "
+    "the acts before that are not here",
     "empty_act": "the last played act had no frames before this decision frame",
 }
 
@@ -599,6 +545,7 @@ def unknown_tool_text(name: str, tools: list[ToolSpec]) -> str:
 
 ALREADY_ENDED = "Not played: this decision already ended with an earlier act call."
 IMAGES_REMOVED = "(The images of this message were removed to save context.)"
+SOME_IMAGES_REMOVED = "(Some images of this message were removed to save context.)"
 SHEET_LABEL = "Contact sheet of the chunk just played:"
 FRAME_LABEL = "Decision frame:"
 
@@ -660,10 +607,50 @@ def realtime_not_sent_text(code: str) -> str:
     )
 
 
+def _fewer_settings(settings: ZeroShotSettings) -> list[ZeroShotSettings]:
+    """``settings`` first, then every form of it with some settings at their
+    default, and an agent CLI's own flag without what follows it
+    (``ccskill-isolated1-late``: ``ccskill``). Left out: forms no game plays, whose
+    name reads like another form's (both kinds of sound; sound chunks without
+    sound)."""
+    default = asdict(ZeroShotSettings())
+    values: dict[str, set[Any]] = {
+        name: {value, default[name]}
+        for name, value in asdict(settings).items()
+        if name != "realtime"
+    }
+    plain = settings.wrapper.removesuffix("-late").removesuffix("-isolated1")
+    values["wrapper"].add(plain)
+    forms = [
+        replace(settings, **dict(zip(values, form, strict=True)))
+        for form in product(*values.values())
+    ]
+    return [
+        settings,
+        *(
+            f
+            for f in forms
+            if not (f.send_audio and f.sound_files)
+            and (not f.pcm_chunks or f.send_audio or f.sound_files)
+        ),
+    ]
+
+
 def harness_version(settings: ZeroShotSettings) -> str:
     """The name this harness declares (:func:`aubg.harness.version.version_name`):
     ``harness-<N>`` plus each setting that differs from the default. The
-    real-time setting is ``harness-<N>-rt-tools`` plus the agent CLI's flag."""
+    real-time setting is ``harness-<N>-rt-tools`` plus the agent CLI's flag. A
+    prompt edited in this copy adds ``custom-<hash>``."""
+    name = _settings_name(settings)
+    if "-custom-" not in name and edited(
+        (_settings_name(s), partial(harness_fingerprint, s))
+        for s in _fewer_settings(settings)
+    ):
+        return custom_name(name, harness_fingerprint(settings))
+    return name
+
+
+def _settings_name(settings: ZeroShotSettings) -> str:
     if settings.realtime:
         rt_named = ZeroShotSettings(
             send_audio=settings.send_audio if settings.pcm_chunks else False,
@@ -693,6 +680,7 @@ def harness_version(settings: ZeroShotSettings) -> str:
             ("soundfile", settings.sound_files and not settings.send_audio),
             ("sheet", settings.send_sheet),
             ("frames", settings.frames_tool),
+            (f"pictures{settings.max_pictures}", bool(settings.max_pictures)),
             ("lessons", settings.lessons),
             (settings.wrapper, bool(settings.wrapper)),
         )
@@ -705,6 +693,7 @@ def harness_version(settings: ZeroShotSettings) -> str:
         sound_files=settings.sound_files,
         lessons=settings.lessons,
         wrapper=settings.wrapper,
+        max_pictures=settings.max_pictures,
     )
     custom = harness_fingerprint(settings) if named != settings else None
     return version_name(None, flags, custom)
@@ -751,7 +740,9 @@ def harness_fingerprint(settings: ZeroShotSettings) -> str:
             IMAGES_REMOVED,
             SHEET_LABEL,
             FRAME_LABEL,
+            *([SOME_IMAGES_REMOVED] if settings.max_pictures else []),
         ],
+        **({"cut": [CUT_MEDIA_BYTES]} if settings.max_pictures else {}),
         # A field added later is left out at its default, so the names it does
         # not touch keep their fingerprints.
         # Settings added later and off by default stay out while off, so the
@@ -767,6 +758,7 @@ def harness_fingerprint(settings: ZeroShotSettings) -> str:
                 "realtime",
                 "pcm_chunks",
                 "turn_budget_s",
+                "max_pictures",
             )
             or v
         },
@@ -818,7 +810,9 @@ def _realtime_fingerprint(settings: ZeroShotSettings) -> str:
             FRAME_LABEL,
         ],
         "settings": {
-            k: v for k, v in asdict(settings).items() if k != "pcm_chunks" or v
+            k: v
+            for k, v in asdict(settings).items()
+            if k not in ("pcm_chunks", "max_pictures") or v
         },
         "reasoning": "summary+argument",
     }

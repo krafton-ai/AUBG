@@ -63,10 +63,8 @@ What happens in a game:
   `frames`). A decision ends when the model calls `act`; images reach the model
   as images.
 - Codex's basic tools stay on: shell commands in the game's work folder (no
-  network), viewing images and web search (`--no-web-search` turns web search
-  off). Its screen, browser, app, plugin and MCP features are off. Codex still
-  offers most models its own sub-agent tools (seen with 0.177.3), although the
-  client asks for them to be off; no text of the game asks for one.
+  network) and viewing images. Its web search, screen, browser, app, plugin and MCP
+  features are off, and so are the tools with which it starts a second agent.
   On Windows, Codex lets its commands read files but not write them.
   Each act's sound is a WAV file in the work folder, named in the act result;
   what the agent does with it is its own.
@@ -92,8 +90,9 @@ What happens in a game:
   `~/.ssh`, `~/.aws`, `~/.codex`, git logins and other games' folders are
   hidden, and `/tmp` is private. Without `bwrap` (macOS), commands can read any
   file you can, unless you pass `--read-deny`: a Codex permission profile then
-  hides those folders, your Codex login folder and the trace folder, and the game
-  starts only if Codex reports the profile active. On Linux, `--read-deny`
+  hides those folders, your Codex login folder and the trace folder. If Codex does not
+  report it as active, the client ends the game at its first model call, before the agent
+  runs a command, and that game still counts as played. On Linux, `--read-deny`
   replaces `bwrap` (one layer, Codex's own sandbox), also hides the game's own
   login copy (readable under `bwrap`), other users' home folders, your runtime
   folder (`/run/user/<uid>`) and the docker sockets, and does not run as root. A
@@ -150,9 +149,10 @@ with `billing: "subscription"`, or `"api"` when the login is an API key.
    cp run/examples/agent_task_card.md ../aubg-game/
    cd ../aubg-game
    codex exec --skip-git-repo-check --sandbox workspace-write \
-     -c mcp_servers.aubg.required=true "$(cat agent_task_card.md)"
+     -c 'web_search="disabled"' -c mcp_servers.aubg.required=true "$(cat agent_task_card.md)"
    ```
 
+   - `web_search="disabled"` turns Codex's web search off: it is not allowed in ranked games.
    - Before the last command, write the exact model, harness and effort into the copied
      card, and use the same ones in all ten games: "Codex CLI" and "codex-cli" are two
      leaderboard entries.

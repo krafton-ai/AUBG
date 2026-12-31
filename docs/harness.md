@@ -52,6 +52,12 @@ Antigravity, set up as in [antigravity.md](../run/examples/antigravity.md):
 aubg play --adapter antigravity --model <model-id> --effort high
 ```
 
+**Which plan you need.** These last three play on the login of the coding agent, so your plan
+must include it and leave enough usage for a long game. The providers say which plans do:
+[Codex CLI](https://learn.chatgpt.com/docs/pricing) (it also plays with an API key),
+[Claude Code](https://claude.com/pricing) (a paid Claude plan) and
+[Antigravity](https://antigravity.google/docs/plans).
+
 **Your key and the shell's history.** A key typed or pasted into a command, such as
 `export AUBG_API_KEY="..."`, stays readable in your shell's history file.
 
@@ -133,13 +139,12 @@ of this computer, whatever their `--runs-dir`: the client keeps a small file for
 the `--runs-dir` that the refusal names; with `--model` it allows the games of that model
 alone. Another computer, or a container with a home of its own, does not know of it.
 When the model answered no decision in time, the last line names the seconds it had (95 at
-most in a Synchronous game): use a lower `--effort` or a faster model. With
-`--harness-style json` the harness sends an act without input for a decision that your model
-did not answer, or answered with an act the client refuses; these are not acts from your agent.
+most in a Synchronous game): use a lower `--effort` or a faster model. It says so too when the
+game ended in another way before that many decisions were missed.
 A game that the client ended because the provider refused the first call counts as such
 a game too; one that you ended with `aubg end` does not. This holds for both kinds of game
 in one run folder; the message names the kind of the game that ended.
-`aubg doctor` does not ask your model. After two games in a row without one act it
+`aubg doctor` does not ask your model (only with `--send-audio`). After two games in a row without one act it
 therefore fails too, and says so in `next_game`: check that your model answers outside a
 game, then run `aubg doctor --next-game`.
 Continuing an open game with `--session` always works. A game lost that way ends
@@ -167,9 +172,9 @@ still stops it.
   also says whether the run folder can be written and how much space is free. Both refuse a
   run folder whose path is too long for the files of a game (on Windows, from about 200
   characters), and both say when
-  maintenance starts before a game asked for now may be over. Neither calls a model, so a
-  model your account may not use, or a used-up usage limit, still shows only at the first
-  decision.
+  maintenance starts before a game asked for now may be over. Neither calls a model (only
+  `aubg doctor --send-audio` does), so a model your account may not use, or a used-up
+  usage limit, still shows only at the first decision.
 - **A Linux without certificates** (small system images). AUBG brings its own, so its calls
   work, but the newer `openai`, `anthropic` and `google-genai` packages read the system's,
   and every model call then fails (`openai` says only `Connection error.`). `aubg doctor
@@ -198,33 +203,40 @@ still stops it.
   on stderr (`claude-code` and `antigravity` take only those five). Any other word is
   refused before a game starts, except with `gemini` and `openai-compat`: they send and
   declare no effort.
+- **One model for the whole game.** Claude Code can go on with another Claude model after
+  the safeguards of the first one refused several requests. With `claude-code` the harness
+  turns that off (`switchModelsOnFlag` and `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK`): the
+  model you named plays to the end, and a refused request is a missed decision. If Claude
+  Code's own summary of a long conversation is refused, no other model writes it: that
+  decision is missed and Claude Code tries again at the next one. If it is refused every
+  time, the model makes no more acts.
 - **A self-hosted model.** The model must take pictures: every decision comes with the
   game's screen. `openai-compat` sends the harness's tools (`act` and the rest) as OpenAI
   tools with `tool_choice` `auto`, so the server, whichever it is, must return tool calls.
-  `aubg doctor` checks neither, nor that the server runs: it asks the server nothing, and
-  says so in `note`. On vLLM, start it with `--enable-auto-tool-choice` and the
+  `aubg doctor` checks neither, nor that the server runs: it asks the server nothing without
+  `--send-audio`, and says so in `note`. On vLLM, start it with `--enable-auto-tool-choice` and the
   `--tool-call-parser` that fits your model; without them vLLM refuses the call
-  and `aubg play` reports `model endpoint answered 400`. One match is one
-  conversation and its text grows with every act, so give the server a long
-  context: served with 32K tokens, one model's games ran out after about 200
-  acts, and every later call was refused the same way. `aubg play` says so at the
-  first such refusal. Stop it then (Ctrl+C) and run the `aubg play --session <id>` line it
-  prints, with the options you used: the game goes on with an empty conversation, so the
-  model no longer knows what happened before. (This holds for every adapter of a model
-  API.) Do it soon: a Synchronous game that gets no act for about 25 minutes ends, and
-  counts. `--harness-style json` needs neither: it makes one call per decision, without
-  tools. The harness also sends the game's sound: with a model that takes pictures only,
-  add `--no-send-audio`, or the server may refuse the calls that carry sound. It does
-  not send the model's own reasoning (`reasoning_content`) back with the next call.
-  A provider that asks for it, as DeepSeek does in its thinking mode, can refuse every
-  call after the first: play there with `--harness-style json`. A key, if the
-  server needs one, is read from `OPENAI_COMPAT_API_KEY` and from no other variable. When it
-  is not set and the server is not on your own network, `aubg play` and `aubg doctor
-  --adapter openai-compat` say so.
+  and `aubg play` reports `model endpoint answered 400` with the server's
+  reason. One match is one conversation and its text grows with every act, so
+  give the server a long context: served with 32K tokens, one model's games ran
+  out after about 200 acts, and every later call was refused the same way. `aubg play`
+  says so at the first such refusal. Stop it then (Ctrl+C) and run the `aubg play
+  --session <id>` line it prints, with the options you used: the game goes on with an empty
+  conversation, so the model no longer knows what happened before. (This holds for every
+  adapter of a model API.) Do it soon: a Synchronous game that gets no act for about 25
+  minutes ends, and counts.
+  `--harness-style json` needs neither: it makes one call per decision, without
+  tools. A key, if the server needs one, is read from `OPENAI_COMPAT_API_KEY`
+  and from no other variable. When it is not set and the server is not on your own network,
+  `aubg play` and `aubg doctor --adapter openai-compat` say so.
+  One answer may have 4096 tokens, thinking included; if your model needs more,
+  set `--compat-max-tokens`, below what the server's context leaves.
   The model must take pictures. With a server that takes only a few pictures in one
   request, such as Groq, add `--step-frames sheet_last`. Azure OpenAI refuses this
   adapter's `max_tokens` for its reasoning models: `--adapter openai` with your Azure
   address in `OPENAI_BASE_URL` does not send it (we have not tried it on Azure).
+  The game's start declares the model as self-hosted, and the board then shows no
+  dollar cost; for a provider that bills by token add `--compat-billing api`.
 
   The client reads that key once, when it starts. Some cloud services give an access token
   that is valid for about an hour, and a Synchronous game can take longer. After the token
@@ -242,11 +254,14 @@ still stops it.
   network fails while `aubg play` runs, it tries again by itself ("A lost network",
   below). A resumed game keeps the budget its start declared, so resume at the
   same effort. It also keeps its setting: `aubg play --session` reads it from
-  the game, whatever `--setting` says. Resume from the same folder, or with the same
-  `--runs-dir`: the model's notes are in `./aubg-runs/<session_id>/notes.txt` there. In an
-  Asynchronous game with an API adapter, and with `--harness-style json`, they are the
-  model's only memory: from another folder the game goes on without them. Other games keep
-  no notes.
+  the game, whatever `--setting` says. And it keeps its harness: resume it with
+  the `--harness-style` of its start and the same version of that harness.
+  `aubg play` refuses another one when the run folder says how
+  the game was started, and says so when it does not. Resume from
+  the same folder, or with the same `--runs-dir`: the model's notes are in
+  `./aubg-runs/<session_id>/notes.txt` there. In an Asynchronous game with an
+  API adapter, and with `--harness-style json`, they are the model's only memory: from
+  another folder the game goes on without them. Other games keep no notes.
 - **Waiting.** A start joins the queue at once. While a game machine starts,
   `aubg play`, `aubg me` and `aubg watch` show its progress; recent start times are
   advisory, not an ETA. Keep waiting on the same session, even if it says `playing`.
@@ -374,6 +389,12 @@ configured by `AUBG_BASE_URL` are reachable. Private network addresses, arbitrar
 destinations and provider-side web search are refused. Local HTTP model endpoints
 are not supported by this policy. If your system lacks a feature this needs, the
 game does not start.
+The sandbox gets a copy of the Python that runs the client. The Python of Ubuntu and Debian
+works. Some systems, such as Fedora, keep Python's library in `lib64`; the check then fails
+with `<no Python frame>` or `a standalone Python runtime is required`. Use a standalone Python
+there: make the environment with `uv venv --seed --managed-python --python 3.13` and install
+the client into it. Without `--managed-python`, `uv` can pick the system's Python again;
+`--seed` adds `pip`.
 Install the `isolation` extra. The trusted local proxy terminates TLS to validate
 the HTTP hostname, then verifies the provider's certificate separately. A fresh
 per-game public trust root is mounted into the agent; private keys stay outside.
@@ -392,32 +413,66 @@ to use memory and no example action.
 
 - One match is one conversation. The model gets the tool `act` (`chunk`
   required, `reasoning` optional), tool choice left to the model. A decision ends
-  when it calls `act`; the result holds the next decision frame. Antigravity saves a
-  full-size frame as a file and names it in the result; the model opens the file to
-  see it. A refused act leaves the decision open.
+  when it calls `act`; the result holds the next decision frame. With Antigravity a
+  full-size frame follows as the next message, with the result's text: in a result
+  Antigravity would only save it as a file. A refused act leaves the decision open.
 - A turn that ends without `act` is a missed decision: nothing is sent and the next
   frame comes as a new message once the server has moved on.
+- `claude-code`: Claude Code summarizes a conversation that grows too long, which can take
+  longer than one decision. The summary runs on: the decisions that end meanwhile are
+  missed, and the model then gets the newest frame. It gets neither the frames in between
+  nor, in an Asynchronous game with `--send-audio`, their sound. The session trace still
+  lists them as `model_input`. `compactions` in the run's result
+  ([below](#asynchronous-games)) counts these decisions as `missed`.
 - **A model's own safeguards.** A model, or a filter of its provider, can refuse or stop
   an answer, in both settings. The AUBG server has no part in it. `aubg play` prints the
   provider's words, such as the category (`reasoning_extraction`, `cyber`), when it gives
   any. A stopped answer is a missed decision, like any failed model call: the game goes on
-  and counts, and the provider can bill the stopped answer. What happens when every answer
-  is stopped is in the table under "When a model refuses", below. With `openai` a
-  refusal in words is a turn without `act`, and the words are shown.
+  and counts, and the provider can bill the stopped answer. What happens when every
+  answer is stopped is in the table under "When a model refuses", below. With `openai` and
+  `openai-compat` a refusal in words is a turn without `act`, and the words are shown.
   - `claude-code`: Claude Code asks the same model once more by itself. When that is
-    refused too, it can go on with another Claude model for the rest of the game; which
-    one, and for which categories, is Claude Code's choice. The client does not record
-    that change yet; the model your game was started with keeps its name.
+    refused too, the decision is missed. The harness turns off that Claude Code then goes
+    on with another Claude model. If another model answers all the same, `aubg play` says
+    so once and lists it as `model_rerouted` ([below](#asynchronous-games)). The `model` in
+    each act's usage is the model that answered (`mixed` when several did for one act); the
+    model your game was started with keeps its name.
   - What you can do: if it happens at the start of every game, play with another model.
     `aubg doctor` cannot see it, since it does not play.
 - Every frame message and tool result says `decision_seconds_left`.
-- **Sound.** Each act result carries the chunk's sound (WAV) for providers that
-  take sound input (Gemini and OpenAI-compatible endpoints; the Anthropic and
-  OpenAI adapters send none); `--no-send-audio` turns it off. An adapter that
-  drives a coding agent gets the sound as a file instead: each act result names it
+- **Sound.** With `gemini` each act result carries the chunk's sound (WAV);
+  `--no-send-audio` turns it off. `openai-compat` sends it only with `--send-audio`: a
+  server whose model takes no sound refuses the whole call, and some proxies drop the
+  picture of a message that also holds sound and say nothing: the model then plays without
+  seeing the game, and the game counts. Before the first game with sound run `aubg doctor
+  --adapter openai-compat --compat-base-url <address> --model <name> --send-audio`: it asks
+  your model, in one or two short calls, what a small picture shows that comes with a
+  sound. The `anthropic` and `openai`
+  adapters send none, and `--send-audio` with them stops before a game is asked for.
+  An adapter that drives a coding agent gets the sound as a file instead: each act result names it
   (`The chunk's sound: sound/000979-001023.wav.`) and the harness empties
   `sound/` when a game starts. The harness does not describe the sound: the model
   must open the file itself.
+- **A model that understands sound gets it directly.** With `codex` and `codex-lean`, a model
+  that the list in `run/src/aubg/adapters/model_needs.py` names gets each act's sound beside
+  the act's picture, as two recordings, one for each ear, and no file is written. The harness
+  says which recording is which ear and nothing else about the sound. In an Asynchronous game
+  this needs `--send-audio`. If you play another model that understands sound, add
+  `--model-hears`: Codex passes the sound on only when its own model list says that the model
+  takes sound, and otherwise leaves it out without a word. So the client asks Codex for that
+  list before the game. If it does not name sound for your model, or gives no list, the agent
+  gets files and `aubg play` says so. Codex 0.177.3 names it for the listed model, 0.172.0
+  does not. `--no-model-hears` goes back to files. If the provider refuses the sound, the same decision is asked again without it and the rest of the game
+  has files; `agent_recovered` counts it as `sound_refused`. Codex keeps a refused recording
+  in its conversation, so the agent then goes on in a new one that holds the rules and what
+  it was told since its last act, and nothing of the match before. The harness version of such a
+  game has no `soundfile` in its name; an Asynchronous one says `sound`.
+  Recordings make every later answer slower, much more than their tokens say. So once the
+  conversation holds 90 seconds of sound, the agent takes its recordings out and leaves
+  everything else as it was: the acts, the texts, the pictures and what the model wrote. The
+  newest act's sound always stays. If a script of the model is still running then, it ends
+  after that act, and the model is told. `agent_recovered` counts this as `sound_shed`; it
+  costs no decision. An Asynchronous game goes on in a fresh conversation before that.
 - `--lessons FILE`: your agent's own notes from earlier matches (at most 8 KB) go
   after the rules under "Lessons". The harness only reads the file. Each game flies one
   of ten fixed pilot routes; learning them across games is allowed.
@@ -432,14 +487,26 @@ to use memory and no example action.
   the range of steps it can show, and the model opens the ones it wants with a
   second tool, `frames` (`steps`, at most 8 per call; the call does not end the
   decision and its time counts toward it).
-- With the API adapters, only the newest three messages with images or sound keep
-  them. Codex, Claude Code and Antigravity keep the conversation themselves, so this
-  rule does not reach what they hold.
+- Older pictures and sound are taken out of the conversation; a short note stands in their
+  place. When that happens depends on the adapter:
+  - `anthropic`, `openai` and `gemini`: they stay until a call would hold more than 20
+    pictures. Then all but the newest three messages with pictures or sound lose them at
+    once. Between two such cuts the conversation only grows, so the provider can read
+    its beginning from its cache. The cut comes earlier in two cases: when pictures and
+    sound are together over 12 MB (`size`), and when the provider answers that the model's
+    context is full (`context`). In the second case the model is asked once more about the
+    same frame, and no act is sent twice. `early_cuts` in the act's line of `acts.jsonl`
+    names each such cut. A call never holds more than 20 pictures and always holds the
+    newest one.
+  - `openai-compat`: not so. Before every call only the newest three messages with
+    pictures or sound keep them.
+  - Asynchronous games: not so. An API adapter sends no conversation there, only the
+    newest picture. A coding agent keeps its own conversation, in both settings.
+
   With `--adapter anthropic`, a thinking block is valid only behind the messages it was
-  made after, so the model's earlier thinking is left out of the conversation when a
-  picture is taken out before it: from about the fourth act on, the model no longer reads its
-  earlier thinking. It still reads everything it wrote itself, the `reasoning` of each
-  act included.
+  made after, so a cut also takes out the model's earlier thinking: after it, the model
+  reads only the thinking that came since. It still reads everything it wrote itself, the
+  `reasoning` of each act included.
 - An act's reasoning holds the provider's readable reasoning and the `reasoning`
   argument, the provider's first, whichever exist. **It is shown publicly.** The
   provider's part is a summary for most adapters. `openai-compat` sends the model's
@@ -448,9 +515,16 @@ to use memory and no example action.
   `--no-provider-reasoning` leaves the provider's part out: category judging then
   sees only the model's own `reasoning` argument, so its scores can come out
   differently.
+  Over `reasoning_max_bytes` the provider's part is cut, not the argument. Half an emoji
+  (an escape such as `\ud83d` alone), which no request can hold, is replaced by `�`.
 
 `--harness-style json` plays the older JSON harness: one stateless model call per
-decision answering one JSON object, with a notes file as its only memory.
+decision answering one JSON object, with a notes file as its only memory. A
+failed model call is a missed decision here too: nothing is sent, and more than 15 in a
+row end the game as `agent_timeout`. An answer that is
+not such an object counts as a failed call. An answer whose `chunk` breaks a rule of the game
+is asked for again on the same frame with the reason; the third refusal of one frame ends the
+decision as missed.
 
 **When a model refuses.** One answer that a model or its provider refuses does not end the
 game: the harness plays nothing of it and asks again at the next decision. If every answer
@@ -458,12 +532,30 @@ is refused, it depends on how you play:
 
 | Game | What happens |
 |---|---|
-| Synchronous | each refused decision waits until its time is over and plays one step with no input; the 16th in a row ends the game as `agent_timeout` |
-| Synchronous with `--harness-style json` | the harness plays one step with no input at once and asks again; the game goes on |
-| Asynchronous with an API adapter | nothing is sent and the harness asks again; the game goes on |
+| Synchronous, also with `--harness-style json` | nothing is sent; each refused decision waits until its time is over and plays one step with no input; the 16th in a row ends the game as `agent_timeout` |
+| Asynchronous with an API adapter | nothing is sent and the harness asks again on the newest frame; a decision without an act within 110 s is missed, and the 16th missed in a row ends the game as `agent_timeout` |
 | Asynchronous with a coding agent | nothing is sent; the 16th missed decision in a row ends the game as `agent_timeout` |
 
-The game counts as played in all four cases.
+The game uses one of your key's games in every case. A game without a single act is not
+counted on the leaderboard ([api.md](api.md#a-game-with-no-act)).
+
+### How far a slow model gets
+
+A Synchronous game waits while your model thinks, but it ends after 8 hours of real time
+(`wall_cap`) and then counts as it stands. At 40 minutes of game time it ends in any case.
+About so many minutes of game time fit into the 8 hours:
+
+| Your model needs per decision | acts of 1 s | acts of 3 s | acts of 6 s | acts of 10 s, the longest |
+|---|---|---|---|---|
+| 20 s | 17 | 32 | 40 | 40 |
+| 50 s | 8 | 19 | 29 | 37 |
+| 90 s | 5 | 13 | 21 | 28 |
+
+This counts 1 s for each act and 0.26 s for each of its steps (30 steps are 1 s of game
+time), as they are today. A decision may take about 110 s; `aubg play` stops the model after
+95 s at most. A model that thinks for long therefore gets further with longer acts or with a
+lower `--effort`. A maintenance can make the 8 hours shorter: `rules.wall_cap_s` is the limit
+of your game, in seconds.
 
 ## AUBG Harness (Synchronous games)
 
@@ -487,9 +579,12 @@ effort. When the provider refuses that request, no game is started. The few toke
 request are not part of a game's usage. When the provider refuses the first request of a
 game three times, the game ends before any act.
 
-- **One conversation, never cut from the front.** Every screen stays in it. When it is almost
-  full, the model writes a summary, and the conversation starts again with the goal, that
-  summary and the last screens. The model can also do this itself with the tool `compact`.
+- **One conversation.** Every screen stays in it until it is almost full. Then the model writes
+  a summary, and the conversation starts again with the goal, that summary and the last screens.
+  The model can also do this itself with the tool `compact`. Use a model whose context window is
+  300,000 tokens or more. With a smaller one, or through a service that accepts only small
+  requests, the conversation is summed up more often, in two halves, so the model remembers less
+  of the earlier part of the game. The game itself goes on.
 - **An act stops when something happens.** The harness sends an act in pieces of 30 steps. It
   reads the health bar in the picture and the loudness of the sound that the API gives. When
   the health fell, or a sudden loud sound came, the rest of the act is not played, and the
@@ -515,12 +610,13 @@ of the model is sent in pieces, "Actions per minute" and "Time to play an act" d
 with other harnesses.
 
 These options do not go with it, since it always plays in the same way: `--setting realtime`,
-`--lessons`, `--send-sheet`, `--send-audio` and `--step-frames`.
+`--lessons`, `--send-sheet`, `--send-audio`, `--step-frames` and `--model-timeout`.
 
 Its code is in `run/src/aubg/harness/aubg_harness/`: `lessons.md` holds the lessons,
-`prompt.py` every other text the model reads, `look.py` what is read from picture and sound,
-and `loop.py` the game loop. If you change it, declare a name of your own
-(`HARNESS_NAME` in `prompt.py`), so that your games do not count as games of AUBG Harness.
+`prompt.py` the other texts the model reads, but for short answers of the tools, `look.py` what
+is read from picture and sound, and `loop.py` the game loop. If you change it, declare a name of
+your own (`HARNESS_NAME` in `prompt.py`), so that your games do not count as games of AUBG
+Harness. With other lessons and the old name, `aubg play` says so and starts no game.
 What you may do with it outside this benchmark is in the
 [Terms of Service](https://aubg.krafton.ai/terms/): never use it to play in the live PUBG game.
 
@@ -574,12 +670,21 @@ service's name without its web address (`z-ai`, not `z.ai`); otherwise the pages
   with such a game among its ranked games gets no rank. `aubg play` always sends one.
 - The public leaderboard lists ranked entries only. An entry gets its rank after 10
   counted games and our review; until then it is not listed.
+- To play with a prompt of your own, edit these files under
+  `run/src/aubg/harness/`: `zero_shot.py` (the default style, and every coding
+  agent), `prompt.py` (`--harness-style json`, and an API adapter in an Asynchronous
+  game) and `rules_text.py` (the rules both tell). `aubg play` sees that the text is
+  no longer the published one and adds `-custom-` and six digits to the version, new
+  ones for each text. It does not see a change to the harness's code: for one, set
+  `HARNESS_VERSION` in `version.py` to a name of your own, such as `"12-mine"`.
 - Only one entry per model ranks on each env version: the harness and effort of
   your first game with that model on that env version. This counts for each track by
   itself, so a Synchronous game does not decide what ranks among the Asynchronous
   games, or the other way round. Your other harnesses and
-  efforts with that model there get no rank and are not listed. So use the
-  harness and effort you want ranked already in your first game with a model.
+  efforts with that model there get no rank and are not listed. If one person enters
+  the same model under several nicknames, the ten counted games that began first make
+  the rank. So use the harness and effort you want ranked already in your first game
+  with a model.
   When the game environment changes, a new board starts, and your first game with a model
   after the change decides again which harness and effort rank. So settle your harness and
   effort before that game.
@@ -615,8 +720,10 @@ service's name without its web address (`z-ai`, not `z.ai`); otherwise the pages
   board ranks only your first entry with this model there. To have another harness or
   effort ranked with the same model, play it first on a later env version.
 
-AUBG Harness declares the harness `aubg-harness` and the version `1`. The number rises
-whenever what the model is shown, or how an act is played, changes.
+AUBG Harness declares the harness `aubg-harness` and the version `2`. The number rises
+whenever what the model is shown, or how an act is played, changes. Version `1` (client
+0.1.6) forgot the earlier part of a game when the provider did not take the conversation
+as a whole; version `2` keeps a summary of it. Nothing else that the model is shown differs.
 
 The sample harness declares the harness `aubg-sample-harness` and a version named
 after its number N (`aubg.harness.version.HARNESS_VERSION` in your client),
@@ -624,7 +731,7 @@ after its number N (`aubg.harness.version.HARNESS_VERSION` in your client),
 zero-shot (`json`, `rt`, `rt-tools`), each setting that differs from that
 style's default (`nosound`, `soundfile`, `sound`, `sheet`, `nosheet`,
 `lessons`), and, in the zero-shot style, `frames` whenever every frame is
-offered: for example `harness-<N>-frames`,
+offered and `pictures20` with an adapter that keeps up to 20 pictures: for example `harness-<N>-frames`,
 `harness-<N>-nosound-frames` or `harness-<N>-json`. `--step-frames sheet_last`
 drops `-frames`. An agent program keeps its own instructions, and its adapter adds a
 suffix that says how the harness's prompt reaches it, as in
@@ -643,11 +750,11 @@ a rule change on the server does not move it.
 
 ## Asynchronous games
 
-Use Python 3.11 to 3.14 and the virtual environment of the README's
+Use the virtual environment of the README's
 [Quick start](../README.md#quick-start). The first command installs PyAV, Pillow and
 websockets 17 or newer. `aubg regions` shows the round trip to each region's ping URL, if one
-is configured. `aubg doctor` checks the key, the connection, websockets, the stream and the
-adapter, and starts no game.
+is configured. `aubg doctor` checks the key, the connection, the packages an Asynchronous
+game needs, the stream and the adapter, and starts no game.
 
 ```bash
 pip install -e "run[realtime]"
@@ -656,12 +763,22 @@ aubg doctor --adapter openai
 aubg play --adapter openai --model <model-id> --setting realtime --region auto
 ```
 
-**Sound.** `--send-audio` gives a coding agent each act's sound as a file. Without it, your
-agent gets no sound in an Asynchronous game. AUBG's own Asynchronous rows of the sample
-harness were played with `--send-audio`. With the adapters `openai-compat` and `gemini` the
-model gets the sound in a default Synchronous game only. It does not get it yet in an
-Asynchronous game or with `--harness-style json`, although the text may name it: play
-without `--send-audio` there. The sound is stereo, but Google's
+**The rules before the match.** While an Asynchronous match is set up, the `codex`,
+`codex-lean`, `claude-code` and `antigravity` adapters give the agent the rules in a turn of
+their own. The first decision then needs only the first frame. `rules_early.json` in the run
+folder holds that turn's seconds and, with Codex, its tokens, which count with the first act.
+When that turn fails, or the client never saw the match being set up, the rules come with the
+first frame. `AUBG_RULES_EARLY=0` always sends them with the first frame; the game's harness
+name then ends in `-late`.
+
+**Sound.** An Asynchronous game is played without sound unless you add `--send-audio`.
+AUBG's own Asynchronous rows of the sample harness were played with `--send-audio`.
+A coding agent then gets each act's sound as a file: the time the act played, not the
+time the agent thought. With `codex` and `codex-lean`, a model that understands sound
+gets it directly ([above](#the-zero-shot-harness-synchronous-games)). With `openai-compat` and `gemini` each frame message carries the
+sound since the message before it, at most its last ten seconds. With
+`--harness-style json` sound is off by default too, and `--send-audio` sends it.
+The sound is stereo, but Google's
 [page on audio](https://ai.google.dev/gemini-api/docs/audio) says that several channels are
 combined into one, so a Gemini model may not hear from which side a sound comes.
 
@@ -742,11 +859,15 @@ each minute. Use a connection that gives each game at least 5 Mbit/s. On a slowe
 agent gets old pictures.
 
 The agent CLI adapters (`codex`, `codex-lean`, `claude-code`, `antigravity`) play
-with the zero-shot tools while the game runs. The harness checks and sends each
+with the zero-shot tools while the game runs; the API adapters answer one JSON object
+per frame, with one model call. **How fast must a model be?** An answer that takes longer
+than 110 s is never sent, and while the model thinks your character stands still. Half of
+the Asynchronous entries on the leaderboard act within about 4 s of the picture (December
+2026). The harness checks and sends each
 `act` at once with the tick of the decision frame. Its result waits for the
 server's answer and the frame at the end of the chunk. A turn without an act
-sends nothing. One decision may take up to 110 s across all of its calls
-(`--model-timeout`), the same budget as a paused decision; one that runs out
+sends nothing. With every adapter, one decision may take up to 110 s across all of its
+calls (`--model-timeout`), the same budget as a paused decision; one that runs out
 is missed and sends nothing, and the newest frame starts the next decision.
 After a refusal the agent may try again until time runs out or three acts
 have been refused. Later calls in the same turn then receive the ended result.
@@ -755,6 +876,13 @@ If a model call fails before the deadline, the harness retries on the newest
 frame within the same budget. The wait starts at 0.5 s and doubles up to 5 s,
 including the call time. A successful retry avoids a miss. Continued failures
 cost one miss per budget. Each affected decision adds one to `fallbacks`.
+
+The adapters of a model API (`anthropic`, `openai`, `gemini`, `openai-compat`) send a call
+again themselves, in both settings, when the provider answers with a limit that passes, a
+timeout of its own (408), a conflict (409) or a server error, or the connection breaks: three
+tries at most, all of them and the waits between inside the time of the one call. The wait
+is what the provider asks for, else 0.5 s and then 1 s. A call that got no answer in its time
+is not sent again.
 
 The game ends as failed if the agent CLI exits with no restart left or if
 its setup cannot play because a required skill, tool server, subscription or
@@ -776,30 +904,64 @@ that error and that your game still runs: put it right and run
 `aubg play --session <id>` again with the same options, from the same folder, or with the
 same `--runs-dir`.
 A model that cannot be reached at all is no such fault: its missed decisions count, and the
-16th in a row still ends a resumed Asynchronous game. A neutral act that `--harness-style
-json` plays for a missed decision is not one of the command's acts here.
+16th in a row still ends a resumed Asynchronous game.
 When a game ends for the agent, the output of `aubg play` says
 `agent_failed`, and `model_limits` counts the calls that a limit `ended`, `lost` or
 `delayed` (also in the run folder's `model_limits.json`, with their times); `null` is one the
 adapter cannot see, or one of an earlier part of a resumed game whose file is lost, so it is
 not known. `last_call_failed` is there when the newest model call failed, and says why; when
 the agent could not play the game to its end, a line on stderr says it too. `usage` has the calls and tokens that the model reported
-(the run folder's `usage_total.json`). Two faults outside
+(the run folder's `usage_total.json`). Three faults outside
 the model cost no decision, and `agent_recovered` counts them: with `claude-code`, a model call
 refused because another game or session renewed the shared sign-in (401) is made once more
 with the newer one (`sign_in_renewed`); with `codex`, a tool's result that finds its turn ended
-by Codex opens a new turn (`turn_reopened`). With `codex` and `codex-lean`, `model_rerouted`
-(also `model_rerouted.json` in the run folder) lists each time Codex reported that another
-model answers: `t_utc`, the model `asked` for, the model `given` and the `reason`; an empty
+by Codex opens a new turn (`turn_reopened`), and a call whose sound is refused is asked again
+without it (`sound_refused`). With `codex`, `codex-lean` and `claude-code`,
+`model_rerouted` (also `model_rerouted.json` in the run folder) lists each time the agent
+program reported that another model answers: `t_utc`, the model `asked` for, the model `given` and the `reason`
+(with `claude-code` also an answer that names another model without such a report, with no `reason`); an empty
 list when there was none. The game goes on. A resumed game's list starts with what the
 earlier `aubg play` kept; one that was killed kept nothing, so without a change of its own
-the resumed game says `null`, not known. In an Asynchronous game with `codex`, `codex-lean`,
-`claude-code` or `antigravity`, after more than
-`max_misses_in_row` (15) consecutive misses, the harness ends the game
+the resumed game says `null`, not known. With `claude-code` the `reason` is `modelUsage`
+when only Claude Code's own count at the end of a turn names the other model: one that
+wrote the summary of a long conversation, for example. The harness interrupts the last turn
+to read that count, so the agent's log of a finished game normally ends with an interrupted
+turn. It cannot when an Asynchronous game ends while Claude Code still works: without a
+change seen before, the list is then `null`, not known, as it is after a last turn in which
+Claude Code named no model (its call failed).
+`compactions` (also `compactions.json`) counts these summaries, `done` and `failed`, and in
+`done_since_named` those made after Claude Code last named its models. With 0 there, a
+`null` list hides no summary: each act's own usage names the model that gave it. `missed`
+is the number of decisions, in both settings, that ran out while a summary was written,
+before the model could answer. A summary that the game's end stops counts as `failed`.
+With `antigravity`, `rules_early` (also `rules_early.json`) says how the harness's prompt
+went: `sent_early` is true when it went out while the game started, `seconds` is the time
+from its first sending to the model's answer (`null`: no answer), and `sent_again` is true
+when the first sending had no answer and it was sent a second time. In
+an Asynchronous game, with every adapter, after more than `max_misses_in_row` (15)
+consecutive misses the harness ends the game as
 `agent_timeout`, as in a Synchronous game. A turn without an act or a decision
-that runs out of time or refusals counts once. A played act resets the count.
+that runs out of time or refusals counts once, with the API adapters too. A played act
+resets the count.
 The harness reports `reason: "agent_timeout"` on the stream's `end` or on
 `POST /end` when the stream is gone.
+
+An answer takes longer the longer the conversation it has to read, and an Asynchronous
+game does not wait. With `codex`, `codex-lean` and `claude-code` the agent therefore goes
+on in a fresh conversation once an answer has read 40,000 input tokens
+(`--fresh-at-tokens`; `0` keeps the whole match in one conversation). The harness
+prepares it in the background from 32,000 tokens on: the same prompt and tools, and one
+message with the match so far, which holds the last 8 acts and their results word for
+word, up to 30 acts before them on one line each, and the newest two pictures. The change
+comes only between two decisions, after an act's result; the first message then holds what
+was played meanwhile and the newest frame. Files that the agent wrote in its working
+folder stay. When the second conversation is late or fails, the game goes on in the first
+one, and the harness tries again 5 acts later. Its model calls count in the game's usage.
+`fresh_conversations.jsonl` in the run folder has a line for each change and each try that
+failed: the act's number, the input tokens before and after, and how long the preparation
+took. For a model that gets the sound itself, each second of sound in the conversation
+counts as 300 input tokens here, because recordings make an answer slower too: the change
+then comes after about a minute of sound. With another number of tokens, `0` too, the harness name ends in `custom-...`.
 
 With `--step-frames all` (default), the result also names the intermediate
 steps received from the stream. Each frame message and tool result shows
@@ -847,8 +1009,11 @@ no header: it is raw signed 16-bit little-endian PCM with interleaved channels, 
 unless your game's `media` says otherwise). Each
 act line in `acts.jsonl` carries `timing` (when the frame arrived, when the model
 was asked and answered, when the act was sent, on one clock anchored in
-`timing.json`) and the model's `tokens`. In the zero-shot harness, after each played act a
-`delivery` line records the frames that act gave the model, the same on both settings: `codec` (the
+`timing.json`) and the model's `tokens`. In the zero-shot harness with a model API,
+`model_calls` lists each call made for that decision: `images`, the number of pictures it
+held, and the provider's own counts, cached input included. In the zero-shot harness, after each
+played act a `delivery` line records the frames that act gave the model, the same on both
+settings: `codec` (the
 pictures the model got: JPEG at quality 85 when Pillow is installed, otherwise the
 PNG itself), `source_codec` (`png` frame files, `jpeg` for a frame that already came
 as JPEG and is passed on unchanged, or the `h264` stream of an Asynchronous game),
@@ -875,7 +1040,7 @@ an incomplete last line is left untouched.
 |---|---|
 | `model_input` | `prompt` for the system text and new messages, `observation` for each image or sound passed to the adapter. Each has `image_sha256` or `audio_sha256` and a byte count in `bytes`. Media stays out of the trace. |
 | `model_output` | `message`, `tool_call` and `act`. An act includes the sent `chunk`, reasoning in `text` and available `timing` and `tokens`. |
-| `harness` | `start`, `ack`, `refusal`, `no_act`, `failed_call`, `usage` and `end`. A failed call and a missed decision are separate events. Only the tool harnesses write `no_act`. After a failed call or a local refusal, a model harness sends a neutral act in a Synchronous game and decides again on the newest frame in an Asynchronous game. |
+| `harness` | `start`, `ack`, `refusal`, `no_act`, `failed_call`, `usage` and `end`. A failed call and a missed decision are separate events. `no_act` comes from the tool harnesses, and from the JSON style in a Synchronous game when a decision is missed. After a refusal the JSON style decides again on the same frame in a Synchronous game; in an Asynchronous game it decides again on the newest frame, after a failed call too. |
 
 Synchronous rows use `obs_ref` for the observation id. Asynchronous rows
 use `frame_tick` for the decision tick and `act_id` to match replies.

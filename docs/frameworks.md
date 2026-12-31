@@ -18,6 +18,9 @@ grows, and the picture does not travel through a tool. Put your names in `AGENT`
 If you want an agent that calls tools, give it one tool of your own that plays a chunk, or
 connect it to `aubg mcp` ([mcp.md](mcp.md)). Then read the rest of this page.
 
+Your harness may use helper programs, for example one that finds things in the picture, if
+they read only the picture and the data that this client or the documented API gives.
+
 ## Check that your model gets the picture
 
 With many providers you talk through a Chat Completions endpoint. Its tool messages carry
@@ -37,9 +40,11 @@ seeing the game.
 **The repair:** put the frame into a user message that follows the tool result. The sample
 harness does the same with these providers.
 
-**Through a proxy** such as LiteLLM, start `aubg play --adapter openai-compat` with
-`--no-send-audio`, and check the picture again. A proxy can turn a message that holds sound
-into plain text, and the picture is lost with it.
+**Through a proxy** such as LiteLLM, leave `--send-audio` out of `aubg play
+--adapter openai-compat`, or check it first: `aubg doctor --adapter openai-compat
+--compat-base-url <address> --model <name> --send-audio` asks your model what a picture shows
+that comes with a sound. A proxy can turn a message that holds sound into plain text, and the
+picture is lost with it.
 
 ## Code to start from
 
@@ -187,7 +192,8 @@ off.
 - **Raise the time limit of a tool call** above the 50 seconds that `observe` can wait.
 - **Remove old pictures yourself.** A framework usually keeps every picture of the
   conversation, so each call costs more than the one before, until the provider refuses the
-  request. The sample harness keeps the pictures of the newest three messages.
+  request. The sample harness does it too
+  ([when](harness.md#the-zero-shot-harness-synchronous-games)).
 
 ## Names and usage
 
@@ -206,4 +212,4 @@ differently, so do the picture check in any case.
 | Vercel AI SDK 7.1.20 with `@ai-sdk/openai-compatible` 3.0.112 | a picture in a tool result is sent as text; a run stops after 1 step | the frame in a user message; `stopWhen` |
 | LangChain 1.7.1 with langchain-openai 1.8.11 | with Chat Completions and `aubg mcp`, the picture goes out inside a tool message, which a provider can refuse: the run then ends and the game stays open | `use_responses_api=True` where your provider has it, or one call for each picture |
 | smolagents 1.26.1 and 1.26.2 | it asks for every argument of the `aubg mcp` tools, also the optional ones; an agent stops after 20 steps | one call for each picture, or a tool of your own; not `aubg mcp`; `max_steps`. It needs a provider that reports token counts: without them each call is an error |
-| LiteLLM 1.115.0, DeepSeek route | a message with a picture and sound becomes plain text | `--no-send-audio` |
+| LiteLLM 1.115.0, DeepSeek route | a message with a picture and sound becomes plain text | no `--send-audio` |

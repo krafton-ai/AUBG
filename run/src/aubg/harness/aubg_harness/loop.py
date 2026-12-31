@@ -4,7 +4,8 @@ It differs from the sample harness (:mod:`aubg.harness.tool_loop`) in how it pla
 
 * The conversation is never cut from the front: every screen stays. When it is almost
   full, the model writes a summary, and the conversation starts again with the goal, that
-  summary and the last screens. The model may also do this itself (``compact``).
+  summary and the last screens. The model may also do this itself (``compact``). One that
+  the provider does not take whole is summed up in two halves.
 * An act is sent in pieces, and stops when the health bar fell or a sudden loud sound came.
 * An act that comes too late plays on the screen the game has gone on to, and its result
   says so.
@@ -119,7 +120,13 @@ def prepare(adapter: Any) -> None:
     try:
         import_module(LOOK)
     except ImportError as exc:
-        raise AdapterError(install_hint(prompt.HARNESS_NAME)) from exc
+        raise AdapterError(install_hint(prompt.OURS)) from exc
+    if prompt.HARNESS_NAME == prompt.OURS and not prompt.lessons_are_ours():
+        raise AdapterError(
+            f"lessons.md is not the one of {prompt.OURS} version {prompt.VERSION}. To play "
+            "with lessons of your own, give the harness a name of your own first: "
+            "HARNESS_NAME in run/src/aubg/harness/aubg_harness/prompt.py"
+        )
     keep_whole(f"aubg-{uuid.uuid4().hex}")
 
 
@@ -301,6 +308,7 @@ class AubgHarness(ZeroShotHarness):
         self._calls = 0  # tool calls in a row that played nothing
         self._refused_acts = 0  # in a row
         self._new_since_summary = True
+        self._summary = ""  # the last one: it holds what is in no conversation any more
         self._screen_now = b""  # the picture of the frame that waits for an act
         self._fetch = ThreadPoolExecutor(2, thread_name_prefix="aubg-sound")
 
@@ -321,6 +329,7 @@ class AubgHarness(ZeroShotHarness):
                 summary = (store.dir / SUMMARY_FILE).read_text("utf-8")
             except (OSError, ValueError):
                 summary = ""
+            self._summary = summary
             notes = (store.dir / "notes").is_dir()
             text += "\n\n" + prompt.resumed_text(summary, notes=notes)
         self._see(store, obs)
@@ -426,7 +435,7 @@ class AubgHarness(ZeroShotHarness):
         def ask(given: list[Turn], *, no_tools: bool = False) -> ModelTurn:
             return self._ask(system, tools, given, d, no_tools=no_tools)
 
-        tries, noes, compacted = 0, 0, False
+        tries, noes, busy, compacted = 0, 0, 0, False
         while True:
             try:
                 if not compacted and self._size(turns) >= FULL_TOKENS:
@@ -439,7 +448,7 @@ class AubgHarness(ZeroShotHarness):
                 raise
             except AdapterError as failed:
                 err = failed
-            if CONTEXT_FULL.search(str(err)) and not compacted:
+            if _too_long(err) and not compacted:
                 try:
                     self._compact(store, ask, turns)
                     compacted = True
@@ -460,9 +469,22 @@ class AubgHarness(ZeroShotHarness):
                     ):  # nothing has played: such a game is not counted
                         raise AdapterFatal(str(err) + ENDS_GAME) from err
                 elif noes >= MAX_NOES and not compacted:
-                    # Something in the conversation is not taken: go on without it.
-                    self._restart(store, turns, prompt.NO_SUMMARY)
-                    compacted = True
+                    # Something in the conversation is not taken, too many pictures for
+                    # example: go on without it, from a summary of its halves.
+                    try:
+                        self._compact(store, ask, turns, whole=False)
+                        compacted = True
+                    except AdapterFatal:
+                        raise
+                    except AdapterError as again:
+                        # Busy, not a no: the conversation stays, and its summary is asked
+                        # for again after the wait; not forever, a fault may never pass, and
+                        # not after a call that ran out of time: each one takes minutes.
+                        err, busy = again, busy + 1
+                        if again.timed_out or busy >= MAX_NOES:
+                            said = self._summary or prompt.NO_SUMMARY
+                            self._restart(store, turns, said)
+                            compacted = True
             store.log_act({"obs_id": d.obs.obs_id, "model_error": str(err)})
             view = self._look_at(sid)
             if view is not None and (view.ending or view.state in TERMINAL_STATES):
@@ -510,26 +532,38 @@ class AubgHarness(ZeroShotHarness):
         return self._counted + sum(estimate(t) for t in turns[self._counted_turns :])
 
     def _compact(
-        self, store: RunStore, ask: Callable[..., ModelTurn], turns: list[Turn]
+        self,
+        store: RunStore,
+        ask: Callable[..., ModelTurn],
+        turns: list[Turn],
+        *,
+        whole: bool = True,
     ) -> None:
-        """Ask the model for a summary of the conversation and start again from it."""
+        """Ask the model for a summary of the conversation and start again from it. Not
+        ``whole``: the provider has refused the conversation as it is."""
         report("The conversation is almost full; the model sums it up.")
-        parts = [turns]
-        end = end_that_fits(turns, FULL_TOKENS // 2)
-        if 0 < len(end) < len(turns):  # for when even this one call is too long
-            parts.append([UserTurn(self._goal), *end])
-        summary = ""
-        for part in parts:
+
+        def sum_up(part: list[Turn]) -> str:
+            """The summary, or nothing when the provider does not take this part."""
             asked = [*part, UserTurn(prompt.SUMMARY_PROMPT)]
             try:
-                summary = ask(asked, no_tools=True).assistant.text.strip()
-                break
+                return ask(asked, no_tools=True).assistant.text.strip()
             except AdapterFatal:
                 raise
             except AdapterError as err:
-                if not CONTEXT_FULL.search(str(err)):
-                    raise
-        self._restart(store, turns, summary or prompt.NO_SUMMARY)
+                if _too_long(err) or _answered_no(err):
+                    return ""
+                raise
+
+        summary = sum_up(turns) if whole else ""
+        # The later half, by what comes after the goal; the first one holds an earlier
+        # summary, so what happened before is in both.
+        end = end_that_fits(turns, sum(estimate(t) for t in turns[1:]) // 2)
+        if not summary and 0 < len(end) < len(turns):
+            early = sum_up(turns[: -len(end)]) or self._summary
+            told = [UserTurn(prompt.SUMMARY_LEAD + early)] if early else []
+            summary = sum_up([UserTurn(self._goal), *told, *end]) or early
+        self._restart(store, turns, summary or self._summary or prompt.NO_SUMMARY)
 
     def _compact_call(self, call: ToolCall) -> tuple[str, str | None]:
         """The model's own compaction: what it is told, and its summary if it may."""
@@ -563,6 +597,7 @@ class AubgHarness(ZeroShotHarness):
         self._counted = self._counted_turns = 0
         self._new_since_summary = False
         if summary != prompt.NO_SUMMARY:  # for a command that resumes this game
+            self._summary = summary
             store.write_atomic(SUMMARY_FILE, summary.encode())
 
     # ------------------------------------------------------------- the other tools
@@ -816,10 +851,11 @@ class AubgHarness(ZeroShotHarness):
                 if obs.obs_id == d.obs.obs_id:  # not late: the server holds this frame
                     self.client._sleep(RETRY_S[0])
                     continue
-                now = self.clock()
-                d.obs, d.at, d.timing.obs_received = obs, now, now
+                # The timing keeps the arrival of the frame the model answered.
+                d.obs, d.at = obs, self.clock()
                 self._see(store, obs)  # a hit while the game went on is not the act's
                 if unsure:
+                    self._acts_in_doubt += 1  # the game may have one act more
                     raise _Unsure from err  # sent again, it could play twice
                 done.late += 1
                 summary.missed += 1
@@ -888,9 +924,19 @@ def _answered_no(err: AdapterError) -> bool:
     same request would get again; not a lost line, a rate limit or a call out of time."""
     if err.limited or err.timed_out:
         return False
+    return err.__cause__ is None or _status(err) in (400, 413, 422)
+
+
+def _status(err: AdapterError) -> Any:
+    """The provider's HTTP status, when the error has one."""
     cause = err.__cause__
-    status = getattr(cause, "status_code", None) or getattr(cause, "code", None)
-    return cause is None or status in (400, 413, 422)
+    return getattr(cause, "status_code", None) or getattr(cause, "code", None)
+
+
+def _too_long(err: AdapterError) -> bool:
+    """Whether the provider said that the conversation is too long, in tokens or (413) in
+    bytes."""
+    return _status(err) == 413 or bool(CONTEXT_FULL.search(str(err)))
 
 
 def _image(data: bytes) -> ImageInput:

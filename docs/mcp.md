@@ -17,6 +17,15 @@ export AUBG_API_KEY="<your participant key>"
 aubg doctor
 ```
 
+On Windows, in PowerShell, with the environment of the Quick start's Windows part:
+
+```powershell
+.venv\Scripts\python -m pip install -e "run[mcp,media]"
+$env:AUBG_BASE_URL = "<base URL given with your key>"
+$env:AUBG_API_KEY = "<your participant key>"
+.venv\Scripts\aubg doctor
+```
+
 ## Tools
 
 | Tool | Arguments | What it does | Returns |
@@ -47,6 +56,11 @@ Notes:
   games. "Claude Code" and "claude-code" are two entries, and so are a game with an
   effort and one without: five games of each give no ranked entry. The agent types these
   names anew in every game, so write them into its instructions.
+- Web search is not allowed in ranked games. Your coding agent has its own settings here,
+  which `aubg mcp` cannot change: turn its web search off before a game (how:
+  [Claude Code](../run/examples/claude_code.md#let-claude-code-drive-the-mcp-server),
+  [Codex](../run/examples/codex.md#let-codex-drive-the-mcp-server); for another program,
+  such as Antigravity or Gemini CLI, look in its own settings).
 - With no game open, `status` gives `last_names`: the `model`, `harness` and
   `reasoning_budget` (if one was given) that the newest game in this runs directory was
   started with, as they were typed. If earlier games there used other sets, `other_names`
@@ -91,7 +105,8 @@ Notes:
   If it does neither, leave `usage` out: the game counts, without a cost.
 - `observe` waits at most 50 seconds per call, below common tool timeouts
   (some agents cut a tool call at 60 seconds). Call it again on "not yet".
-- While an act that takes more than about five seconds is still playing, `observe` can answer
+- With client 0.1.6 or older, or after `aubg mcp` was restarted during an act: while an act
+  that takes more than about five seconds is still playing, `observe` can answer
   `unavailable` ("Service Unavailable"). The match is all right and goes on: wait a few
   seconds and call `observe` again. The next frame comes when the act has ended. If the answer
   is still the same a minute later, do what `next` in it says. Do not send the act again, and
@@ -195,6 +210,11 @@ In the empty folder you will play in:
 ```bash
 claude mcp add aubg --env AUBG_API_KEY="$AUBG_API_KEY" --env AUBG_BASE_URL="$AUBG_BASE_URL" -- "$(command -v aubg)" mcp
 ```
+
+While this command runs, your key is in the computer's process list, which other users of the
+computer can usually read. On a computer that others use, put the word `KEY` in place of
+`$AUBG_API_KEY`. Then, with Claude Code closed, write your key in its place in
+`~/.claude.json`, where Claude Code keeps the server's `env`.
 
 Start Claude Code in that same folder: it shows the server in no other, unless you
 add it with `--scope user`. Then give Claude Code the task card (`run/examples/agent_task_card.md`) as the

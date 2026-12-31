@@ -31,10 +31,13 @@ Code and Antigravity update themselves, so your version can be newer.
 
 ## One game, with the same settings
 
+The base URL ends in `/v0`. `AUBG_AGENT_ISOLATION=required` works on Linux only; it needs the
+client's `isolation` extra, and `claude-code` also needs `socat`.
+
 ```bash
-export AUBG_BASE_URL="<base URL given with your key>"   # ends in /v0
+export AUBG_BASE_URL="<base URL given with your key>"
 export AUBG_API_KEY="<your participant key>"
-export AUBG_AGENT_ISOLATION=required   # Linux; needs the "isolation" extra; claude-code also socat
+export AUBG_AGENT_ISOLATION=required
 aubg play --adapter claude-code --model claude-opus-5-5 --effort max \
   --step-frames all --label "claude-opus-5-5 + claude code (max)"
 ```
@@ -54,8 +57,8 @@ its example page says.
 
 ## The harness version
 
-The official games were played with harness 11. The current client plays harness 11. Without
-isolation your games declare the same name without `-isolated1`. Every harness
+The official games played harness 11. The current client plays harness 12. Without
+isolation the name of your games has no `-isolated1`. Every harness
 version pools into the same board entry of its model, harness and effort
 ([harness.md](harness.md#leaderboard-rows)).
 

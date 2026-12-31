@@ -9,11 +9,12 @@ no summary comes back, the model's own ``reasoning`` field is used.
 from __future__ import annotations
 
 import base64
-import time
 from typing import Any
 
+from aubg.act import whole_text
 from aubg.adapters.base import (
     KEY_CHECK_S,
+    MAX_PICTURES,
     AdapterError,
     AssistantTurn,
     ConverseInput,
@@ -25,10 +26,10 @@ from aubg.adapters.base import (
     Turn,
     UserTurn,
     call_failed,
+    call_in_time,
     check_key,
     count_images,
-    decision_from_answer,
-    extract_json_object,
+    decision_from_text,
     model_missing,
     parse_arguments,
     safeguard_stop,
@@ -41,10 +42,13 @@ from aubg.wire.models import ReasoningKind, Usage
 
 class OpenAIAdapter:
     name = "openai"
-    limits_seen = ("ended", "lost")  # the SDK retries a short 429 unsaid
+    limits_seen = ("ended", "lost", "delayed")
+    limit_refusals = 0  # how many calls so far met a limit and were sent again
     provider = "openai"
+    max_pictures = MAX_PICTURES
     #: Sound input through the Responses API is not used here.
     accepts_audio = False
+    counts_every_call = True
 
     def __init__(
         self,
@@ -68,7 +72,8 @@ class OpenAIAdapter:
                 raise AdapterError(install_hint("openai")) from exc
             try:
                 client = openai.OpenAI(
-                    api_key=api_key or env_setting("OPENAI_API_KEY") or None
+                    api_key=api_key or env_setting("OPENAI_API_KEY") or None,
+                    max_retries=0,  # call_in_time sends again
                 )
             except openai.OpenAIError as exc:
                 raise AdapterError("no model key: set OPENAI_API_KEY") from exc
@@ -103,15 +108,18 @@ class OpenAIAdapter:
         harness declares it as the game's reasoning budget."""
         return self._effort
 
-    def _failed(self, exc: Exception) -> AdapterError:
-        # OPENAI_BASE_URL can point the library at another provider.
+    def _own_address(self) -> bool:
+        """Whether calls go to OpenAI: OPENAI_BASE_URL can name another provider."""
         url = getattr(self._client, "base_url", None)
         host = getattr(url, "host", None) or "api.openai.com"
+        return host == "api.openai.com" or host.endswith(".api.openai.com")
+
+    def _failed(self, exc: Exception) -> AdapterError:
         return call_failed(
             exc,
             model=self.model,
             answered=self._answered,
-            quota_code=host == "api.openai.com" or host.endswith(".api.openai.com"),
+            quota_code=self._own_address(),
         )
 
     def decide(self, inp: DecisionInput) -> Decision:
@@ -136,17 +144,19 @@ class OpenAIAdapter:
                     "strict": False,
                 }
             },
-            "timeout": inp.timeout_s,
         }
         if self._effort:
             # verify against the SDK docs: reasoning.effort / reasoning.summary
             kwargs["reasoning"] = {"effort": self._effort, "summary": self._summary}
-        t0 = time.monotonic()
         try:
-            resp = self._client.responses.create(**kwargs)
+            resp, retries, wall = call_in_time(
+                self,
+                lambda left: self._client.responses.create(**kwargs, timeout=left),
+                inp.timeout_s,
+                quota_code=self._own_address(),
+            )
         except Exception as exc:  # the SDK raises many error types
             raise self._failed(exc) from exc
-        wall = time.monotonic() - t0
         self._answered = True
 
         summaries: list[str] = []
@@ -169,18 +179,19 @@ class OpenAIAdapter:
             calls=1,
             input_tokens=getattr(u, "input_tokens", None),
             cached_input_tokens=getattr(in_d, "cached_tokens", None),
+            cache_write_input_tokens=getattr(in_d, "cache_write_tokens", None),
             output_tokens=getattr(u, "output_tokens", None),
             reasoning_tokens=getattr(out_d, "reasoning_tokens", None),
             image_inputs=len(inp.images),
             model_wall_s=round(wall, 3),
             billing="api",
         )
-        return decision_from_answer(
-            extract_json_object(text),
+        return decision_from_text(
+            text,
             provider_reasoning="\n\n".join(summaries) or None,
             provider_kind=ReasoningKind.summary,
             usage=usage,
-            raw_text=text,
+            retries=retries or None,
         )
 
     # ------------------------------------------------------- tool conversation
@@ -242,11 +253,9 @@ class OpenAIAdapter:
                 for t in inp.tools
             ],
             "tool_choice": "none" if inp.no_tools else "auto",
-            "timeout": inp.timeout_s,
         }
         if self._effort:
             kwargs["reasoning"] = {"effort": self._effort, "summary": self._summary}
-        client = self._client
         if self._whole:
             kwargs |= {
                 "parallel_tool_calls": False,
@@ -257,22 +266,25 @@ class OpenAIAdapter:
             }
             if self._effort:
                 kwargs["reasoning"]["context"] = "all_turns"
-            client = client.with_options(max_retries=0)
         else:
             kwargs["max_output_tokens"] = self._max_out
-        t0 = time.monotonic()
         try:
-            resp = client.responses.create(**kwargs)
+            resp, retries, wall = call_in_time(
+                self,
+                lambda left: self._client.responses.create(**kwargs, timeout=left),
+                inp.timeout_s,
+                quota_code=self._own_address(),
+                once=self._whole is not None,
+            )
         except Exception as exc:  # the SDK raises many error types
             raise self._failed(exc) from exc
-        wall = time.monotonic() - t0
         self._answered = True
 
         summaries: list[str] = []
         calls: list[ToolCall] = []
         raw: list[dict[str, Any]] = []
         for item in getattr(resp, "output", None) or []:
-            raw.append(_item_dict(item))
+            raw.append(whole_text(_item_dict(item)))
             kind = getattr(item, "type", None)
             if kind == "reasoning":
                 for part in getattr(item, "summary", None) or []:
@@ -294,6 +306,7 @@ class OpenAIAdapter:
             reasoning_kind=ReasoningKind.summary,
             usage=self._usage(resp, wall, count_images(inp.turns)),
             stop_reason=status,
+            retries=retries or None,
         )
 
     def _usage(self, resp: Any, wall: float, images: int) -> Usage:
@@ -306,6 +319,7 @@ class OpenAIAdapter:
             calls=1,
             input_tokens=getattr(u, "input_tokens", None),
             cached_input_tokens=getattr(in_d, "cached_tokens", None),
+            cache_write_input_tokens=getattr(in_d, "cache_write_tokens", None),
             output_tokens=getattr(u, "output_tokens", None),
             reasoning_tokens=getattr(out_d, "reasoning_tokens", None),
             image_inputs=images,
@@ -337,5 +351,7 @@ def _item_dict(item: Any) -> dict[str, Any]:
         return dict(item)
     dump = getattr(item, "model_dump", None)
     if callable(dump):
-        return dump(exclude_none=True)
+        # by_alias: the package's name for the field ``async`` is ``async_``, which
+        # OpenAI refuses.
+        return dump(exclude_none=True, by_alias=True)
     return {k: v for k, v in vars(item).items() if v is not None}

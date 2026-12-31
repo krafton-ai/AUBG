@@ -210,6 +210,52 @@ def write_rate_limits(store: Any, adapter: Any) -> None:
         store.write_json("rate_limits.json", limits)
 
 
+def write_compactions(
+    store: Any, adapter: Any, resumed: bool = False
+) -> dict[str, int] | None:
+    """Write how many summaries of a long conversation the agent program made and how
+    many failed, and the decisions that ran out meanwhile
+    (``compactions``, when the adapter counts them), to the run folder as
+    ``compactions.json``, with those of an earlier ``aubg play`` of the same game.
+    ``null`` is "not known": what the earlier one had is lost. Called once, when the
+    play ends. Local only: nothing of it goes to the server."""
+    counted = getattr(adapter, "compactions", None)
+    if not isinstance(counted, dict):
+        return None
+    said: dict[str, int] | None = dict(counted)
+    if resumed:
+        try:
+            before = json.loads(store.path("compactions.json").read_text("utf-8"))
+            said = {key: value + int(before[key]) for key, value in counted.items()}
+        except (OSError, ValueError, TypeError, KeyError):
+            said = None
+    store.write_json("compactions.json", said)
+    return said
+
+
+def write_rules_early(
+    store: Any, adapter: Any, resumed: bool = False
+) -> dict[str, Any] | None:
+    """Write how the harness's prompt went (``rules_early``, when the adapter keeps
+    it: ``sent_early``, ``seconds`` to the model's answer, ``sent_again``) to the run
+    folder as ``rules_early.json``. What the file says already stays: a game that goes
+    on with another ``aubg play`` keeps the start's. ``null`` is "not known": the start's
+    is lost. Called once, when the play ends. Local only: nothing of it goes to the
+    server."""
+    kept = getattr(adapter, "rules_early", None)
+    if not isinstance(kept, dict):
+        return None
+    try:
+        before = json.loads(store.path("rules_early.json").read_text("utf-8"))
+    except FileNotFoundError:
+        before = None if resumed else {}
+    except (OSError, ValueError):
+        before = None
+    said = {**kept, **before} if isinstance(before, dict) else None
+    store.write_json("rules_early.json", said)
+    return said
+
+
 def write_model_rerouted(
     store: Any, adapter: Any, resumed: bool = False
 ) -> list[dict[str, Any]] | None:
@@ -217,7 +263,8 @@ def write_model_rerouted(
     when the adapter keeps them) to the run folder as ``model_rerouted.json``, an
     empty list for a game without one, after what an earlier ``aubg play`` of the
     same game kept (the adapter's list then holds those too). ``null`` is "not
-    known": this part had none, and what the earlier one had is lost. Called once,
+    known": this part had none, and what the earlier one had is lost, or the agent did
+    not name every model by its end (``models_told`` is False). Called once,
     when the play ends, so the agent does not find its own. Local only: nothing of
     it goes to the server."""
     changes = getattr(adapter, "model_rerouted", None)
@@ -231,6 +278,7 @@ def write_model_rerouted(
         before = None
     if isinstance(before, list):
         changes[:0] = [c for c in before if isinstance(c, dict)]
-    said = changes if changes or isinstance(before, list) else None
+    known = isinstance(before, list) and getattr(adapter, "models_told", True)
+    said = changes if changes or known else None
     store.write_json("model_rerouted.json", said)
     return said

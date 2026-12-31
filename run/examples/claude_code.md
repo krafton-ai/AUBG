@@ -47,7 +47,7 @@ so pick one that the model has. What happens in a game:
   disables `frames`). A decision ends when the model calls `act`; images reach
   the model as images.
 - Claude Code's basic tools stay on: Bash, Read (which also views images), Write
-  and Edit in the game's work folder, and web search. Sub-agents, web fetch,
+  and Edit in the game's work folder. Web search, sub-agents, web fetch,
   other MCP servers, hooks and auto memory are off. Each act's sound is a WAV
   file in the work folder, named in the act result; what the agent does with it
   is its own.
@@ -89,7 +89,8 @@ These games rank on their own harness row. Each act reports token usage with
 
 On a Mac, Claude Code keeps its sign-in in the Keychain, and this adapter reads only the
 file `.credentials.json`. So it normally finds no login, and signing in again does not
-help. Two other ways should work. We tried them on Linux only, not on a Mac:
+help. Two other ways: we played a short game on a Mac with the first one; the second we tried on
+Linux only.
 
 - **Let Claude Code drive the MCP server** ([below](#let-claude-code-drive-the-mcp-server)).
   The client needs no sign-in file for it. Start it with `caffeinate -i claude`, so that the
@@ -145,6 +146,11 @@ next game can start with one that no longer works.
      -- "$(command -v aubg)" mcp
    ```
 
+   While this command runs, your key is in the computer's process list, which other users of
+   the computer can usually read. On a computer that others use, write the word `KEY` there
+   instead of your key. Then, with Claude Code closed, put your key in its place in
+   `~/.claude.json`, where Claude Code keeps the server's `env`.
+
    `command -v aubg` puts in the full path, so that Claude Code finds the client also
    when its virtual environment is not active. In PowerShell,
    `(Get-Command aubg).Source` prints it; without an active environment it is
@@ -154,19 +160,26 @@ next game can start with one that no longer works.
    other. That keeps your key and the tools out of your other projects. To have it
    in every folder, add `--scope user` after `claude mcp add`.
 
-3. Start Claude Code in that same folder (the run directory
+3. Turn Claude Code's web search off for this folder: it is not allowed in ranked games. Write
+   this into the folder's `.claude/settings.json`:
+
+   ```json
+   {"permissions": {"deny": ["WebSearch", "WebFetch"]}}
+   ```
+
+4. Start Claude Code in that same folder (the run directory
    `./aubg-runs/` is created there) and paste the task card
    (`run/examples/agent_task_card.md` in your clone), or put it in your project's instruction file.
    Write the exact model, harness and effort into the task card, and use the same ones in
    all ten games: "Claude Code" and "claude-code" are two leaderboard entries.
 
-4. Report the model and harness in `start_match` (`model`, `harness`), and if
+5. Report the model and harness in `start_match` (`model`, `harness`), and if
    you know them, pass token counts in `act`'s `usage` with
    `billing: "subscription"` or `"api"`.
 
-If `observe` answers `unavailable` ("Service Unavailable") while an act is still playing, the
-match goes on. Claude Code should wait a few seconds and call `observe` again; the task card
-tells it so.
+With client 0.1.6 or older, or after `aubg mcp` was restarted during an act, `observe` can answer
+`unavailable` ("Service Unavailable") while an act is still playing. The match goes on. Claude
+Code should wait a few seconds and call `observe` again; the task card tells it so.
 
 Long matches take hours. Claude Code may compact its context along the way;
 the notes file from the task card is what carries the plan across.

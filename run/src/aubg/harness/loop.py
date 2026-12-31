@@ -11,10 +11,13 @@ model's only memory across decisions.
 
 Failure handling:
 
-* the model fails or answers badly -> a short no-input act, so the match goes on;
-* the server refuses the act (400/422) -> the refusal is shown to the model on
-  the same frame; after ``max_refusals`` refusals in a row a no-input act is sent;
-* the frame moved on (409 stale/expired) -> observe again.
+* the model call fails -> nothing is sent; the decision is missed, and the loop
+  waits until the server moves on to another frame;
+* the answer is refused, here or by the server (400/422) -> the refusal is shown to
+  the model on the same frame; after ``max_refusals`` refusals, or with no time left,
+  the decision is missed;
+* the frame moved on (409 stale/expired) -> observe again; the same frame again is
+  one more refusal.
 """
 
 from __future__ import annotations
@@ -32,7 +35,7 @@ from typing import Any
 import httpx
 
 from aubg import __version__, still
-from aubg.act import ActValidationError, neutral_act, prepare_act, truncate_utf8
+from aubg.act import ActValidationError, prepare_act, truncate_utf8
 from aubg.adapters import isolation
 from aubg.adapters.base import (
     ENDS_GAME,
@@ -47,6 +50,7 @@ from aubg.adapters.base import (
 )
 from aubg.api import FIRST_FRAME_WAIT_S, AubgClient, AubgError
 from aubg.harness.crash import HarnessCrashed
+from aubg.harness.fresh import FRESH_AT_TOKENS
 from aubg.harness.limits import ModelLimits
 from aubg.harness.notes import NotesFile
 from aubg.harness.prompt import (
@@ -68,14 +72,16 @@ from aubg.progress import (
 )
 from aubg.public_names import public_model
 from aubg.receipt import Launch
-from aubg.store import RunStore, folder_option
+from aubg.store import RunStore, declared, folder_option, style_option
 from aubg.timing import ActTiming, SessionClock, usage_tokens
 from aubg.usage import (
     PriceTable,
     UsageLedger,
     merge_usage,
+    write_compactions,
     write_model_rerouted,
     write_rate_limits,
+    write_rules_early,
 )
 from aubg.wire.models import (
     TERMINAL_STATES,
@@ -167,20 +173,25 @@ class HarnessConfig:
     region: RegionChoice = "auto"
     rtt_hint_ms: dict[Region, float] | None = None
     # Realtime only (``aubg.harness.realtime``).
+    #: The most one model call of the JSON loop may take; None: what is left of
+    #: its decision's budget (``realtime_turn_timeout_s``).
+    realtime_model_timeout_s: float | None = None
     #: Ask for the game without a try of the stream's way first.
     skip_stream_check: bool = False
-    realtime_model_timeout_s: float = 30.0
     realtime_start_poll_s: float = 2.0
     realtime_start_timeout_s: float | None = None  # None: wait in the queue
     realtime_frame_wait_s: float = 30.0
     #: ``act_rule == "action_end"``: how long to wait for an act's ack, which
     #: names the tick the action ends on, before estimating that tick.
     realtime_ack_wait_s: float = 5.0
-    #: The real-time tool loop (``aubg.harness.realtime_tools``, the agent CLI
-    #: adapters): seconds one decision may take across all of its model calls
-    #: (its act and ``frames`` calls); each call gets what is left of it. The
+    #: Both real-time loops: seconds one decision may take across all of its
+    #: model calls (retries and ``frames`` calls); each gets what is left. The
     #: paused track's 110 s ``decision_budget_s``.
     realtime_turn_timeout_s: float = REALTIME_TURN_BUDGET_S
+    #: Asynchronous games of ``codex``, ``codex-lean`` and ``claude-code``: the input
+    #: tokens of one answer from which the game goes on in a fresh conversation
+    #: (:mod:`aubg.harness.fresh`). 0: it stays in one, and the harness name says custom.
+    fresh_at_tokens: int = FRESH_AT_TOKENS
 
     #: Send the provider's reasoning text with each act (it is shown publicly).
     #: False: only the ``reasoning`` the model writes itself.
@@ -204,10 +215,8 @@ class RunSummary:
     session_id: str
     acts: int = 0
     fallbacks: int = 0
-    #: How many of ``acts`` were the harness's own neutral ones: the model had none.
-    neutral_acts: int = 0
     refusals: int = 0
-    missed: int = 0  # zero-shot: decisions that ended without an act
+    missed: int = 0  # decisions that ended without an act
     result: Result | None = None
     errors: list[str] = field(default_factory=list)
     setting: Setting = Setting.standard
@@ -239,6 +248,12 @@ class RunSummary:
     #: The changes of the model that the agent reported
     #: (:func:`aubg.usage.write_model_rerouted`); None: not known.
     model_rerouted: list[dict[str, Any]] | None = None
+    #: The agent program's own summaries of a long conversation, made and failed
+    #: (:func:`aubg.usage.write_compactions`); None: not known.
+    compactions: dict[str, int] | None = None
+    #: How the harness's prompt went before the first decision
+    #: (:func:`aubg.usage.write_rules_early`); None: not known.
+    rules_early: dict[str, Any] | None = None
     #: Why the newest model call failed; None when it was answered.
     last_call_failed: str | None = None
     #: The most seconds a decision gave the model, when it never answered in time; None
@@ -246,11 +261,6 @@ class RunSummary:
     never_in_time_s: float | None = None
     #: What ``usage_total.json`` in the run folder says; None: no call reported usage.
     usage: dict[str, Any] | None = None
-
-    @property
-    def own_acts(self) -> int:
-        """The accepted acts that were the model's own."""
-        return self.acts - self.neutral_acts
 
 
 def game_waits_s(rules: Rules) -> float:
@@ -286,13 +296,15 @@ def resume_words(
     away_s: float = 0.0,
     *,
     folder: str | None = None,
+    style: str | None = None,
 ) -> str:
     """What to tell a player about an open game that no ``aubg play`` of theirs
     plays: that it goes on, the command that resumes it and, when the setting is
     known and the game has started, how long it waits. *state* None: unknown.
     *away_s*: how long the server has not heard from the player already.
     *folder*: the ``--runs-dir`` option that names the game's run folder, which holds
-    the model's notes; None when it is not known here.
+    the model's notes; None when it is not known here. *style*: the
+    ``--harness-style`` of its start: the command names every one but the default.
     The command comes last, so a line copied to its end can be pasted."""
     if state is None:
         still = "may still be running"
@@ -309,18 +321,22 @@ def resume_words(
             else "To resume it, go to the folder you started it in and "
         )
         + "add the --adapter and options you used to this command: "
-        f"aubg play --session {sid}" + (f" {folder}" if folder else "")
+        f"aubg play --session {sid}"
+        + (f" {option}" if (option := style_option(style)) else "")
+        + (f" {folder}" if folder else "")
     )
 
 
-def open_game_words(sid: str, state: str | None, folder: str | None = None) -> str:
+def open_game_words(
+    sid: str, state: str | None, folder: str | None = None, style: str | None = None
+) -> str:
     """Why ``aubg play`` did not start: the key's game is open. Somebody else may
     play it, so that comes before the command that would join it."""
     return (
         f"This key already has a game open ({sid}), and this command did not join it. "
         "If another person or another window plays it, leave it alone until it ends: "
         "two players in one game spoil it for both. If it is yours and nothing plays "
-        f"it: {resume_words(sid, state, folder=folder)}"
+        f"it: {resume_words(sid, state, folder=folder, style=style)}"
     )
 
 
@@ -349,7 +365,7 @@ NO_NOTES = (
 CONTEXT_FULL = re.compile(
     r"prompt is too long|context_length_exceeded|context_window_exceeded"
     r"|input token count .{0,40}exceeds the maximum"
-    r"|(?:maximum|model's) context length|exceeds? the (?:available )?context",
+    r"|(?:maximum|model's) context length|exceeds? (?:the )?(?:available )?context",
     re.IGNORECASE,
 )
 
@@ -379,12 +395,15 @@ class SampleHarness:
         self._rerouted_to: RunStore | None = None
         self._new_folder = False
         self._rerouted: list[dict[str, Any]] | None = None
+        self._compactions: dict[str, int] | None = None
+        self._prompt_early: dict[str, Any] | None = None
         # Model calls no act carried, reported once with the game's end.
         self._unsent: Usage | None = None
         # Model calls whose token counts no act and no report holds yet: one that
         # is running or failed, or whose answer came without counts.
         self._uncounted_calls = 0
-        # Model calls that gave no answer: cut off, failed or still running.
+        # Model calls that gave no answer: cut off, failed or still running. In the json
+        # style also an answer that could not be used and came without counts.
         self._lost_calls = 0
         # The calls of acts the server refused: it need not keep their counts.
         self._refused_calls = 0
@@ -428,12 +447,14 @@ class SampleHarness:
         return store
 
     def keep_rerouted(self) -> list[dict[str, Any]] | None:
-        """Write the changes of the model once, on whatever way the play ends."""
+        """Write the changes of the model, and the agent's summaries of a long
+        conversation, once, on whatever way the play ends."""
         store, self._rerouted_to = self._rerouted_to, None
         if store is not None:
-            self._rerouted = write_model_rerouted(
-                store, self.adapter, resumed=self.cfg.session_id is not None
-            )
+            resumed = self.cfg.session_id is not None
+            self._rerouted = write_model_rerouted(store, self.adapter, resumed=resumed)
+            self._compactions = write_compactions(store, self.adapter, resumed=resumed)
+            self._prompt_early = write_rules_early(store, self.adapter, resumed=resumed)
         return self._rerouted
 
     def say_model_notes(self, summary: RunSummary) -> None:
@@ -442,6 +463,8 @@ class SampleHarness:
         if self.limits.kept:
             summary.model_limits = self.limits.total()
         summary.model_rerouted = self.keep_rerouted()
+        summary.compactions = self._compactions
+        summary.rules_early = self._prompt_early
         summary.last_call_failed = self._last_failure
         summary.never_in_time_s = self._late_s if self._only_late else None
 
@@ -513,6 +536,8 @@ class SampleHarness:
             provider=self.adapter.provider,
             harness=self.harness_name,
             harness_version=self.harness_version(),
+            # Without it a game on your own server has no cost status on the board.
+            self_hosted=getattr(self.adapter, "self_hosted", None) or None,
             reasoning_budget=declared_budget(self.adapter),
         )
         try:
@@ -530,7 +555,8 @@ class SampleHarness:
         except AubgError as err:
             if err.status == 409 and err.body.get("session_id"):
                 sid = err.body["session_id"]
-                here = RunStore(sid, self.cfg.runs_root).played_here()
+                run = RunStore(sid, self.cfg.runs_root)
+                here = run.played_here()
                 raise AubgError(
                     409,
                     "session_open",
@@ -538,6 +564,7 @@ class SampleHarness:
                         sid,
                         err.body.get("state"),
                         folder_option(self.cfg.runs_root) if here else None,
+                        declared(run, "style"),
                     ),
                     err.body,
                 ) from err
@@ -632,7 +659,24 @@ class SampleHarness:
             {"obs_id": obs.obs_id, "error": code, "detail": detail, "sent": False}
         )
 
-    def _decide(self, inp: DecisionInput) -> Decision | None:
+    def _keep_unsent(self, store: RunStore, usage: Usage | None, **seen: Any) -> None:
+        """Keep the counts of a json answer that became no act for the game's end.
+        *seen*: the frame it answered."""
+        if usage is None or usage.input_tokens is None:
+            return  # nothing to report: it stays a call without counts
+        if self.cfg.prices is not None:
+            usage = self.cfg.prices.price(usage)
+        self._count_answer(usage)
+        self._lost_calls -= 1
+        self._unsent = merge_usage(self._unsent, usage)
+        self.ledger.add(f"unsent-{len(self.ledger.entries)}", usage)
+        store.log_usage({"unsent": True, **seen, **usage.model_dump(exclude_none=True)})
+
+    def _decide(
+        self, inp: DecisionInput, store: RunStore, **seen: Any
+    ) -> Decision | None:
+        """One model call. An answer stays in ``_lost_calls`` until its act goes out or
+        ``_keep_unsent`` has its counts."""
         self._uncounted_calls += 1
         self._lost_calls += 1
         self._asked_s = inp.timeout_s
@@ -640,33 +684,37 @@ class SampleHarness:
             decision: Decision = self.limits.watch(
                 self.adapter, lambda: self.adapter.decide(inp)
             )
-            self._lost_calls -= 1
             self._last_failure = None
             self._only_late = False
             return decision
         except AdapterFatal as err:
-            self._lost_calls -= 1  # as in _call_tools
+            self._lost_calls -= 1  # refused before it ran: a key, a model name
             self.trace.event("failed_call")
             self._no_later_call(err)
             raise
         except AdapterError as err:
             self.trace.event("failed_call")
             self._model_failed(err)
+            self._keep_unsent(store, err.usage, **seen)
             return None
 
-    def _not_played_on(self, own_acts: int) -> bool:
+    def _acts_accepted(self) -> int:
+        """The acts of this command the server has accepted."""
+        return self.summary.acts if self.summary is not None else 0
+
+    def _not_played_on(self, acts: int) -> bool:
         """Whether this command resumed a game and none of its model's acts was
-        accepted yet (*own_acts*: how many were, without the harness's neutral ones).
+        accepted yet (*acts*: all it sent that were).
         What fails then is the command (its key, login, model name, program or
         folder), not the game, so it never ends the game."""
-        return self.cfg.session_id is not None and not own_acts
+        return self.cfg.session_id is not None and acts == 0
 
     def _stays_open(
-        self, sid: str, err: AdapterFatal, summary: RunSummary, own_acts: int
+        self, sid: str, err: AdapterFatal, summary: RunSummary, acts: int
     ) -> bool:
         """Whether the game outlives an agent that cannot play on
         (:meth:`_not_played_on`); says so when it does."""
-        if not self._not_played_on(own_acts):
+        if not self._not_played_on(acts):
             return False
         try:
             view = self.client.session(sid)
@@ -754,7 +802,7 @@ class SampleHarness:
     def _send_paused(
         self, sid: str, req: ActRequest, timing: dict[str, Any] | None = None
     ) -> ActReply:
-        """Record the actual request, including rejected attempts and neutral fallbacks."""
+        """Record the actual request, rejected attempts included."""
         self.trace.safely(self.trace.sent, req, timing)
         emit = self.trace.writer.emit
         try:
@@ -768,9 +816,8 @@ class SampleHarness:
 
     def _request(
         self, obs: Observation, rules: Rules, d: Decision
-    ) -> tuple[ActRequest, str | None]:
-        """Build and check the act; on a local refusal return a no-input act and
-        the refusal text."""
+    ) -> tuple[ActRequest | None, str | None]:
+        """Build and check the act; (None, why) when it is refused here."""
         if not self.cfg.provider_reasoning:
             d = d.without_provider_reasoning()
         usage = d.usage
@@ -787,13 +834,35 @@ class SampleHarness:
             )
             return prepare_act(req, rules, pad_to_min=True), None
         except ActValidationError as err:
-            detail = err.detail
+            return None, err.detail
         except ValueError as err:  # pydantic ValidationError is a ValueError
-            detail = f"bad chunk: {str(err).splitlines()[0]}"
-        fallback = neutral_act(
-            obs.obs_id, rules, f"invalid answer ({detail}); no input"
+            return None, f"bad chunk: {str(err).splitlines()[0]}"
+
+    def _keep_answer(
+        self,
+        store: RunStore,
+        obs: Observation,
+        usage: Usage | None,
+        unsent: bool = True,
+    ) -> None:
+        """Log the counts of an answer that did not play. ``unsent``: no act carried
+        them, so they go with the game's end. An act that was played did."""
+        if unsent:
+            self._count_answer(usage)
+        if usage is None:
+            return
+        if self.cfg.prices is not None:
+            usage = self.cfg.prices.price(usage)
+        if unsent:
+            self._unsent = merge_usage(self._unsent, usage)
+        self.ledger.add(f"unsent-{obs.obs_id}" if unsent else obs.obs_id, usage)
+        store.log_usage(
+            {
+                **({"unsent": True} if unsent else {}),
+                "obs_id": obs.obs_id,
+                **usage.model_dump(exclude_none=True),
+            }
         )
-        return prepare_act(fallback, rules), detail
 
     # -------------------------------------------------------------------- run
 
@@ -816,15 +885,20 @@ class SampleHarness:
         self._say_no_notes(store, view)
         rules = view.rules
         self._wait_out_losses(sid, rules)
-        system = system_prompt(rules)
+        system = system_prompt(
+            rules, margin_s=self.cfg.decision_margin_s, sheet=self._sheet_on()
+        )
         wait = min(self.cfg.observe_wait_s, rules.observation_max_wait_s)
 
         pending: Observation | None = None
         pending_at: float | None = None  # when ``pending`` reached the harness
         last: ActReply | None = None
+        played: int | None = None  # the steps of the last played chunk
         last_action: str | None = None
         feedback: str | None = None
-        refusals_in_row = 0
+        refusals = 0  # answers refused in the open decision
+        refused: str | None = None  # the frame of an act answered 409
+        missed: str | None = None  # the frame of a decision that ended without an act
         idle = 0
         ending = view.ending
         completed = view.state in TERMINAL_STATES
@@ -877,7 +951,24 @@ class SampleHarness:
                     continue
                 if ending:
                     continue  # we asked to end; wait for the server to finish
+                if o.obs_id == missed:
+                    # The server moves on when this decision's time runs out.
+                    self.client._sleep(min(5.0, max(1.0, o.decision_seconds_left)))
+                    idle += 1
+                    if (
+                        self.cfg.max_idle_polls is not None
+                        and idle >= self.cfg.max_idle_polls
+                    ):
+                        summary.errors.append("gave up waiting for the next frame")
+                        break
+                    continue
                 pending, pending_at = o, self.clock()
+                if o.obs_id == refused:  # the same decision goes on
+                    refusals += 1
+                    summary.refusals += 1
+                else:
+                    refusals = 0
+                refused = None
             obs, pending = pending, None
             idle = 0
             if first_frame:
@@ -892,16 +983,23 @@ class SampleHarness:
 
             t0 = self.clock()
             timing = ActTiming(obs_received=pending_at)
+            # A frame asked about again has less time than when it came.
+            spent = t0 - pending_at if refusals and pending_at is not None else 0.0
+            left = max(0.0, obs.decision_seconds_left - spent)
+            budget = left - self.cfg.decision_margin_s
+            if refusals and (refusals >= self.cfg.max_refusals or budget <= 0):
+                self._miss(store, obs, summary)
+                missed, last = obs.obs_id, None  # no chunk played: no sheet of one
+                continue
             images = self._images(store, obs, last)
             audio = self._audio(store, obs)
-            budget = obs.decision_seconds_left - self.cfg.decision_margin_s
             inp = DecisionInput(
                 system=system,
                 text=turn_text(
-                    obs,
+                    obs.model_copy(update={"decision_seconds_left": left}),
                     rules,
                     notes=notes.read(),
-                    last_reply=last,
+                    played=played,
                     last_action=last_action,
                     feedback=feedback,
                 ),
@@ -917,9 +1015,9 @@ class SampleHarness:
             )
             self.trace.request(inp, obs_ref=obs.obs_id)
             try:
-                decision = self._decide(inp)
+                decision = self._decide(inp, store, obs_id=obs.obs_id)
             except AdapterFatal as err:
-                if self._stays_open(sid, err, summary, summary.own_acts):
+                if self._stays_open(sid, err, summary, summary.acts):
                     break
                 # As in the tools style: no later call can succeed, so end the
                 # game as failed rather than miss every decision.
@@ -936,23 +1034,39 @@ class SampleHarness:
                         # it ended by itself meanwhile: its result says how
                 continue
             timing.model_end = self.clock()
-            neutral = True  # until the model's own act stands
             if decision is None:
-                timing.model_failed = True
+                # As in the tools style: nothing is sent, the decision is missed, and
+                # the server ends a game whose agent misses too many in a row.
                 summary.fallbacks += 1
-                req = prepare_act(neutral_act(obs.obs_id, rules), rules)
-                feedback = "your last model call failed; no input was played"
-            else:
-                timing.first_token_s = decision.first_token_s
-                timing.retries = decision.retries
-                notes.update(decision.notes)
-                req, local_refusal = self._request(obs, rules, decision)
-                if local_refusal:
-                    self.trace.event("refusal", text=local_refusal)
-                    self._log_not_sent(store, obs, "invalid_act", local_refusal)
-                    summary.fallbacks += 1
-                neutral = local_refusal is not None
-                feedback = local_refusal
+                feedback = "the model call failed; no input was played"
+                timing.model_failed = True
+                self._miss(
+                    store,
+                    obs,
+                    summary,
+                    failed=True,
+                    detail=self._last_failure,
+                    timing=timing.record(sc),
+                )
+                missed, last = obs.obs_id, None
+                continue
+            timing.first_token_s = decision.first_token_s
+            timing.retries = decision.retries
+            notes.update(decision.notes)
+            req, local_refusal = self._request(obs, rules, decision)
+            if req is None:
+                self.trace.event("refusal", text=local_refusal)
+                self._log_not_sent(store, obs, "invalid_act", local_refusal)
+                self._keep_unsent(store, decision.usage, obs_id=obs.obs_id)
+                summary.refusals += 1
+                refusals += 1
+                feedback = (
+                    f"your answer was refused ({local_refusal}); no input was played"
+                )
+                pending = obs  # same frame, ask the model again
+                continue
+            self._lost_calls -= 1  # its act carries its counts
+            feedback = None
 
             timing.act_sent = self.clock()
             report(
@@ -973,6 +1087,10 @@ class SampleHarness:
                 store.log_act(record)
                 if err.status == 409 and err.code == "not_playing":
                     ending, pending = True, None
+                    unsure = err.maybe_played or err.sent_before
+                    now = self._session_now(sid) if unsure else None
+                    played = self._act_went_in(now, view.acts_used + summary.acts, err)
+                    self._keep_sent(store, obs, req.usage, played)
                     report(
                         "Game is ending or already ended; waiting for the result.",
                         phase="Waiting for the game to end.",
@@ -980,7 +1098,9 @@ class SampleHarness:
                     continue
                 self._note_stale(err.code)
                 if err.code in RETRY_OBSERVE_CODES or err.status == 409:
-                    feedback = err.detail
+                    feedback = f"your act was not applied ({err.detail})"
+                    self._keep_refused(store, obs, req.usage)
+                    refused = obs.obs_id
                     report(
                         "Act was not applied; waiting for a frame.",
                         phase="Waiting for the next frame.",
@@ -988,50 +1108,26 @@ class SampleHarness:
                     continue
                 if err.status in (400, 422):
                     summary.refusals += 1
-                    refusals_in_row += 1
-                    feedback = err.detail
-                    if refusals_in_row >= self.cfg.max_refusals:
-                        refusals_in_row = 0
-                        neutral = True
-                        self._uncounted_calls += 1  # no act carries this one's counts
-                        try:
-                            reply = self._send_paused(
-                                sid, neutral_act(obs.obs_id, rules)
-                            )
-                        except AubgError as err2:
-                            if err2.status == 409 and err2.code == "not_playing":
-                                store.log_act(
-                                    {
-                                        "obs_id": obs.obs_id,
-                                        "error": err2.code,
-                                        "detail": err2.detail,
-                                    }
-                                )
-                                ending, pending = True, None
-                                report(
-                                    "Game is ending or already ended; waiting for the result.",
-                                    phase="Waiting for the game to end.",
-                                )
-                                continue
-                            summary.errors.append(f"{err2.code}: {err2.detail}")
-                            continue
-                    else:
-                        pending = obs  # same frame, ask the model again
-                        continue  # pending_at stays: the frame came then
-                elif not err.network_lost and self._game_over(sid):
+                    refusals += 1
+                    feedback = f"your act was refused and not played ({err.detail})"
+                    self._keep_refused(store, obs, req.usage)
+                    pending = obs  # same frame, ask the model again
+                    continue  # pending_at stays: the frame came then
+                now = None if err.network_lost else self._session_now(sid)
+                played = self._act_went_in(now, view.acts_used + summary.acts, err)
+                self._keep_sent(store, obs, req.usage, played)
+                if now is not None and now.state in TERMINAL_STATES:
                     ending, pending = True, None
                     report(
                         "Game already ended; waiting for the result.",
                         phase="Waiting for the game to end.",
                     )
                     continue
-                else:
-                    raise
+                raise
             timing.reply = self.clock()
-            refusals_in_row = 0
+            refusals = 0
             self._note_stale(None)
             summary.acts += 1
-            summary.neutral_acts += neutral
             report(
                 "Act %s completed.", summary.acts, phase="Waiting for the next frame."
             )
@@ -1041,6 +1137,7 @@ class SampleHarness:
                     [e.model_dump(exclude_defaults=True) for e in req.chunk]
                 ),
             )
+            played = sum(e.repeat for e in req.chunk)
             self._log(
                 store, obs, req, reply, self.clock() - t0, timing=timing.record(sc)
             )
@@ -1069,6 +1166,18 @@ class SampleHarness:
             self._end_with_usage(sid, store)
         self._keep_end(store, summary)
         return summary
+
+    def _miss(
+        self, store: RunStore, obs: Observation, summary: RunSummary, **why: Any
+    ) -> None:
+        """A decision that ends without an act: nothing is sent for *obs*. An act
+        without input here would let a model that never answers play whole games."""
+        summary.missed += 1
+        store.log_act({"obs_id": obs.obs_id, "missed": True, "sent": False, **why})
+        report(
+            "No act for this frame; waiting for the next one.",
+            phase="Waiting for the next frame.",
+        )
 
     def _keep_end(self, store: RunStore, summary: RunSummary) -> None:
         """Write what the run folder keeps of a play that is over."""
@@ -1133,14 +1242,67 @@ class SampleHarness:
                 {"obs_id": obs.obs_id, **usage.model_dump(exclude_none=True)}
             )
 
+    @staticmethod
+    def _act_went_in(
+        view: SessionView | None, acts: int, err: AubgError, in_doubt: int = 0
+    ) -> bool | None:
+        """Whether an act that ended in *err* went in, with its token counts: by the acts
+        that the game has now (*view*) and had before it (*acts*). None: nobody can say.
+        The server's count is up to two seconds old while the game runs, less than the
+        tries of an act take, and it stays old once the game is over: then the same
+        number as before proves nothing. *in_doubt*: earlier acts that may have played and
+        are not in *acts*; up to that many more prove nothing either."""
+        lost = err.foreign or err.status == 0 or err.status >= 500
+        if not (lost or err.maybe_played or err.sent_before):
+            return False  # the server's own refusal of its only try
+        more = 0 if view is None else view.acts_used - acts
+        if more > in_doubt:
+            return True
+        over = err.code == "not_playing" or (
+            view is not None and view.state in TERMINAL_STATES
+        )
+        return None if view is None or over or more > 0 else False
+
+    def _keep_sent(
+        self,
+        store: RunStore,
+        obs: Observation,
+        usage: Usage | None,
+        played: bool | None,
+    ) -> None:
+        """Log the counts of an act without an answer (*played*: :meth:`_act_went_in`).
+        They go with the game's end only when no act took them; when nobody can say, the
+        end names the calls without counts, so that none is added twice."""
+        if played is None:
+            self._keep_refused(store, obs, usage)
+        else:
+            self._keep_answer(store, obs, usage, unsent=not played)
+
+    def _keep_refused(
+        self, store: RunStore, obs: Observation, usage: Usage | None
+    ) -> None:
+        """Log the counts of an act that the server refused. It can keep them, and sent
+        again they would be counted twice. It need not, so the end names the calls."""
+        self._note_refused(usage)
+        self._keep_answer(store, obs, usage, unsent=False)
+
+    def _note_refused(self, usage: Usage | None) -> None:
+        if usage is not None:
+            self._refused_calls += 1 if usage.calls is None else usage.calls
+
     def _take_unsent(self) -> Usage | None:
         """The calls no act carried, once, for the game's end. The calls of a refused act
-        and those that gave no answer go with them without counts, also alone: an end of
+        and those whose counts nobody saw go with them without counts, also alone: an end of
         ours that says nothing of them would leave the cost on the board looking complete.
-        A coding agent counts its own calls and hands late ones over itself."""
+        A coding agent that hands late calls over itself counts them all (``loses_calls``
+        says when it does not)."""
         usage, self._unsent = self._unsent, None
         nameless, self._refused_calls = self._refused_calls, 0
-        if not callable(getattr(self.adapter, "unreported_usage", None)):
+        if hidden := getattr(self.adapter, "calls_not_counted", 0):
+            nameless += hidden
+            self.adapter.calls_not_counted = 0  # type: ignore[attr-defined]
+        counts = callable(getattr(self.adapter, "unreported_usage", None))
+        if not counts or getattr(self.adapter, "loses_calls", False):
             nameless, self._lost_calls = nameless + self._lost_calls, 0
         if nameless > 0:
             usage = merge_usage(usage, Usage(calls=nameless))
@@ -1152,9 +1314,14 @@ class SampleHarness:
         known. A refusal is logged, never fatal: the game is over either way."""
         usage = self._take_unsent()
         if usage is None:
-            if not self._all_calls_sent():
+            if self._all_calls_sent():
+                usage = Usage(calls=0, input_tokens=0, output_tokens=0)
+            elif self._lost_calls > 0:
+                # A coding agent's, which it did not hand over: silence would read as
+                # a whole report when the client ended the game itself.
+                usage, self._lost_calls = Usage(calls=self._lost_calls), 0
+            else:
                 return
-            usage = Usage(calls=0, input_tokens=0, output_tokens=0)
         sent: dict[str, Any] = {"usage": usage.model_dump(exclude_none=True)}
         try:
             self.client.end(sid, usage=usage)
@@ -1204,7 +1371,12 @@ class SampleHarness:
             )
 
     def _game_over(self, sid: str) -> bool:
-        """Whether the session has reached a terminal state; False if it cannot say.
+        """Whether the session has reached a terminal state; False if it cannot say."""
+        now = self._session_now(sid)
+        return now is not None and now.state in TERMINAL_STATES
+
+    def _session_now(self, sid: str) -> SessionView | None:
+        """The session as the server has it now; None if it cannot say.
 
         An act the game had already ended for is answered 409 ``not_playing``, but
         also with a retryable error until the resends run out: a game that reaches
@@ -1213,9 +1385,9 @@ class SampleHarness:
         reads the end instead of leaving without its result.
         """
         try:
-            return self.client.session(sid).state in TERMINAL_STATES
+            return self.client.session(sid)
         except AubgError:
-            return False
+            return None
 
     def _result(self, sid: str, *, required: bool = False) -> Result | None:
         try:
@@ -1240,6 +1412,10 @@ class SampleHarness:
                 if isinstance(o, Observation):
                     return None
         return None
+
+
+#: Why ``--send-audio`` is refused before a game is asked for.
+NO_SOUND = "the {} adapter sends no sound to its model: play without --send-audio"
 
 
 def plays_decide(adapter: Adapter) -> bool:
@@ -1271,6 +1447,18 @@ def refused_where(adapter: Adapter, setting: Setting, style: str) -> str | None:
     return None
 
 
+def sound_refused(adapter: Adapter, setting: Setting, send_audio: bool | None) -> bool:
+    """Whether sound was asked for and ``adapter`` can hand its model none, neither
+    itself nor as a file for an agent. Such a game would declare a sound that no
+    model got. An adapter of your own that does not say (``accepts_audio``) is
+    refused in an Asynchronous game only."""
+    if not send_audio or getattr(adapter, "accepts_audio", False):
+        return False
+    if plays_decide(adapter):
+        return setting == Setting.realtime or hasattr(adapter, "accepts_audio")
+    return not getattr(adapter, "workdir", None)
+
+
 def run_session(
     client: AubgClient,
     adapter: Adapter,
@@ -1283,7 +1471,7 @@ def run_session(
     ``config.setting == realtime`` runs the realtime loop
     (:mod:`aubg.harness.realtime`, needs the ``realtime`` extra), or for an
     adapter that plays through tools only the real-time tool loop
-    (:mod:`aubg.harness.realtime_tools`); paused otherwise. A paused game the
+    (:mod:`aubg.harness.realtime_tools`); paused otherwise. A game the
     harness crashes in is ended with a crash report, then ``HarnessCrashed`` is
     raised with the run's summary (:mod:`aubg.harness.crash`). A paused game that
     loses the network is never ended for it: its calls keep trying for as long as the
@@ -1299,6 +1487,8 @@ def run_session(
     if where is not None:
         # Refused before a game is requested: every decide call would fail.
         raise AdapterError(f"the {adapter.name} adapter cannot play {where}")
+    if sound_refused(adapter, config.setting, config.send_audio):
+        raise AdapterError(NO_SOUND.format(adapter.name))
     # A resume carries the old ID but cannot attest the original launch.
     # Mask any enclosing launch, even when this invocation takes no turns.
     launch = None if config.session_id else Launch.capture(adapter, isolation.SWITCH)
@@ -1321,7 +1511,7 @@ def run_session(
                     watch.player,
                     summary.session_id,
                     summary.result.reason,
-                    summary.own_acts,
+                    summary.acts,
                     resumed=config.session_id is not None,
                     setting=config.setting,
                     still_s=watch.still_s,
@@ -1350,7 +1540,7 @@ def _note_crash(
         player,
         summary.session_id,
         EndReason.participant_end if summary.result else None,
-        summary.own_acts,
+        summary.acts,
         resumed=config.session_id is not None,
         setting=config.setting,
         still_s=0,

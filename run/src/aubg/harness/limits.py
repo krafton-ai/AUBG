@@ -7,11 +7,10 @@ Three outcomes of a call that met a limit (HTTP 429, or a used-up quota):
 
 - ``ended``: the usage limit is used up, and the harness ended the game;
 - ``lost``: the call failed, so its decision was missed or asked again;
-- ``delayed``: the agent tried again by itself and answered.
+- ``delayed``: the agent or the adapter tried again by itself and got an answer.
 
 An adapter names the outcomes it can see (``limits_seen``). One it cannot see is None
-until it is met: "not known", never 0. The SDKs of ``openai`` and ``anthropic`` retry a
-short 429 without a word (``delayed``), and Antigravity shows only a used-up quota.
+until it is met: "not known", never 0. Antigravity shows only a used-up quota.
 """
 
 from __future__ import annotations

@@ -2,8 +2,9 @@
 
 The system prompt holds how the act tool works and the lessons (``lessons.md``). The first
 message holds the goal: the match's rules, the controls, aiming and the basics of the game.
-A change to any of these texts, or to how an act is played, raises :data:`VERSION`;
-``tests/test_aubg_harness.py`` pins what the model is shown.
+A change to any of these texts, to how an act is played, or to what a long conversation
+keeps when it is summed up, raises :data:`VERSION`; ``tests/test_aubg_harness.py`` pins
+the texts.
 """
 
 from __future__ import annotations
@@ -18,9 +19,10 @@ from aubg.harness.zero_shot import DEFAULT_CONTROLS, MOUSE, seconds_left
 from aubg.wire.keys import REFUSED_KEYS
 from aubg.wire.models import Rules
 
-#: The name and the version a game declares.
-HARNESS_NAME = "aubg-harness"
-VERSION = 1
+OURS = "aubg-harness"
+#: The name and the version a game declares. A harness that you changed needs another name.
+HARNESS_NAME = OURS
+VERSION = 2
 
 #: An act is sent in pieces of at most this many steps, and stops after a piece in which
 #: the health bar fell or a sudden loud sound came.
@@ -36,6 +38,9 @@ KEEP_SCREENS = 4
 
 ACT_TOOL = "act"
 LESSONS = Path(__file__).with_name("lessons.md")
+#: The sha256 of the lessons of this version. The list of client trees holds only the
+#: ``.py`` files, so this line is what ties a tree to its lessons.
+LESSONS_SHA256 = "18b35716bd151fb8162560ff8f1b633b9d37f852e1e7f1f04d7c6b740b3d9217"
 
 AIMING = (
     "Turning and aiming:",
@@ -146,6 +151,15 @@ def system_prompt(rules: Rules) -> str:
         "files you write for yourself.",
     ]
     return "\n".join(lines) + "\n\n" + LESSONS.read_text("utf-8").strip()
+
+
+def lessons_are_ours() -> bool:
+    """Whether ``lessons.md`` is the one of this version, whatever its line ends."""
+    try:
+        text = LESSONS.read_text("utf-8")
+    except (OSError, ValueError):
+        return False
+    return hashlib.sha256(text.encode()).hexdigest() == LESSONS_SHA256
 
 
 def _step(rules: Rules) -> str:
@@ -434,7 +448,8 @@ def act_text(played: int, notes: list[str], left: float) -> str:
 
 
 def fingerprint(rules: Rules) -> str:
-    """A hash over everything the model is shown for ``rules``."""
+    """A hash over this file's texts for ``rules``: what the model is told, but for the
+    short answers of the tools ``frames``, ``sound``, ``notes`` and ``compact``."""
     shown = [
         system_prompt(rules),
         goal_text(rules),

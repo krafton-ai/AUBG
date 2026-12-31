@@ -16,8 +16,9 @@ aubg doctor --adapter antigravity
 aubg play --adapter antigravity --model gemini-4-neon --effort high
 ```
 
-It plays on Linux, macOS and Windows. On Windows the login needs one more step
-([below](#on-windows)).
+It plays on Linux and Windows. On Windows the login needs one more step
+([below](#on-windows)). On a Mac it normally finds no login, and the step that should help
+is not tried yet: read [On a Mac](#on-a-mac) first.
 
 **Keep it running.** The first frame takes minutes, and longer while every game machine
 is busy. Keep the `aubg play` process running until the game ends, and keep the computer
@@ -39,9 +40,7 @@ the system keyring on Linux desktops too, and the adapter reads only the file. T
 `export AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, start `agy` in the same window and sign in
 again. The client uses this setting for the game's own `agy` on Linux; a new sign-in with it
 on a Linux desktop was not tried. The login is then also in that file, which every program
-that runs as you can read. On a Mac the keyring is the Keychain, and signing in again does
-not help by itself. The same setting should make `agy` keep the login in the file there
-too; we have not tried it on a Mac.
+that runs as you can read.
 
 `--model` is an Antigravity model, for example `gemini-4-neon` or
 `gemini-4-carbon` (the names `agy` shows, such as `Gemini 4 Neon`, work too),
@@ -59,11 +58,15 @@ What happens in a game:
   calls `act`.
 - `act` and `frames` are the tools the model uses (`--step-frames sheet_last`
   disables `frames`). A frame that comes as a message reaches the model as an image.
-  Antigravity saves the full-size frame in the result of `act` as a file and names
-  the file there; the model opens it to see the frame.
+  In the result of a tool Antigravity shows the model only an image under 16 KB; a larger
+  one it saves as a file, which the model would have to open first. So the result of an act
+  with a full-size frame says only that the result follows, that turn ends, and the result's
+  text and frame come as the next message.
 - Antigravity's basic tools stay on: commands in the game's work folder, reading
-  and viewing files, writing and editing files in the work folder, and web
-  search. Anything else is off. Each act's sound is a WAV file in the work
+  and viewing files, writing and editing files in the work folder.
+  Anything else is off, web search too. Antigravity can still offer such a tool to the
+  model: if the model calls one, the client stops that answer at once and passes no result,
+  so an answer can end early, without an act. Each act's sound is a WAV file in the work
   folder, named in the act result; what the agent does with it is its own.
 - Each game runs in its own Antigravity home under `~/.cache/aubg/antigravity`
   with only your login copied in, so your settings, skills, plugins and memory
@@ -99,6 +102,24 @@ These games rank on their own harness row. Antigravity reports token usage with
 `billing: "subscription"`. Antigravity waits at most 3 minutes for one tool call,
 so an act whose answer takes longer fails for the model, which can call `act`
 again.
+
+## On a Mac
+
+`agy` keeps the login in the Keychain, and the adapter reads only the file named above. So it
+normally finds no login, and signing in again does not help by itself. The setting that makes
+`agy` keep the login in the file on Windows should do the same on a Mac. We have not tried it
+on a Mac:
+
+```bash
+export AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1
+agy
+aubg doctor --adapter antigravity
+```
+
+Sign in with Google in `agy` and quit it. If `aubg doctor` then finds the login, you can play
+from the same window. No game is asked for as long as there is no login. The login is then
+also in that file, which every program that runs as you can read. No sandbox runs on a Mac
+(see "What happens in a game" above).
 
 ## On Windows
 

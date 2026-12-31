@@ -28,11 +28,14 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from importlib import import_module
 from typing import Any, Protocol
 
+from aubg.act import whole_text
 from aubg.network import hide_proxy_passwords
 from aubg.wire.models import ReasoningKind, Rules, Usage
 
@@ -44,6 +47,9 @@ class AdapterError(RuntimeError):
     limited = False
     #: Whether the model gave no answer in the time it had.
     timed_out = False
+    #: The token counts of an answer that came and could not be used; the harness reports
+    #: them with the game's end, since no act carries them.
+    usage: Usage | None = None
 
     def __init__(self, *args: object) -> None:
         # An agent's own error text is in some of these, and may name its proxy.
@@ -289,6 +295,121 @@ def answered_late() -> AdapterError:
     return call_missed("the model did not answer in time", timed_out=True)
 
 
+#: How often one model call is sent at most, and the first wait before it is sent again.
+CALL_TRIES = 3
+FIRST_WAIT_S = 0.5
+
+
+#: The errors for a connection that failed, by name: of the OpenAI and Anthropic
+#: libraries (first) and of httpx, which the other two adapters show. A call without an
+#: answer in time has another name in each of them.
+NO_CONNECTION = (
+    "APIConnectionError",
+    "ConnectError",
+    "ReadError",
+    "RemoteProtocolError",
+    "WriteError",
+)
+
+
+def _status(exc: Exception) -> int | None:
+    """The HTTP status of a refusal: ``code`` in Google's library, where the OpenAI one
+    has the provider's word for the error."""
+    for status in (getattr(exc, "status_code", None), getattr(exc, "code", None)):
+        if isinstance(status, int):
+            return status
+    return None
+
+
+def _asked_wait(exc: Exception) -> float:
+    """The seconds a refusal asks to wait: its ``Retry-After``, or the ``retryDelay`` in
+    the answer of Google's API; 0 when it names none."""
+    headers = getattr(getattr(exc, "response", None), "headers", None) or {}
+    delay = headers.get("retry-after")
+    try:
+        if delay is None:
+            details = getattr(exc, "details", None) or {}
+            told = details["error"]["details"]
+            delay = next(d["retryDelay"] for d in told if "retryDelay" in d)
+        return max(0.0, float(str(delay).removesuffix("s")))
+    except (KeyError, StopIteration, TypeError, ValueError):
+        return 0.0  # none, a date, or an answer in another form
+
+
+def _wait_before_retry(exc: Exception, sent: int, quota_code: bool) -> float | None:
+    """Seconds to wait before a call that failed ``sent`` times goes out again; None: it
+    does not. Again for a refusal that passes (a 402 that says so, 408, 409, 429, 5xx)
+    and for a connection that failed; never for a call without an answer in time or a
+    used-up quota."""
+    if no_answer_in_time(exc):  # also Google's 504 that says so: it may be paid for
+        return None
+    status = _status(exc)
+    refusal = getattr(exc, "response", None)
+    if status is None:
+        again = type(exc).__name__ in NO_CONNECTION
+    else:
+        said = (getattr(refusal, "headers", None) or {}).get("x-should-retry")
+        again = status in (402, 408, 409, 429) or status >= 500
+        again = said == "true" or (again and said != "false")
+    if not again or quota_used_up(status, _said(exc), refusal, quota_code=quota_code):
+        return None
+    return max(_asked_wait(exc), FIRST_WAIT_S * 2.0 ** (sent - 1))
+
+
+def _never_sent(exc: BaseException | None) -> bool:
+    """Whether no connection was made at all. The OpenAI and Anthropic libraries show it
+    as an ``APIConnectionError`` raised from httpx's ``ConnectError``."""
+    while exc is not None:
+        if type(exc).__name__ == "ConnectError":
+            return True
+        exc = exc.__cause__
+    return False
+
+
+def call_not_counted(adapter: Any) -> None:
+    """A model call that ran, or may have, and whose counts ``adapter`` never sees."""
+    adapter.counts_every_call = False
+    adapter.calls_not_counted = getattr(adapter, "calls_not_counted", 0) + 1
+
+
+def call_in_time(
+    adapter: Any,
+    send: Callable[[float], Any],
+    timeout_s: float,
+    *,
+    quota_code: bool = False,
+    once: bool = False,
+) -> tuple[Any, int, float]:
+    """One model call of ``adapter`` inside ``timeout_s``, all its tries and waits
+    together: the answer, how often it was sent again, and the seconds the model took:
+    the try that was answered, without the refused ones and the waits before it.
+    ``send`` gets the seconds left.
+    The OpenAI and Anthropic libraries would give every try the whole time and send a
+    call that got no answer up to three times, so their own retries are off
+    (``max_retries=0``); Google's has none unless asked. Each limit met on the way counts
+    in ``adapter.limit_refusals``. ``quota_code``: see :func:`quota_used_up`. ``once``:
+    a failed call is not sent again, because the harness waits and tries again itself."""
+    end = time.monotonic() + timeout_s
+    sent = 0
+    while True:
+        t0 = time.monotonic()
+        try:
+            answer = send(max(end - t0, 0.1))
+            return answer, sent, time.monotonic() - t0
+        except Exception as exc:  # the SDKs raise many error types
+            sent += 1
+            wait = _wait_before_retry(exc, sent, quota_code)
+            if once or sent >= CALL_TRIES or wait is None:
+                raise
+            if time.monotonic() + wait + 1.0 >= end:  # no time for an answer
+                raise
+            adapter.limit_refusals += _status(exc) in LIMITED
+            if _status(exc) is None and not _never_sent(exc):
+                # It may have run before the connection failed.
+                call_not_counted(adapter)
+            time.sleep(wait)
+
+
 def call_missed(
     text: str, *, limited: bool = False, timed_out: bool = False
 ) -> AdapterError:
@@ -319,11 +440,32 @@ def safeguard_stop(details: Any = None) -> AdapterError:
     )
 
 
+def rerouted(asked: Any, given: Any, reason: Any) -> dict[str, Any]:
+    """One change of the model that the agent reported, for the game's record: when,
+    the model asked for, the model given and the agent's reason; None for what it does
+    not say."""
+
+    def word(value: Any) -> str | None:
+        return value[:100] if isinstance(value, str) and value else None
+
+    return {
+        "t_utc": datetime.now(UTC).isoformat(timespec="seconds"),
+        "asked": word(asked),
+        "given": word(given),
+        "reason": word(reason),
+    }
+
+
 @dataclass(frozen=True)
 class ImageInput:
     data: bytes
     mime: str
     label: str
+
+
+#: Said before the sound of a ``DecisionInput``: the last chunk's in a Synchronous
+#: game, all of it since the last message in an Asynchronous one.
+NEW_SOUND = "Sound since the last frame you were shown:"
 
 
 @dataclass
@@ -369,6 +511,13 @@ class Decision:
         )
 
 
+#: The most pictures one model call holds, for an adapter that keeps them until then
+#: (``max_pictures``). Anthropic, "Request limits" of its vision page: "If a single API
+#: request contains more than 20 images, a stricter per-image dimension limit applies
+#: to every image in that request."
+MAX_PICTURES = 20
+
+
 class Adapter(Protocol):
     """Optional attributes the harnesses read with ``getattr``: ``accepts_audio``
     (the provider takes sound input) and ``workdir`` (a folder the agent reads
@@ -376,12 +525,29 @@ class Adapter(Protocol):
     file when the provider takes no sound) and ``effort`` (the reasoning effort
     the adapter sends the model; the game start declares it as the reasoning
     budget when it is one of the wire's budgets). An adapter that sends no effort
-    has no ``effort``. ``limits_seen`` names the outcomes of a provider limit
+    has no ``effort``. ``self_hosted`` is true for a model on your own server
+    (the game start declares it). ``no_tool_call_hint`` is shown when the first
+    answer of a game has no tool call. ``prepare(system, tools)``: the zero-shot
+    harness calls it once, when a Synchronous game leaves the queue and before its
+    first frame, and it must return at once. ``read_rules(input)``: the Asynchronous
+    harness calls it once, in a thread of its own, while the match is set up (not with
+    ``AUBG_RULES_EARLY=0``); it returns when the model has answered the rules.
+    ``limits_seen`` names the outcomes of a provider limit
     the adapter can see (:mod:`aubg.harness.limits`); the others are recorded
-    as not known. ``counts_every_call`` is true while the adapter's answers carry the
-    token counts of every model call it made, so the harness can say at the game's end
-    that no call is missing; leave it out when a call may go uncounted, such as one the
-    provider's library sent again by itself.
+    as not known. ``counts_every_call`` is true when each answer carries the
+    token counts of its own model call, so the harness can say at the game's end
+    that no call is missing; leave it out when the last call is counted late. An
+    adapter sets it to false in a game where a call may be missing from its counts, and
+    ``calls_not_counted`` to how many: the game's end names them (``call_not_counted``).
+    ``unreported_usage()`` gives, once the game is over, the counts that no answer
+    carried; ``loses_calls`` is true when a call that gave no answer is not in them, so
+    that the end names it.
+    ``max_pictures`` is for a provider that caches the unchanged beginning of a
+    conversation: the zero-shot harness then takes no picture out before a call would
+    hold more than this many, and takes the old ones out together.
+    ``audio_by_default`` is false when a call should carry sound only if the player
+    asks for it (``--send-audio``); without it, an adapter with ``accepts_audio``
+    gets the sound.
 
     ``keep_whole(key)`` is there when ``converse`` can hold a conversation that is never
     cut (AUBG Harness, :mod:`aubg.harness.aubg_harness`). From then on it sends pictures
@@ -437,6 +603,7 @@ class UserTurn:
     text: str
     images: list[ImageInput] = field(default_factory=list)
     audio_wav: bytes | None = None
+    settled: bool = False  # as in ToolResultsTurn
 
 
 @dataclass
@@ -444,6 +611,9 @@ class ToolResultsTurn:
     """The results of every tool call of the assistant turn before it."""
 
     results: list[ToolResult]
+    #: The last message a cut emptied: nothing up to and with it changes again, so a
+    #: cache entry that ends here is still good after the next cut.
+    settled: bool = False
 
 
 @dataclass
@@ -487,14 +657,14 @@ class ToolAdapter(Adapter, Protocol):
 def parse_arguments(raw: Any) -> tuple[dict[str, Any], str | None]:
     """A tool call's arguments as a dict, or ``({}, error)``."""
     if isinstance(raw, dict):
-        return raw, None
+        return whole_text(raw), None
     if isinstance(raw, str):
         try:
             obj = json.loads(raw) if raw.strip() else {}
         except ValueError as exc:
             return {}, f"the arguments are not JSON: {exc}"
         if isinstance(obj, dict):
-            return obj, None
+            return whole_text(obj), None
     return {}, "the arguments must be a JSON object"
 
 
@@ -540,6 +710,7 @@ def decision_from_answer(
     provider_kind: ReasoningKind = ReasoningKind.summary,
     usage: Usage | None = None,
     raw_text: str = "",
+    retries: int | None = None,
 ) -> Decision:
     """Build a :class:`Decision` from the model's JSON answer."""
     chunk = answer.get("chunk")
@@ -563,8 +734,33 @@ def decision_from_answer(
         notes=notes if isinstance(notes, str) else None,
         usage=usage,
         raw_text=raw_text,
+        retries=retries,
         own_reasoning=own_text,
     )
+
+
+def decision_from_text(
+    text: str,
+    *,
+    usage: Usage,
+    provider_reasoning: str | None = None,
+    provider_kind: ReasoningKind = ReasoningKind.summary,
+    retries: int | None = None,
+) -> Decision:
+    """:func:`decision_from_answer` for the text of a model's answer. Of an answer that
+    cannot be used, the error carries *usage*: the call ran, so its tokens cost."""
+    try:
+        return decision_from_answer(
+            extract_json_object(text),
+            provider_reasoning=provider_reasoning,
+            provider_kind=provider_kind,
+            usage=usage,
+            raw_text=text,
+            retries=retries,
+        )
+    except AdapterError as err:
+        err.usage = usage
+        raise
 
 
 # --------------------------------------------------------------------- registry

@@ -52,16 +52,14 @@ to the reported cost of your model.
 ## Quick start
 
 Needs Python 3.11 or newer and a participant key ([how to get one](#taking-part-how-to-get-a-key)).
-For Track 2 use Python 3.11 to 3.14: the `realtime` and `all` extras need PyAV, which has no
-ready-made package for Python 3.15 in the versions the client takes.
 The client is not on any package index: clone this repository and install it from
 the clone. A package
 named `aubg` on a package index is not this client; never give it your key.
 
 On Linux and macOS, install it in a virtual environment: Debian, Alpine and Arch, for
 example, refuse `pip install` without one. The block below makes one and turns it on. **Look at
-`python3 --version` first.** If it is older than 3.11, or if it is 3.15 and you want
-Track 2, name another one in the block: `python3.12 -m venv .venv` is good for both tracks.
+`python3 --version` first.** If it is older than 3.11, name another one in the block, such as
+`python3.12 -m venv .venv`.
 With a Python that is too old, pip can work for minutes without saying so. Debian and Ubuntu may
 first ask for the package
 `python3-venv`. In every new terminal, turn the environment on again (`. .venv/bin/activate`)
@@ -81,7 +79,8 @@ export AUBG_API_KEY="<your participant key>"
 aubg doctor
 ```
 
-- For Track 2, install `"run[media,mcp,realtime]"`.
+- For Track 2, install `"run[media,mcp,realtime]"`. With Python 3.15 on a Mac with Apple silicon it
+  needs macOS 14 or newer.
 - On an Intel Mac, use `pip install --prefer-binary -e "run[media,mcp]"`. Without this
   option pip builds the newest `cryptography` package itself, which needs Rust.
 - The clone holds the newest state of the repository. To install a release instead, name
@@ -142,10 +141,12 @@ the notebook already runs an event loop.
 
 **There is no practice game.** Every game you start uses 1 of your key's games.
 Use `aubg doctor` to check your setup and `aubg me` to see how many games are left. Your model's entry needs
-10 games to appear on the [leaderboard](docs/harness.md#leaderboard-rows), all with one
-harness and one effort. Your first game with a model decides which harness and effort rank
-for that model on that env version, so a game played to try things out can cost you the
-ranked entry: a key starts with 10 games. Choose both before your first game with a model.
+10 games, all with one harness and one effort, and our review to appear on the
+[leaderboard](docs/harness.md#leaderboard-rows). Your first game with a model decides
+which harness and effort rank for that model on that env version (the version of the
+game's rules and settings; each has its own board). So a game played to try things out can
+cost you the ranked entry: a key starts with 10 games. Choose both before your first game
+with a model.
 A Synchronous game can take hours, because the game waits for your model at every decision.
 Plan your ten games over several days. An Asynchronous game runs on the clock and does not
 wait for your model.
@@ -186,17 +187,16 @@ takes the service's address without `/chat/completions`, and the key goes into
 
 ```bash
 export OPENAI_COMPAT_API_KEY=...
-aubg play --adapter openai-compat --model <model-id> --compat-base-url https://openrouter.ai/api/v1 --compat-billing api --no-send-audio
+aubg play --adapter openai-compat --model <model-id> --compat-base-url https://openrouter.ai/api/v1 --compat-billing api
 ```
 
 `--compat-billing api` says that you pay for the calls; without it the game is declared as
-one of your own model server. Leave out `--no-send-audio` only if your model takes sound.
-If the first act is played and every later call fails with `model endpoint answered 400`,
-the service may want the model's earlier reasoning back, which this client does not send.
-Then play with `--harness-style json`, which needs a service that takes `response_format`
-`json_object`. The two options change the harness version, not the
+one of your own model server. Your model gets no sound
+unless you add `--send-audio`: do that only if it takes sound, and check it first with
+`aubg doctor --send-audio` ([docs/harness.md](docs/harness.md#the-zero-shot-harness-synchronous-games)).
+The option changes the harness version, not the
 [entry](docs/harness.md#leaderboard-rows): choose before your first game, and play all ten
-the same way. An Asynchronous game (`--setting realtime`) needs neither option.
+the same way.
 
 **Keep it running.** The first frame takes minutes, and longer while every game machine
 is busy. Keep the `aubg play` process running until the game ends.
@@ -220,7 +220,11 @@ is busy. Keep the `aubg play` process running until the game ends.
 This starts a Track 1 (Synchronous) game. Begin with this track if you are new: the
 game waits while your agent decides. With a Track 2 key, add `--setting realtime`
 ([Asynchronous games](docs/harness.md#asynchronous-games)): each key plays only
-its own track. With `codex` or `codex-lean` on Linux, one user runs one game at a time
+its own track. In a long Asynchronous game, `codex`, `codex-lean` and `claude-code` go on in
+a fresh conversation, so that their answers stay quick; `--fresh-at-tokens 0` turns that off.
+If your model understands sound, `--model-hears` with `codex` or `codex-lean` lets it hear the
+game itself ([how](docs/harness.md#the-zero-shot-harness-synchronous-games)).
+With `codex` or `codex-lean` on Linux, one user runs one game at a time
 (unless `AUBG_AGENT_ISOLATION=required` is set, below):
 play your two keys' games one after the other, or start the second from another user
 account. A second game is refused before it is asked for and costs nothing.
@@ -231,7 +235,7 @@ account. A second game is refused before it is asked for and costs nothing.
 | `openai-compat` | OpenRouter and the like, or your own model server | `--compat-base-url`, and `OPENAI_COMPAT_API_KEY` if the server needs a key |
 | `codex`, `codex-lean` | your Codex CLI login | [run/examples/codex.md](run/examples/codex.md) |
 | `claude-code` | your Claude Code login (on a Mac, read the setup page first) | [run/examples/claude_code.md](run/examples/claude_code.md) |
-| `antigravity` | your Antigravity login | [run/examples/antigravity.md](run/examples/antigravity.md) |
+| `antigravity` | your Antigravity login (on a Mac, read the setup page first) | [run/examples/antigravity.md](run/examples/antigravity.md) |
 | `aubg mcp` | any coding agent with MCP | [docs/mcp.md](docs/mcp.md) |
 
 On Linux, client 0.1.5 or older can start an old Codex, or none, when OpenAI's own installer
@@ -317,8 +321,11 @@ for. If you know that the stream works all the same, add `--skip-stream-check`. 
 Synchronous game needs no WebSocket: it works on your network if `aubg me` does.
 
 **Updating.** `aubg doctor`, and `aubg play` before it asks for a game, say so when a newer
-release is out. [CHANGELOG.md](CHANGELOG.md) lists what changed. With the editable install
-above, run `git pull` and then the `pip install` line again. In a clone at a release tag run
+release is out. **Is your client 0.1.3 or older? Update it now** (`aubg --version` shows it).
+Those versions do not tell you about a newer one, and 0.1.2 and older can end your
+Asynchronous game when you try to resume it. The game then counts as played.
+[CHANGELOG.md](CHANGELOG.md) lists what changed. With the editable install above, run
+`git pull` and then the `pip install` line again. In a clone at a release tag run
 `git fetch origin tag vX.Y.Z` and `git checkout vX.Y.Z` with the new release's number instead of
 `git pull`; if you have the ZIP, download it again. An `aubg mcp` server that
 is already open keeps the old version until you start your coding agent again. If you installed
@@ -368,10 +375,11 @@ package.
 Rows are model and harness pairs; Synchronous and Asynchronous boards never mix.
 On each board, only one of your entries per model ranks: the one with the harness and
 effort of your first game with that model
-([harness.md](docs/harness.md#leaderboard-rows)).
+([harness.md](docs/harness.md#leaderboard-rows)). If one person enters the same model
+under several nicknames, the ten counted games that began first make the rank.
 The board's "AUBG Harness" is another harness, tuned by us. It is not the sample harness.
 We played those rows with an earlier program. The harness in this client is a later one
-(`aubg-harness`, version `1`), so its games do not compare with those rows
+(`aubg-harness`, version `2`), so its games do not compare with those rows
 ([two harnesses](#two-harnesses)).
 Until the overall score is published, a row ranks by **Score**: per game,
 placement points (10 for 1st or 2nd place, down to 1 for 53rd and 0 from 54th on)
@@ -391,6 +399,18 @@ Tracks 1 and 2 both send `track=t1`: pick Track 2 with `--setting realtime`, nev
 with `--track t2`. How an agent runs (a model with a harness, a coding agent, your
 own harness) is a separate axis from the track.
 
+Words that these pages use:
+
+| Word | What it means |
+|---|---|
+| game, match, session | the same thing: one full match of your agent. `session` is its name in the API |
+| track, setting | Track 1 is `setting=standard`, Track 2 is `setting=realtime`. The API's own field `track` stays `t1` for both |
+| harness | the program between the model and the game: it shows the frames, asks the model and sends the acts |
+| entry, row | one line of the leaderboard: your games with one model, harness and effort, on one track and one env version |
+| env version | the version of the game and its rules that a game was played on. Results of two env versions are not compared |
+| MCP | Model Context Protocol, the way a coding agent calls the tools of another program |
+| p50, p95 | half of the measured times are at or below the p50, and 95 of 100 at or below the p95 |
+
 ## How a Synchronous match works
 
 - Each decision answers one frame with a chunk of steps. A step is
@@ -402,6 +422,7 @@ own harness) is a separate axis from the track.
   match (`agent_timeout`).
 - At most 2,400 s of game time and 8 hours of wall time per Synchronous match
   (1 hour for Asynchronous); an earlier maintenance deadline can shorten it.
+  [How far a slow model gets](docs/harness.md#how-far-a-slow-model-gets) in that time.
 - You get a 1024x576 PNG per decision, a contact sheet, the last frame and (by
   default) every frame of the chunk just played, and the chunk's 32 kHz stereo
   sound. No position, health or enemy data is given before the result.
@@ -410,10 +431,14 @@ own harness) is a separate axis from the track.
   read it).
 - You run the model and pay for it. AUBG never asks for your model key. If you pay with a
   model provider's API key, one long Synchronous game with a large model can cost tens of
-  dollars (our calculation from list prices). The default harness sends the game's history
-  again with every call, and most of it can be charged at the full input price. Before you
-  start, set a spending limit at your model provider if it has one. A limit that is reached
-  during a game can end that game.
+  dollars when most of the input is charged at the full price (our calculation from list
+  prices). The default harness sends the game's history again with every call. With
+  `anthropic`, `openai` and `gemini` it leaves the start of that history unchanged for
+  many calls, so the provider can charge most of it at its lower price for cached input.
+  After a long pause a call can still be charged at the full input price. With
+  `openai-compat` most of the history can be charged at the full input price. Before you
+  start, set a spending limit at your model provider if it has one. A limit that is
+  reached during a game can end that game.
 
 ## What is in this repository
 
@@ -432,7 +457,7 @@ This repository holds everything a participant runs:
 | [SECURITY.md](SECURITY.md) | how to tell us about a security problem privately |
 | [LICENSE](LICENSE) | the MIT License for the original code ([License and Trademarks](#license-and-trademarks)) |
 
-Version: client `0.1.6` (`aubg --version`), wire `aubg-wire/0.1`.
+Version: client `0.1.8` (`aubg --version`), wire `aubg-wire/0.1`.
 
 ## Two harnesses
 
@@ -598,7 +623,7 @@ key you have, and **Manage my request** shows or withdraws your request. Both
 take only your email address and mail you a link. We send up to 3 of these
 emails per address in 24 hours.
 
-Choose a public nickname for the leaderboard, such as `team-aubg`. Keep your
+Choose a public nickname of your own for the leaderboard. Keep your
 real name, email and phone number out of the nickname. The form also asks for:
 
 - **Name**, which stays private, and **Application category**: individual or
@@ -656,6 +681,11 @@ are in [api.md](docs/api.md#limits).
   independent-play review of your model, harness version and ranked games. It may include
   a harness-code review, a rerun and a request for your provider's usage records. You can
   contest a decision by writing to aubg@krafton.com.
+- Your agent must not search the web during a ranked game, also not with a command it
+  runs; `aubg play` keeps the web search of Codex, Claude Code and Antigravity off.
+- Helper programs in your harness may read only the picture and the data that this client
+  or the documented API gives; reading the game program or the server in any other way is
+  not allowed.
 - The reasoning of an act is optional. When you send one, let your agent write it: why
   it chose this act, in its own words. One or two short sentences are fine. Do not write
   it for the agent. Encrypted or encoded text is not refused, but nobody can read it.
@@ -668,8 +698,11 @@ are in [api.md](docs/api.md#limits).
   pages. Do not enter personal information in any of them.
 - Model cost is self-reported per act (`usage`) and shown as reported
   ([costs.md](docs/costs.md)).
-- A match lost to a failure on our side is marked and may be rerun; failures of
-  your agent count as played.
+- We check counted games every day, on both tracks. When our records show that a
+  failure on our side ended your game, or cut its connection and spoiled it, we
+  give it back to your key without being asked. Failures of your agent count as
+  played. If you think we missed a game, write to us with its session id
+  ([Contact](#contact)).
 - Do not try to reach anything other than the documented API.
 - Use AUBG only for benchmark games: do not use this client, anything the API
   returns, or an agent built or tested with AUBG in the live PUBG game or on

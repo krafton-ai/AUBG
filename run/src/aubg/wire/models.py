@@ -819,7 +819,7 @@ class ApplicationCreate(_Request):
 
     name: str = Field(
         pattern=r"^[A-Za-z0-9._-]{1,40}$",
-        description="Your public leaderboard nickname, such as team-aubg. "
+        description="Your public leaderboard nickname: choose one of your own. "
         f"{PUBLIC_NAME_NOTICE}",
     )
     applicant_name: str = Field(min_length=1, max_length=200, repr=False)

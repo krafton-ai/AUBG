@@ -250,8 +250,8 @@ class SessionStore(RunStore):
         failed call (``_decide``, both tracks) and the paused track's local
         refusals (the ``local_refusal`` branch and the tool harness's ``_act``;
         their row has ``sent`` false). Traced from their row: the
-        paused tool harness's failed call (``model_error``) and miss
-        (``missed``); every real-time ``type`` row (act, ack, refused, a local
+        paused tool harness's failed call (``model_error``); the miss of both
+        paused harnesses (``missed``); every real-time ``type`` row (act, ack, refused, a local
         refusal, and the tool harness's failed_call and no_act)."""
         emit = self.trace.writer.emit
         ref = self._references(record)

@@ -9,7 +9,8 @@ people read, and a test keeps that name honest:
   patch notes), then the style when it is not the default zero-shot
   one (``json``, ``rt``; ``rt-tools`` for the zero-shot tools in the realtime
   setting), then each setting that differs from that style's
-  default (``nosound``, ``soundfile``, ``sound``, ``sheet``, ``nosheet``, ``frames``, ``lessons``), for
+  default (``nosound``, ``soundfile``, ``sound``, ``sheet``, ``nosheet``, ``frames``, ``pictures20``,
+  ``lessons``), for
   example ``harness-4`` or ``harness-4-json-nosheet``. A setting the command
   line cannot change, left at a value other than its default, adds
   ``custom-<6 hex digits of the fingerprint>``;
@@ -21,6 +22,12 @@ people read, and a test keeps that name honest:
   what the model is shown then raises :data:`HARNESS_VERSION` and pins the new
   fingerprints in the same change.
 
+A prompt somebody edited in their own copy no longer matches its pin, so its
+games declare ``-custom-<6 hex digits>`` as well, without a word from the player
+(:func:`edited`): they never share a row with the harness as published. The
+fingerprint does not see a change to the harness's code; for one, set
+:data:`HARNESS_VERSION` to a name of your own, such as ``"12-mine"``.
+
 The prompt and schemas are rendered for :data:`REFERENCE_RULES`, a fixed rule
 set, so the version names the harness, not the server: the server's own rule
 values are part of the env version, which every row shows beside it.
@@ -30,7 +37,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from aubg.wire.keys import BUTTONS, KEYS
@@ -40,7 +47,13 @@ from aubg.wire.version import ACTION_SPACE
 #: The sample harness's own version, "harness N". Raise it by one in the change
 #: that alters what the harness sends, shows the model or does with its answer,
 #: and pin the new :data:`FINGERPRINTS` with it.
-HARNESS_VERSION = 11
+HARNESS_VERSION = 12
+
+#: The fingerprint of what :mod:`aubg.harness.fresh` tells the new conversation and when,
+#: pinned as :data:`FINGERPRINTS` are. Only Asynchronous games of ``codex``, ``codex-lean``
+#: and ``claude-code`` go on in one; with another number of tokens, or with none, such a
+#: game says ``-custom-<6 hex digits>``.
+FRESH_FINGERPRINT = "7c002a36afc7"
 
 #: The rule set every fingerprint is computed on. Never change it: a change
 #: moves every fingerprint without any change to the harness.
@@ -81,46 +94,60 @@ CUSTOM_DIGITS = 6
 #: system prompt and the harness's prompt is the session's first message), and
 #: ``rt-tools-<wrapper>`` for each of those agent CLIs in the realtime setting
 #: (the zero-shot prompt in its real-time wording, ``aubg.harness.realtime_tools``).
+#: Codex with a model that understands sound (``aubg.adapters.model_needs``) gets the sound
+#: itself: its names hold no ``soundfile``, and ``sound`` in the realtime setting.
 FINGERPRINTS: dict[str, str] = {
-    "harness-11": "3e6202e6d4d6",
-    "harness-11-nosound": "73a9ae8d17ab",
-    "harness-11-sheet": "451de6524439",
-    "harness-11-frames": "2092214691dc",
-    "harness-11-soundfile": "4f97f76e5eb7",
-    "harness-11-lessons": "737c27002100",
-    "harness-11-nosound-lessons": "4071016c5681",
-    "harness-11-soundfile-codexskill": "19c117ec800b",
-    "harness-11-soundfile-codexskill-lean": "e703723fa211",
-    "harness-11-soundfile-ccskill": "34fd98e1aeb0",
-    "harness-11-soundfile-agymsg": "3b9c44a9669c",
-    "harness-11-soundfile-frames-codexskill": "51177b50ac31",
-    "harness-11-soundfile-frames-codexskill-lean": "b77206d085e7",
-    "harness-11-soundfile-frames-ccskill": "fd1e65dee081",
-    "harness-11-soundfile-frames-agymsg": "5ea776f4c81a",
-    "harness-11-json": "b4e7cc024b96",
-    "harness-11-json-nosheet": "db02827c7f7b",
-    "harness-11-json-sound": "21393a2745f5",
-    "harness-11-rt": "5c7199ba5630",
-    "harness-11-rt-sound": "e455e66d7394",
-    "harness-11-rt-tools-codexskill": "4172bbf23f7a",
-    "harness-11-rt-tools-codexskill-lean": "09e3d8e1e272",
-    "harness-11-rt-tools-ccskill": "5af030b4af59",
-    "harness-11-rt-tools-agymsg": "c6980f20ab60",
-    "harness-11-rt-sound-pcmchunks": "3eb16fd386b2",
-    "harness-11-rt-tools-sound-pcmchunks": "5acf0760bad4",
-    "harness-11-rt-tools-soundfile-pcmchunks": "26e393116df7",
-    "harness-11-rt-tools-soundfile-pcmchunks-codexskill": "f264887ac1c3",
-    "harness-11-rt-tools-soundfile-pcmchunks-codexskill-lean": "cee169124702",
-    "harness-11-rt-tools-soundfile-pcmchunks-ccskill": "2358f30e507c",
-    "harness-11-rt-tools-soundfile-pcmchunks-agymsg": "dc08770d2716",
-    "harness-11-rt-tools-frames-codexskill": "db900a6563c6",
-    "harness-11-rt-tools-soundfile-pcmchunks-frames-codexskill": "68b2c1a376da",
-    "harness-11-rt-tools-frames-codexskill-lean": "7aea37cc3ffe",
-    "harness-11-rt-tools-soundfile-pcmchunks-frames-codexskill-lean": "f961d26aaf88",
-    "harness-11-rt-tools-frames-ccskill": "d2f81af68876",
-    "harness-11-rt-tools-soundfile-pcmchunks-frames-ccskill": "e0f3dee285d9",
-    "harness-11-rt-tools-frames-agymsg": "716fa4fbc5b5",
-    "harness-11-rt-tools-soundfile-pcmchunks-frames-agymsg": "d8d64581bbd9",
+    "harness-12": "25a85fc62a90",
+    "harness-12-nosound": "9035ec5b7af9",
+    "harness-12-sheet": "ea974a793282",
+    "harness-12-frames": "ee222a6177b9",
+    "harness-12-soundfile": "5f04ee5a2b52",
+    "harness-12-lessons": "0d3b9a88a713",
+    "harness-12-nosound-lessons": "eeef272893c0",
+    "harness-12-soundfile-codexskill": "8c0a8dd03abd",
+    "harness-12-soundfile-codexskill-lean": "98f869709c80",
+    "harness-12-soundfile-ccskill": "152c1a97b747",
+    "harness-12-soundfile-agymsg": "d88e70d17a32",
+    "harness-12-nosound-frames-pictures20": "db489918b5af",
+    "harness-12-nosound-pictures20": "dca045296671",
+    "harness-12-frames-pictures20": "197289051717",
+    "harness-12-pictures20": "501e39c7f19f",
+    "harness-12-rt-tools-codexskill": "7e352975caa2",
+    "harness-12-rt-tools-codexskill-lean": "3269fbc4cd8c",
+    "harness-12-rt-tools-ccskill": "a584f6d260ea",
+    "harness-12-rt-tools-agymsg": "fd311dba9c7a",
+    "harness-12-json": "ea017def9282",
+    "harness-12-json-nosheet": "7000323ca9f9",
+    "harness-12-json-sound": "ecde3e45d64d",
+    "harness-12-rt": "3fbd01502b05",
+    "harness-12-rt-sound": "bc65b8f1e889",
+    "harness-12-rt-sound-pcmchunks": "a4c90a0d4299",
+    "harness-12-rt-tools-sound-pcmchunks": "9c58da1d4eff",
+    "harness-12-rt-tools-soundfile-pcmchunks": "04f5ab83c001",
+    "harness-12-rt-tools-soundfile-pcmchunks-codexskill": "0ebaeea00f2a",
+    "harness-12-rt-tools-soundfile-pcmchunks-codexskill-lean": "5d8dd259228c",
+    "harness-12-rt-tools-soundfile-pcmchunks-ccskill": "fc4bd157ef61",
+    "harness-12-rt-tools-soundfile-pcmchunks-agymsg": "ffb2b14c0272",
+    "harness-12-soundfile-frames-codexskill": "689866e909e2",
+    "harness-12-rt-tools-frames-codexskill": "f4dacbfadd43",
+    "harness-12-rt-tools-soundfile-pcmchunks-frames-codexskill": "28432a08223a",
+    "harness-12-soundfile-frames-codexskill-lean": "4d82cc90ba84",
+    "harness-12-rt-tools-frames-codexskill-lean": "4c7f1e9edb67",
+    "harness-12-rt-tools-soundfile-pcmchunks-frames-codexskill-lean": "682cec4a0900",
+    "harness-12-soundfile-frames-ccskill": "3582cd0b9e84",
+    "harness-12-rt-tools-frames-ccskill": "b1b9af091941",
+    "harness-12-rt-tools-soundfile-pcmchunks-frames-ccskill": "0d8842cfa8bc",
+    "harness-12-soundfile-frames-agymsg": "c75ea4eb577c",
+    "harness-12-rt-tools-frames-agymsg": "61791100a8b7",
+    "harness-12-rt-tools-soundfile-pcmchunks-frames-agymsg": "9c6099575556",
+    "harness-12-codexskill": "2d8e042a8d94",
+    "harness-12-frames-codexskill": "a98a75e2625e",
+    "harness-12-rt-tools-sound-pcmchunks-codexskill": "eaa9db432063",
+    "harness-12-rt-tools-sound-pcmchunks-frames-codexskill": "28c7376bc2c5",
+    "harness-12-codexskill-lean": "dc9ca87b198a",
+    "harness-12-frames-codexskill-lean": "2659086b6d41",
+    "harness-12-rt-tools-sound-pcmchunks-codexskill-lean": "4d02d2c44b9b",
+    "harness-12-rt-tools-sound-pcmchunks-frames-codexskill-lean": "1a388dc35221",
 }
 
 
@@ -128,6 +155,17 @@ def fingerprint(payload: dict[str, Any]) -> str:
     """The first 12 hex digits of the SHA-256 of ``payload`` (canonical JSON)."""
     blob = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:HASH_DIGITS]
+
+
+def edited(shown: Iterable[tuple[str, Callable[[], str]]]) -> bool:
+    """Whether what the model is shown differs from what was published.
+
+    ``shown`` holds names with the fingerprint each has now: the game's own name,
+    and the names with fewer settings that share its texts, because only a name
+    with one setting changed has a pin."""
+    return any(
+        name in FINGERPRINTS and FINGERPRINTS[name] != now() for name, now in shown
+    )
 
 
 def version_name(
@@ -138,6 +176,10 @@ def version_name(
     if style:
         parts.append(style)
     parts.extend(flags)
-    if custom:
-        parts.append(f"custom-{custom[:CUSTOM_DIGITS]}")
-    return "-".join(parts)
+    name = "-".join(parts)
+    return custom_name(name, custom) if custom else name
+
+
+def custom_name(name: str, shown: str) -> str:
+    """``name`` with the start of the fingerprint ``shown``."""
+    return f"{name}-custom-{shown[:CUSTOM_DIGITS]}"

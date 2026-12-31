@@ -60,7 +60,7 @@ _COUNTED = frozenset(
     }
 )
 _WHY = {
-    EndReason.infra_failure: "failed on our side",
+    EndReason.infra_failure: "given back, not scored",
     EndReason.operator_stop: "stopped by an operator",
     EndReason.security_violation: "ended for a rules violation",
 }
@@ -124,7 +124,11 @@ def game_model(store: RunStore) -> str | None:
 
 
 def _not_counted(r: Result) -> str | None:
-    """Why an ended game is not averaged; None for one that is."""
+    """Why an ended game is not averaged; None for one that is. A game given back reads
+    ``infra_failure`` whatever the cause, also when its client never connected or
+    crashed: the server's own words say it, and without them no cause is named."""
+    if r.reason is EndReason.infra_failure and r.end_note:
+        return r.end_note
     if r.reason in _WHY:
         return _WHY[r.reason]
     if r.state is not SessionState.done or r.reason not in _COUNTED:

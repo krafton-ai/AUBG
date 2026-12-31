@@ -21,14 +21,24 @@ sends nothing (the previous chunk plays out, then inputs release); each
 distinct error text of a failed call is reported once per game; a server
 refusal (``act_refused``) is shown to the model on its next decision; a dropped
 socket reconnects within the session (:mod:`aubg.realtime`).
+
+Missed decisions, counted as in the tool loop: a decision stays open over
+failed calls and refused answers until an act is taken, for one budget of
+``realtime_turn_timeout_s`` (110 s). It is missed when the budget runs out, at its
+``max_refusals``-th refusal, or when the stream could not take its act. After more
+than ``rules.max_misses_in_row`` in a row the game is ended ``agent_timeout``. An act
+the server has not answered by the next frame closes its decision and leaves the
+count as it is until the answer comes, as in the tool loop.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import sys
 import time
 from collections.abc import Awaitable, Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +52,7 @@ from aubg.adapters.base import (
     ImageInput,
 )
 from aubg.api import AubgClient, AubgError
+from aubg.harness.crash import run_guarded
 from aubg.harness.daemon import in_daemon
 from aubg.harness.loop import HarnessConfig, RunSummary, SampleHarness
 from aubg.harness.notes import NotesFile
@@ -65,16 +76,19 @@ from aubg.realtime import (
 )
 from aubg.store import RunStore
 from aubg.timing import ActTiming, SessionClock, usage_tokens
+from aubg.usage import merge_usage
 from aubg.video import VideoDecoder, VideoUnavailable
 from aubg.wire.models import (
     TERMINAL_STATES,
     ActRequest,
+    EndReason,
     Result,
     Rules,
     SessionState,
     SessionView,
     Setting,
     StepInput,
+    Usage,
 )
 from aubg.wire.stream import StreamAct, StreamActAck, StreamActRefused
 
@@ -105,7 +119,9 @@ class RealtimeHarness(SampleHarness):
     def harness_version(self) -> str:
         """``harness-<N>-rt...`` (:mod:`aubg.harness.version`)."""
         return realtime_harness_version(
-            send_audio=self._audio_on(), pcm_chunks=self._audio_on()
+            send_audio=self._audio_on(),
+            pcm_chunks=self._audio_on(),
+            budget_s=self.cfg.realtime_turn_timeout_s,
         )
 
     def __init__(
@@ -122,6 +138,7 @@ class RealtimeHarness(SampleHarness):
         self._sleep = sleep
         self._connect = connect
         self._sound_after = -1
+        self._sound_unsaved = False  # said once that a sound file failed
         if config.send_audio is True and not (
             getattr(adapter, "accepts_audio", False)
             or (self.supports_sound_files and getattr(adapter, "workdir", None))
@@ -132,10 +149,18 @@ class RealtimeHarness(SampleHarness):
         self._sc: SessionClock | None = None  # set when the session starts
         self._ending = False
         self._end_requested = False
+        #: The game's stream, once it was opened.
+        self._rtc: RealtimeClient | None = None
+        self._acts_told = False  # the acts without a receipt, with the game's end
         #: Acts refused before they were sent (the tool loop's local checks);
         #: the server's refusals are counted from the acks.
         self._local_refusals = 0
-        self._rtc: RealtimeClient | None = None
+        #: Missed decisions since the last played act (the paused server's
+        #: count): more than ``rules.max_misses_in_row`` ends the game.
+        self._misses_in_row = 0
+        #: Each act the server had not answered in time: the miss total and the
+        #: decision tick when it was sent (:meth:`_settle_late`).
+        self._pending: dict[str, tuple[int, int]] = {}
 
     # ------------------------------------------------------------------ setup
 
@@ -196,8 +221,14 @@ class RealtimeHarness(SampleHarness):
                 raise ValueError("soundfile consumer has no workdir")
             workdir = Path(folder)
             name = f"sound/realtime-{window.first_tick}-{window.last_tick}.wav"
-            (workdir / "sound").mkdir(parents=True, exist_ok=True)
-            (workdir / name).write_bytes(window.wav)
+            try:
+                (workdir / "sound").mkdir(parents=True, exist_ok=True)
+                (workdir / name).write_bytes(window.wav)
+            except OSError as err:  # a full disk never ends the game
+                if not self._sound_unsaved:
+                    self._sound_unsaved = True
+                    print(f"aubg: sound files not saved: {err}", file=sys.stderr)
+                return None, status + " The sound file could not be saved."
             self.trace.sound_file(window.wav, name)
             return None, status + label + f" Sound file: {name}."
         return None, status
@@ -208,6 +239,7 @@ class RealtimeHarness(SampleHarness):
         last_progress: tuple[object, ...] | None = None
         while True:
             view = await in_daemon(self.client.session, sid)
+            self._while_waiting(view)
             waking = machine_start_words(view.machine_start)
             start = view.machine_start
             # The operators paused this setting: the server's words say why it waits.
@@ -248,6 +280,9 @@ class RealtimeHarness(SampleHarness):
                 return view
             await self._sleep(self.cfg.realtime_start_poll_s)
 
+    def _while_waiting(self, view: SessionView) -> None:
+        """Called with every reading of the session before it plays."""
+
     @staticmethod
     def _images(frame: Frame) -> list[ImageInput]:
         if frame.codec == "jpeg":
@@ -286,7 +321,9 @@ class RealtimeHarness(SampleHarness):
             return None
         ack = rtc.acks.get(act.act_id)
         if isinstance(ack, StreamActRefused):
-            return f"{ack.code.value}: {ack.detail}"
+            return (
+                f"your act was refused and not played ({ack.code.value}: {ack.detail})"
+            )
         return None
 
     @staticmethod
@@ -320,6 +357,21 @@ class RealtimeHarness(SampleHarness):
 
     # -------------------------------------------------------------------- run
 
+    def run(self) -> RunSummary:
+        """Play the game (blocking). :func:`~aubg.harness.crash.run_guarded` calls
+        it and ends the game when an error leaves it."""
+        try:
+            return run_game(self.run_async())
+        except Exception:
+            if self._ending or self._end_requested:
+                self.ending_seen = True
+            if self._rtc is not None and self.summary is not None:
+                self.summary.stream = self._rtc.record.as_dict()
+            raise
+
+    def _acts_accepted(self) -> int:
+        return self._accepted(self._rtc) if self._rtc is not None else 0
+
     async def run_async(self) -> RunSummary:
         try:
             return await self._run_async()
@@ -342,13 +394,14 @@ class RealtimeHarness(SampleHarness):
                 raise RealtimeUnavailable(f"{why}. No game was used.{on}") from exc
             if doubt:
                 report("Before the game: %s The game is asked for all the same.", doubt)
-        sid = self._start()
+        sid = self.session_id = self._start()
         store = self._store(sid)
         store.mark_current()
         self._sc = SessionClock(self.clock)
         self._sc.write_anchor(store)
         notes = self._notes(store)
         summary = RunSummary(session_id=sid, setting=Setting.realtime)
+        self.summary = summary
 
         view = await self._wait_playing(sid, summary)
         if view.ending:
@@ -364,7 +417,7 @@ class RealtimeHarness(SampleHarness):
         rules = view.rules
         if view.setting != Setting.realtime or rules.realtime is None:
             if self._not_played_on(0):  # a game of the other setting: not ours to end
-                summary.gave_up = "this session is not realtime"
+                summary.gave_up = "this session is not realtime; it was left open"
                 summary.errors.append(summary.gave_up)
                 return self._finish(store, summary)
             # A server that ignores ``setting`` started a paused game: end it, so it
@@ -413,6 +466,7 @@ class RealtimeHarness(SampleHarness):
                     after = "; the game was ended"
                 else:
                     after = f"; end the game with: aubg end {sid}"
+                self.ending_seen = True  # settled here: no crash report after it
                 detail = err.detail + after
                 store.write_json(
                     "video_error.json", {"code": err.code, "detail": detail}
@@ -442,13 +496,18 @@ class RealtimeHarness(SampleHarness):
             await asyncio.to_thread(self._end_with_usage, sid, store)
         return self._finish(store, summary)
 
-    def _all_calls_sent(self) -> bool:
-        """Also: the server took every act (a refused one may lose its counts)."""
-        return super()._all_calls_sent() and all(
-            self._rtc is not None
-            and isinstance(self._rtc.acks.get(act_id), StreamActAck)
-            for act_id, _ in self.ledger.entries
-        )
+    def _take_unsent(self) -> Usage | None:
+        """Also the calls of every act without the server's receipt that it took it: a
+        refused act, or one without an answer, may lose its counts."""
+        acks = self._rtc.acks if self._rtc is not None else {}
+        told, self._acts_told = self._acts_told, True
+        for act_id, usage in [] if told else self.ledger.entries:
+            if not (
+                act_id.startswith("unsent-")
+                or isinstance(acks.get(act_id), StreamActAck)
+            ):
+                self._note_refused(usage)
+        return super()._take_unsent()
 
     def _summarize_receipts(self, rtc: RealtimeClient, summary: RunSummary) -> None:
         """Include receipts that arrived while the stream was closing."""
@@ -464,7 +523,7 @@ class RealtimeHarness(SampleHarness):
         notes: NotesFile,
         summary: RunSummary,
     ) -> None:
-        system = system_prompt(rules)
+        system = system_prompt(rules, budget_s=self.cfg.realtime_turn_timeout_s)
         sc = self._sc or SessionClock(self.clock)
         # Real-time version 2: decide again only on the frame an action ends on.
         action_end = (
@@ -478,11 +537,23 @@ class RealtimeHarness(SampleHarness):
         playing_until = 0
         last_action: str | None = None
         feedback: str | None = None
+        #: The refused act whose reason the model has read.
+        told: str | None = None
         idle = 0
         first_frame = True
         #: Seconds to wait after a failed model call before deciding again;
         #: doubles per failure in a row, back to the start after a decision.
         backoff = FAILED_CALL_BACKOFF_S[0]
+        #: The open decision: when its budget runs out (None: no call made yet)
+        #: and its refused answers.
+        deadline: float | None = None
+        refusals = 0
+        budget_s = self.cfg.realtime_turn_timeout_s
+        #: With less than this left, no further call is made in the decision.
+        least_s = min(self.cfg.min_model_timeout_s, budget_s / 2)
+        #: The act sent last, until the next frame. Unanswered by then, it closes
+        #: its decision and waits in ``_pending``; the count of misses stays.
+        unjudged: StreamAct | None = None
 
         while not (rtc.done or rtc.ended):
             if self._ending_refused(rtc):
@@ -511,6 +582,27 @@ class RealtimeHarness(SampleHarness):
             if sent is not None:
                 # An answer that came after its wait names the real end of the action.
                 playing_until = max(playing_until, self._end_tick(rtc, *sent) or 0)
+            self._settle_late(rtc, summary)
+            if unjudged is not None:
+                answer = rtc.acks.get(unjudged.act_id)
+                if isinstance(answer, StreamActRefused):
+                    refusals += 1  # nothing played: the decision stays open
+                else:
+                    deadline, refusals = None, 0
+                    if answer is None:
+                        self._pending[unjudged.act_id] = (
+                            summary.missed,
+                            unjudged.seen_tick,
+                        )
+                    else:
+                        self._misses_in_row = 0
+                unjudged = None
+            if refusals >= self.cfg.max_refusals or (
+                deadline is not None and deadline - self.clock() < least_s
+            ):
+                deadline, refusals = None, 0
+                if await self._count_miss(rtc, rules, summary):
+                    return
             if frame.tick < playing_until:
                 last_tick = playing_until - 1
                 continue
@@ -518,17 +610,28 @@ class RealtimeHarness(SampleHarness):
             if first_frame:
                 report("First frame received.", phase="Preparing the next action.")
                 first_frame = False
-            feedback = self._refusal_feedback(rtc, last_act) or feedback
+            # The server's refusal once, with what happened to the answer after
+            # it: the act stays the last one sent until another one is.
+            refused = None
+            if last_act is not None and last_act.act_id != told:
+                refused = self._refusal_feedback(rtc, last_act)
+            said = [t for t in (refused, feedback) if t]
             text = realtime_turn_text(
                 frame.tick,
                 rules,
                 notes=notes.read(),
                 frame_age_ms=(self.clock() - frame.received_at) * 1000.0,
                 last_action=last_action,
-                feedback=feedback,
+                feedback="; then ".join(said) or None,
             )
             audio, sound_text = self._realtime_sound(rtc, rules, frame)
             text += sound_text
+            t0 = self.clock()
+            if deadline is None:
+                deadline = t0 + budget_s
+            timeout_s = deadline - t0
+            if self.cfg.realtime_model_timeout_s is not None:
+                timeout_s = min(timeout_s, self.cfg.realtime_model_timeout_s)
             inp = DecisionInput(
                 system=system,
                 text=text,
@@ -536,9 +639,8 @@ class RealtimeHarness(SampleHarness):
                 audio_wav=audio,
                 rules=rules,
                 notes=notes.read(),
-                timeout_s=self.cfg.realtime_model_timeout_s,
+                timeout_s=timeout_s,
             )
-            t0 = self.clock()
             timing = ActTiming(obs_received=frame.received_at, model_request=t0)
             report(
                 "Requesting a model decision.", phase="Waiting for a model decision."
@@ -546,7 +648,9 @@ class RealtimeHarness(SampleHarness):
             self.trace.request(inp, frame_tick=frame.tick)
             observed = rtc._begin_call(frame)
             try:
-                decision = await in_daemon(self._decide, inp)
+                decision = await in_daemon(
+                    self._decide, inp, store, seen_tick=frame.tick
+                )
             except AdapterFatal as err:
                 # As in the tools style: no later call can succeed.
                 if await self._left_open(rtc, err, summary):
@@ -562,17 +666,21 @@ class RealtimeHarness(SampleHarness):
                         await self._end_quietly(rtc.session_id)
                     self._end_requested = True
                 return
-            if observed is not None and decision is not None:
+            if decision is not None and observed is not None:
                 observed.response = rtc._clock()
             timing.model_end = self.clock()
             if rtc.done or rtc.ended or self._ending_refused(rtc):
+                if decision is not None:  # it came as the game ended
+                    self._keep_unsent(store, decision.usage, seen_tick=frame.tick)
                 return
             # Nothing sent -> decide again on the newest frame (maybe the same
             # one), after the wait below when the call failed; after a sent act,
             # wait for a frame newer than it.
+            if refused and decision is not None and last_act is not None:
+                told = last_act.act_id
             if decision is None:
                 summary.fallbacks += 1
-                feedback = "your last model call failed; nothing was sent"
+                feedback = "the model call failed; nothing was sent"
                 report(
                     "Model call failed; waiting %.1f s, then for a frame.",
                     backoff,
@@ -581,12 +689,21 @@ class RealtimeHarness(SampleHarness):
                 # A model that fails at once would otherwise be called again at
                 # once, many times a second, for the whole game. A call that
                 # failed slowly (a timeout) has already waited that long.
-                wait = backoff - (timing.model_end - t0)
+                wait = min(t0 + backoff, deadline) - timing.model_end
                 if wait > 0:
                     await self._sleep(wait)
                 backoff = min(backoff * 2, FAILED_CALL_BACKOFF_S[1])
                 continue
             backoff = FAILED_CALL_BACKOFF_S[0]
+            if timing.model_end >= deadline:
+                # Late: the decision is over, so its act is not sent.
+                self._keep_unsent(store, decision.usage, seen_tick=frame.tick)
+                feedback = "your answer came too late; nothing was sent"
+                report(
+                    "Model answer came too late; waiting for a frame.",
+                    phase="Waiting for the next frame.",
+                )
+                continue
             notes.update(decision.notes)
             req, refusal = self._act_parts(rules, decision)
             if req is None:
@@ -597,13 +714,16 @@ class RealtimeHarness(SampleHarness):
                         "refused": f"invalid_act: {refusal}",
                     }
                 )
+                self._keep_unsent(store, decision.usage, seen_tick=frame.tick)
                 summary.fallbacks += 1
-                feedback = refusal
+                refusals += 1
+                feedback = f"your answer was refused ({refusal}); nothing was sent"
                 report(
                     "Model answer refused locally; waiting for a frame.",
                     phase="Waiting for the next frame.",
                 )
                 continue
+            self._lost_calls -= 1  # its act carries its counts
             last_tick = frame.tick
             feedback = None
             timing.first_token_s = decision.first_token_s
@@ -642,8 +762,13 @@ class RealtimeHarness(SampleHarness):
                     "Act was not sent; waiting for a frame.",
                     phase="Waiting for the next frame.",
                 )
+                self._keep_look(store, frame.tick, decision.usage)
+                deadline, refusals = None, 0
+                if await self._count_miss(rtc, rules, summary):
+                    return
                 continue
             summary.acts += 1
+            unjudged = last_act
             if action_end:
                 steps = sum(e.repeat for e in req.chunk)
                 sent = (last_act, steps)
@@ -697,6 +822,61 @@ class RealtimeHarness(SampleHarness):
     def _accepted(rtc: RealtimeClient) -> int:
         """The acts of this command the server has accepted."""
         return sum(isinstance(ack, StreamActAck) for ack in rtc.acks.values())
+
+    def _keep_look(self, store: RunStore, tick: int, usage: Usage | None) -> None:
+        """Keep the usage of a look whose act did not go out, for the end and the local
+        total. Its calls are out of ``_lost_calls`` already (see ``_keep_unsent``)."""
+        if usage is None:
+            return
+        if self.cfg.prices is not None:
+            usage = self.cfg.prices.price(usage)
+        self._unsent = merge_usage(self._unsent, usage)
+        self.ledger.add(f"unsent-{tick}", usage)
+        store.log_usage(
+            {"unsent": True, "seen_tick": tick, **usage.model_dump(exclude_none=True)}
+        )
+
+    def _settle_late(
+        self, rtc: RealtimeClient, summary: RunSummary
+    ) -> list[tuple[int, StreamActAck | StreamActRefused]]:
+        """The answers that came since the last look to acts in ``_pending``, each
+        with its decision tick. An acceptance clears the misses in a row up to its
+        act, not the ones after it; a refusal clears none."""
+        settled: list[tuple[int, StreamActAck | StreamActRefused]] = []
+        for act_id, (missed, tick) in list(self._pending.items()):
+            answer = rtc.acks.get(act_id)
+            if answer is None:
+                continue
+            del self._pending[act_id]
+            if isinstance(answer, StreamActAck):
+                self._misses_in_row = min(self._misses_in_row, summary.missed - missed)
+            settled.append((tick, answer))
+        return settled
+
+    async def _count_miss(
+        self, rtc: RealtimeClient, rules: Rules, summary: RunSummary
+    ) -> bool:
+        """Count one missed decision. The one past ``rules.max_misses_in_row`` in a
+        row ends the game ``agent_timeout``, as the paused server ends it: True."""
+        summary.missed += 1
+        self._misses_in_row += 1
+        if self._misses_in_row <= rules.max_misses_in_row:
+            return False
+        report(
+            "%s missed decisions in a row; ending the game.",
+            self._misses_in_row,
+            phase="Waiting for the game to end.",
+        )
+        if not (rtc.done or rtc.ended is not None or self._ending_refused(rtc)):
+            reason = EndReason.agent_timeout.value
+            try:
+                await rtc.end(reason=reason)
+            except StreamError:
+                await asyncio.to_thread(
+                    partial(self.client.end, rtc.session_id, reason=reason)
+                )
+            self._end_requested = True
+        return True
 
     def _ending_refused(self, rtc: RealtimeClient) -> bool:
         if not self._ending and any(
@@ -793,8 +973,4 @@ def run_realtime_session(
     harness = RealtimeHarness(
         client, adapter, config, clock=clock, sleep=sleep, connect=connect
     )
-    try:
-        return run_game(harness.run_async())
-    finally:
-        with contextlib.suppress(OSError):
-            harness.keep_rerouted()
+    return run_guarded(harness)

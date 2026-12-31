@@ -34,8 +34,23 @@ def utf8_len(text: str) -> int:
     return len(text.encode("utf-8"))
 
 
+def whole_text(value: Any) -> Any:
+    """``value`` (a text, or JSON data) with U+FFFD for each half of a character. JSON
+    may name half an emoji (``\\ud83d``), and no UTF-8 text can hold one: neither an
+    act nor the next model call could be sent with it."""
+    if isinstance(value, str):
+        # The two halves of one character, written one by one, are the character.
+        return value.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+    if isinstance(value, dict):
+        return {whole_text(k): whole_text(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [whole_text(v) for v in value]
+    return value
+
+
 def truncate_utf8(text: str, max_bytes: int, mark: str = TRUNCATION_MARK) -> str:
     """Cut ``text`` to at most ``max_bytes`` UTF-8 bytes, ending with ``mark``."""
+    text = whole_text(text)
     if utf8_len(text) <= max_bytes:
         return text
     budget = max(0, max_bytes - utf8_len(mark))
@@ -64,12 +79,19 @@ def _check_reasoning(req: ActRequest, rules: Rules) -> None:
         )
 
 
+#: What the server does with an act that has a system key or shortcut. A model reads it.
+_SYSTEM_RULE = (
+    "so this act was not sent. The server ends the game as security_violation and "
+    "revokes the key at the second such act that it receives"
+)
+
+
 def _check_system_key(i: int, e: StepInput) -> None:
     named = system_key(e.keys)
     if named is not None:
         raise ActValidationError(
             ErrorCode.system_input,
-            f"chunk[{i}]: {named!r} is a system key; the server refuses it",
+            f"chunk[{i}]: {named!r} is a system key, {_SYSTEM_RULE}",
         )
 
 
@@ -78,8 +100,7 @@ def _check_system_combo(i: int, e: StepInput) -> None:
     if combo is not None:
         raise ActValidationError(
             ErrorCode.system_input,
-            f"chunk[{i}]: {combo} is a system shortcut; the server refuses it, "
-            "and repeated attempts end the game",
+            f"chunk[{i}]: {combo} is a system shortcut, {_SYSTEM_RULE}",
         )
 
 
@@ -174,6 +195,7 @@ def prepare_act(
 
     * drops optional fields the server does not list in
       ``rules.optional_act_fields``;
+    * replaces half an emoji in the reasoning (``whole_text``);
     * checks reasoning (byte limit only; it may be empty), key and button names, duplicates,
       and system keys and shortcuts (``aubg.wire.keys.SYSTEM_COMBOS``);
     * splits over-cap mouse movement across steps (``split_mouse``), else raises
@@ -185,6 +207,8 @@ def prepare_act(
     update: dict[str, Any] = {
         name: None for name in OPTIONAL_ACT_FIELDS if name not in announced
     }
+    for name in ("reasoning", "reasoning_compacted"):
+        update.setdefault(name, whole_text(getattr(req, name)))
     req = req.model_copy(update=update)
     _check_reasoning(req, rules)
 

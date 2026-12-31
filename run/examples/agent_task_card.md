@@ -86,3 +86,4 @@ rules). Each entry holds its input for `repeat` steps:
 - Keep a short notes file (for example `notes.txt`) with the `session_id`, your plan,
   what you carry and where you are going; it is your memory if your context resets.
 - Play on your own: no person chooses actions.
+- Do not search the web during a match, also not with a command.

@@ -547,6 +547,11 @@ class AgentTrace:
         )
         self._known = self._env_values
 
+    def hide(self, files: Sequence[Path]) -> None:
+        """More files whose values no trace field may contain."""
+        with self._lock:
+            self._login_files.update({Path(f): -1.0 for f in files})
+
     def _refresh_known(self) -> None:
         changed = False
         for f, seen in self._login_files.items():

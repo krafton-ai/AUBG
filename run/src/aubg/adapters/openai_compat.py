@@ -12,13 +12,17 @@ from __future__ import annotations
 
 import base64
 import ipaddress
+import json
 import time
+from dataclasses import replace
 from typing import Any
 
 import httpx
 
+from aubg.act import truncate_utf8, whole_text
 from aubg.adapters.base import (
     LIMITED,
+    NEW_SOUND,
     AdapterError,
     AssistantTurn,
     ConverseInput,
@@ -29,20 +33,89 @@ from aubg.adapters.base import (
     ToolCall,
     Turn,
     UserTurn,
+    call_in_time,
     call_missed,
     count_images,
-    decision_from_answer,
-    extract_json_object,
+    decision_from_text,
     first_call_refused,
     no_answer_in_time,
     parse_arguments,
     quota_used_up,
     refused_at_first,
+    safeguard_stop,
     usage_limit,
 )
 from aubg.api import new_http
 from aubg.network import env_setting
+from aubg.trace_mask import mask_secrets
 from aubg.wire.models import ReasoningKind, Usage
+
+#: Where servers put a model's own thinking, when they show it.
+_THINKING = ("reasoning_content", "reasoning")
+#: What of an answer goes back in the next request, as it came: a server may refuse
+#: its own answer without the thinking (DeepSeek does when the request has tools).
+_SENT_BACK = (*_THINKING, "reasoning_details")
+#: How much of a server's own words on a refusal is shown.
+_REASON_BYTES = 400
+#: Instead of a page's source, when a refusal is a web page.
+_WEB_PAGE = (
+    "a web page, not the answer of a model server (a proxy or gateway on the way may "
+    "have sent it, or the address is not the model server's)"
+)
+
+
+def _joined(chunks: Any, kind: str) -> str:
+    """The text of the chunks of one kind. Mistral's reasoning models answer with a
+    list: ``text`` chunks, and ``thinking`` chunks that hold text chunks again."""
+    if isinstance(chunks, str):
+        return chunks if kind == "text" else ""
+    out = ""
+    for chunk in chunks if isinstance(chunks, list) else []:
+        if isinstance(chunk, dict) and chunk.get("type") == kind:
+            held = chunk.get(kind)
+            out += held if isinstance(held, str) else _joined(held, "text")
+    return out
+
+
+def _stopped_by_filter(choice: dict[str, Any]) -> None:
+    """Raise when a refusal or the provider's filter is why there is no answer."""
+    refusal, finish = choice["message"].get("refusal"), choice.get("finish_reason")
+    if refusal or finish in ("content_filter", "refusal"):
+        raise safeguard_stop(str(refusal or finish))
+
+
+def _thinking(msg: dict[str, Any]) -> str | None:
+    """The model's own thinking in an answer, or None when the server shows none."""
+    named = (msg.get(name) for name in _THINKING)
+    found = next((t for t in named if isinstance(t, str) and t.strip()), None)
+    return found or _joined(msg.get("content"), "thinking").strip() or None
+
+
+def _readable(call: dict[str, Any]) -> dict[str, Any]:
+    """A tool call as it goes back. Arguments that are no JSON object go back as an
+    empty one: some servers read old calls again and would refuse every later request.
+    The call's result tells the model what was wrong with them."""
+    fn = call.get("function") or {}
+    raw = fn.get("arguments")
+    blank = isinstance(raw, str) and not raw.strip()
+    if not blank and parse_arguments(raw)[1] is None:
+        return call
+    return {**call, "function": {**fn, "arguments": "{}"}}
+
+
+def _is_web_page(resp: httpx.Response) -> bool:
+    kind = resp.headers.get("content-type", "").partition(";")[0].strip().lower()
+    start = resp.text[:200].lstrip().lower()
+    return kind == "text/html" or start.startswith(("<!doctype html", "<html"))
+
+
+class _RefusedCall(Exception):
+    """An answer other than 200, for :func:`call_in_time`."""
+
+    def __init__(self, resp: httpx.Response) -> None:
+        super().__init__(resp.text)
+        self.status_code = resp.status_code
+        self.response = resp
 
 
 def _own_network(host: str) -> bool:
@@ -57,9 +130,21 @@ def _own_network(host: str) -> bool:
 class OpenAICompatAdapter:
     name = "openai-compat"
     limits_seen = ("ended", "lost", "delayed")
-    #: Sound goes as an ``input_audio`` part; a model without sound input may
-    #: be refused by its endpoint (send_audio=False turns it off).
+    limit_refusals = 0  # how many calls so far met a limit and were sent again
+    #: Sound goes as an ``input_audio`` part, only when the player asks for it: a
+    #: server whose model takes no sound refuses the whole request.
     accepts_audio = True
+    counts_every_call = True
+    audio_by_default = False
+
+    #: Shown once when the first answer of a game has no tool call: a server without a
+    #: parser for its model gives the call as plain text.
+    no_tool_call_hint = (
+        "The model answered without a tool call, so nothing was played. If its text "
+        "holds the call, start your server with the tool-call parser of this model "
+        "(vLLM: --enable-auto-tool-choice --tool-call-parser; SGLang: "
+        "--tool-call-parser), or play with --harness-style json."
+    )
 
     def __init__(
         self,
@@ -93,8 +178,39 @@ class OpenAICompatAdapter:
         self._key = api_key or env_setting("OPENAI_COMPAT_API_KEY")
         self._max_tokens = max_tokens
         self._http = http or new_http(self.base_url)
-        self._self_hosted = self_hosted
+        self.self_hosted = self_hosted
         self._answered = False  # whether the endpoint answered a model call yet
+        self._json_mode = True  # until the endpoint refuses ``response_format``
+        self._thinking_back = True  # until the endpoint refuses its own thinking
+
+    def _post(
+        self, body: dict[str, Any], timeout_s: float
+    ) -> tuple[httpx.Response, int, float]:
+        """The endpoint's answer, a refusal too, how often the call was sent again and
+        the seconds the model took."""
+        headers = {"Content-Type": "application/json"}
+        if self._key:
+            headers["Authorization"] = f"Bearer {self._key}"
+
+        def send(left: float) -> httpx.Response:
+            resp = self._http.post(
+                f"{self.base_url}/chat/completions",
+                json=body,
+                headers=headers,
+                timeout=left,
+            )
+            if resp.status_code != 200:
+                raise _RefusedCall(resp)
+            return resp
+
+        try:
+            return call_in_time(self, send, timeout_s)
+        except _RefusedCall as exc:
+            return exc.response, 0, 0.0
+        except httpx.HTTPError as exc:
+            raise call_missed(
+                f"model call failed: {exc}", timed_out=no_answer_in_time(exc)
+            ) from exc
 
     @property
     def notice(self) -> str | None:
@@ -116,14 +232,62 @@ class OpenAICompatAdapter:
         # No 429 ends the game here: its words do not say whether the limit passes.
         if quota_used_up(status, resp.text, resp, quota_code=False):
             return usage_limit("the model endpoint", f"HTTP {status}")
-        text = f"model endpoint answered {status}"
+        text = f"model endpoint answered {status}{self._reason(resp)}"
         if not self._answered and first_call_refused(status, resp.text):
+            if status == 404:  # an address or a model that is not there, not a key
+                return refused_at_first(
+                    "the model endpoint",
+                    self.model,
+                    f"HTTP {status}{self._reason(resp)}",
+                    "--compat-base-url (most servers want it to end in /v1), the "
+                    "model's name and that the model takes pictures",
+                )
             return refused_at_first(
                 "the model endpoint",
                 self.model,
-                f"HTTP {status} (OPENAI_COMPAT_API_KEY)",
+                f"HTTP {status} (OPENAI_COMPAT_API_KEY){self._reason(resp)}",
             )
         return call_missed(text, limited=status in LIMITED)
+
+    def _data(self, resp: httpx.Response) -> Any:
+        """The JSON of an answer with status 200. Something else, such as the sign-in
+        page of a network, ends the game when it is the first answer, before any act;
+        later it costs one decision, never the whole game."""
+        try:
+            data = whole_text(resp.json())
+        except ValueError:
+            said = f"HTTP {resp.status_code}{self._reason(resp) or ': no JSON'}"
+            if self._answered:
+                raise call_missed(f"model endpoint answered {said}") from None
+            raise refused_at_first(
+                "the model endpoint",
+                self.model,
+                said,
+                "--compat-base-url (most servers want it to end in /v1) and any proxy "
+                "or gateway on the way",
+            ) from None
+        self._answered = True
+        return data
+
+    def _reason(self, resp: httpx.Response) -> str:
+        """The server's own words on a refusal, short and without the key."""
+        said: Any = resp.text
+        try:
+            body = resp.json()
+        except ValueError:
+            body = None
+            if _is_web_page(resp):
+                return f": {_WEB_PAGE}"
+        if isinstance(body, dict):
+            error = body.get("error")
+            inner = error.get("message") if isinstance(error, dict) else error
+            said = inner or body.get("message") or body.get("detail") or said
+        if not isinstance(said, str):
+            said = json.dumps(said)
+        if self._key:
+            said = said.replace(self._key, "[key]")
+        said = truncate_utf8(mask_secrets(" ".join(said.split())), _REASON_BYTES)
+        return f": {said}" if said else ""
 
     def _messages(self, inp: DecisionInput) -> list[dict[str, Any]]:
         content: list[dict[str, Any]] = [{"type": "text", "text": inp.text}]
@@ -136,6 +300,7 @@ class OpenAICompatAdapter:
                     "image_url": {"url": f"data:{img.mime};base64,{b64}"},
                 }
             )
+        content += self._audio_parts(inp.audio_wav, NEW_SOUND)
         return [
             {"role": "system", "content": inp.system},
             {"role": "user", "content": content},
@@ -146,35 +311,30 @@ class OpenAICompatAdapter:
             "model": self.model,
             "messages": self._messages(inp),
             "max_tokens": self._max_tokens,
-            "response_format": {"type": "json_object"},
         }
-        headers = {"Content-Type": "application/json"}
-        if self._key:
-            headers["Authorization"] = f"Bearer {self._key}"
+        if self._json_mode:
+            body["response_format"] = {"type": "json_object"}
         t0 = time.monotonic()
-        try:
-            resp = self._http.post(
-                f"{self.base_url}/chat/completions",
-                json=body,
-                headers=headers,
-                timeout=inp.timeout_s,
-            )
-        except httpx.HTTPError as exc:
-            raise call_missed(
-                f"model call failed: {exc}", timed_out=no_answer_in_time(exc)
-            ) from exc
-        wall = time.monotonic() - t0
+        resp, retries, wall = self._post(body, inp.timeout_s)
+        if (
+            self._json_mode
+            and resp.status_code in (400, 422)
+            and "response_format" in resp.text
+        ):  # LM Studio takes only "text" and "json_schema"; the prompt asks for JSON
+            self._json_mode = False
+            left = max(1.0, inp.timeout_s - (time.monotonic() - t0))
+            return self.decide(replace(inp, timeout_s=left))
         if resp.status_code != 200:
             raise self._refused(resp)
-        self._answered = True
-        data = resp.json()
+        data = self._data(resp)
         try:
-            msg = data["choices"][0]["message"]
+            choice = data["choices"][0]
+            msg = choice["message"]
         except (KeyError, IndexError, TypeError) as exc:
             raise AdapterError("unexpected chat completion shape") from exc
-        text = msg.get("content") or ""
-        # Servers expose raw reasoning under one of these names, when at all.
-        thought = msg.get("reasoning_content") or msg.get("reasoning")
+        text = _joined(msg.get("content"), "text")
+        if not text:
+            _stopped_by_filter(choice)
         u = data.get("usage") or {}
         usage = Usage(
             provider=self.provider,
@@ -190,25 +350,27 @@ class OpenAICompatAdapter:
             ),
             image_inputs=len(inp.images),
             model_wall_s=round(wall, 3),
-            billing="self_hosted" if self._self_hosted else "api",
+            billing="self_hosted" if self.self_hosted else "api",
         )
-        return decision_from_answer(
-            extract_json_object(text),
-            provider_reasoning=thought if isinstance(thought, str) else None,
+        return decision_from_text(
+            text,
+            provider_reasoning=_thinking(msg),
             provider_kind=ReasoningKind.raw,
             usage=usage,
-            raw_text=text,
+            retries=retries or None,
         )
 
     # ------------------------------------------------------- tool conversation
 
     @staticmethod
-    def _audio_parts(wav: bytes | None) -> list[dict[str, Any]]:
+    def _audio_parts(
+        wav: bytes | None, label: str = "Sound of the chunk:"
+    ) -> list[dict[str, Any]]:
         if not wav:
             return []
         data = base64.b64encode(wav).decode()
         return [
-            {"type": "text", "text": "Sound of the chunk:"},
+            {"type": "text", "text": label},
             {"type": "input_audio", "input_audio": {"data": data, "format": "wav"}},
         ]
 
@@ -231,6 +393,8 @@ class OpenAICompatAdapter:
         for turn in turns:
             if isinstance(turn, AssistantTurn):
                 raw = turn.raw or {}
+                if not self._thinking_back:
+                    raw = {k: v for k, v in raw.items() if k not in _SENT_BACK}
                 if raw.get("content") or raw.get("tool_calls"):
                     messages.append(raw)  # the assistant message as it came
             elif isinstance(turn, UserTurn):
@@ -255,6 +419,26 @@ class OpenAICompatAdapter:
                     messages.append({"role": "user", "content": images})
         return messages
 
+    def _without_thinking(
+        self, body: dict[str, Any], refused: httpx.Response, left: float
+    ) -> tuple[httpx.Response, int, float] | None:
+        """One more try without the model's old thinking, when the refusal names it:
+        some servers give the field in an answer and refuse it in a request. Only an
+        answer makes that the rule for the game. None when the refusal stands."""
+        if refused.status_code not in (400, 422) or "reasoning" not in refused.text:
+            return None
+        messages = [
+            {k: v for k, v in m.items() if k not in _SENT_BACK}
+            for m in body["messages"]
+        ]
+        if messages == body["messages"]:
+            return None
+        again = self._post({**body, "messages": messages}, left)
+        if again[0].status_code != 200:
+            return None
+        self._thinking_back = False
+        return again
+
     def converse(self, inp: ConverseInput) -> ModelTurn:
         body = {
             "model": self.model,
@@ -273,42 +457,38 @@ class OpenAICompatAdapter:
             ],
             "tool_choice": "auto",
         }
-        headers = {"Content-Type": "application/json"}
-        if self._key:
-            headers["Authorization"] = f"Bearer {self._key}"
         t0 = time.monotonic()
-        try:
-            resp = self._http.post(
-                f"{self.base_url}/chat/completions",
-                json=body,
-                headers=headers,
-                timeout=inp.timeout_s,
-            )
-        except httpx.HTTPError as exc:
-            raise call_missed(
-                f"model call failed: {exc}", timed_out=no_answer_in_time(exc)
-            ) from exc
-        wall = time.monotonic() - t0
+        resp, retries, wall = self._post(body, inp.timeout_s)
         if resp.status_code != 200:
-            raise self._refused(resp)
-        self._answered = True
-        data = resp.json()
+            left = max(1.0, inp.timeout_s - (time.monotonic() - t0))
+            again = self._without_thinking(body, resp, left)
+            if again is None:
+                raise self._refused(resp)
+            resp, retries, wall = again
+        data = self._data(resp)
         try:
             choice = data["choices"][0]
             msg = choice["message"]
         except (KeyError, IndexError, TypeError) as exc:
             raise AdapterError("unexpected chat completion shape") from exc
         if choice.get("finish_reason") == "length":
-            raise AdapterError("the model's answer hit max_tokens")
+            raise AdapterError(
+                f"the model's answer hit max_tokens ({self._max_tokens}); "
+                "--compat-max-tokens sets another limit"
+            )
         calls: list[ToolCall] = []
         for tc in msg.get("tool_calls") or []:
             fn = tc.get("function") or {}
             args, error = parse_arguments(fn.get("arguments"))
             calls.append(ToolCall(str(tc.get("id")), str(fn.get("name")), args, error))
         raw = {"role": "assistant", "content": msg.get("content")}
+        raw |= {name: msg[name] for name in _SENT_BACK if msg.get(name) is not None}
         if msg.get("tool_calls"):
-            raw["tool_calls"] = msg["tool_calls"]
-        thought = msg.get("reasoning_content") or msg.get("reasoning")
+            raw["tool_calls"] = [_readable(tc) for tc in msg["tool_calls"]]
+        # A refusal has its own field; the turn then ends without an act, as always.
+        text = _joined(msg.get("content"), "text") or str(msg.get("refusal") or "")
+        if not (calls or text):
+            _stopped_by_filter(choice)
         u = data.get("usage") or {}
         usage = Usage(
             provider=self.provider,
@@ -324,12 +504,13 @@ class OpenAICompatAdapter:
             ),
             image_inputs=count_images(inp.turns),
             model_wall_s=round(wall, 3),
-            billing="self_hosted" if self._self_hosted else "api",
+            billing="self_hosted" if self.self_hosted else "api",
         )
         return ModelTurn(
-            assistant=AssistantTurn(msg.get("content") or "", calls, raw),
-            reasoning=thought if isinstance(thought, str) and thought.strip() else None,
+            assistant=AssistantTurn(text, calls, raw),
+            reasoning=_thinking(msg),
             reasoning_kind=ReasoningKind.raw,
             usage=usage,
             stop_reason=choice.get("finish_reason"),
+            retries=retries or None,
         )

@@ -18,11 +18,12 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import time
 from typing import Any
 
+from aubg.act import whole_text
 from aubg.adapters.base import (
     KEY_CHECK_S,
+    MAX_PICTURES,
     AdapterError,
     AssistantTurn,
     ConverseInput,
@@ -35,10 +36,10 @@ from aubg.adapters.base import (
     Turn,
     UserTurn,
     call_failed,
+    call_in_time,
     check_key,
     count_images,
-    decision_from_answer,
-    extract_json_object,
+    decision_from_text,
     not_found,
     parse_arguments,
     safeguard_stop,
@@ -57,10 +58,13 @@ WHOLE_MAX_TOKENS = 32_000
 
 class AnthropicAdapter:
     name = "anthropic"
-    limits_seen = ("ended", "lost")  # the SDK retries a short 429 unsaid
+    limits_seen = ("ended", "lost", "delayed")
+    limit_refusals = 0  # how many calls so far met a limit and were sent again
     provider = "anthropic"
+    max_pictures = MAX_PICTURES
     #: The Messages API takes no sound input.
     accepts_audio = False
+    counts_every_call = True
 
     def __init__(
         self,
@@ -87,7 +91,8 @@ class AnthropicAdapter:
             except ImportError as exc:
                 raise AdapterError(install_hint("anthropic")) from exc
             client = anthropic.Anthropic(
-                api_key=api_key or env_setting("ANTHROPIC_API_KEY") or None
+                api_key=api_key or env_setting("ANTHROPIC_API_KEY") or None,
+                max_retries=0,  # call_in_time sends again
             )
             # The SDK builds a client without any credential and fails at each call.
             if not any(
@@ -179,16 +184,17 @@ class AnthropicAdapter:
             "system": inp.system,
             "messages": [{"role": "user", "content": content}],
             "thinking": {"type": "adaptive", "display": "summarized"},
-            "timeout": inp.timeout_s,
         }
         if self._effort:
             kwargs["output_config"] = {"effort": self._effort}
-        t0 = time.monotonic()
         try:
-            resp = self._client.messages.create(**kwargs)
+            resp, retries, wall = call_in_time(
+                self,
+                lambda left: self._client.messages.create(**kwargs, timeout=left),
+                inp.timeout_s,
+            )
         except Exception as exc:  # the SDK raises many error types
             raise call_failed(exc, model=self.model, answered=self._answered) from exc
-        wall = time.monotonic() - t0
         self._answered = True
         if getattr(resp, "stop_reason", None) == "refusal":
             raise safeguard_stop(getattr(resp, "stop_details", None))
@@ -220,12 +226,12 @@ class AnthropicAdapter:
             model_wall_s=round(wall, 3),
             billing="api",
         )
-        return decision_from_answer(
-            extract_json_object(text),
+        return decision_from_text(
+            text,
             provider_reasoning="\n\n".join(thoughts) or None,
             provider_kind=ReasoningKind.summary,
             usage=usage,
-            raw_text=text,
+            retries=retries or None,
         )
 
     # ------------------------------------------------------- tool conversation
@@ -252,6 +258,7 @@ class AnthropicAdapter:
     def _messages(self, system: str, turns: list[Turn]) -> list[dict[str, Any]]:
         self._leave_out_stale_thinking(system, turns)
         messages: list[dict[str, Any]] = []
+        settled: list[dict[str, Any]] = []
         for turn in turns:
             if isinstance(turn, AssistantTurn):
                 content = [b for b in turn.raw or [] if self._sent_back(b)]
@@ -259,16 +266,19 @@ class AnthropicAdapter:
                     messages.append({"role": "assistant", "content": content})
                 continue
             content = self._user_content(turn)
+            if turn.settled:
+                settled.append(content[-1])
             if messages and messages[-1]["role"] == "user":
                 messages[-1]["content"].extend(content)  # one user turn
             else:
                 messages.append({"role": "user", "content": content})
         if messages and messages[-1]["role"] == "user":
-            # One cache breakpoint on the newest block: each call reads what is
-            # unchanged since the previous one from the cache.
-            last = dict(messages[-1]["content"][-1])
-            last["cache_control"] = {"type": "ephemeral"}
-            messages[-1]["content"][-1] = last
+            # A cache breakpoint on the newest block: each call reads what is
+            # unchanged since the previous one from the cache. Two more where the last
+            # two cuts ended: the call after a cut reads up to the older one, which is
+            # too far behind the newest block to be found from there (20 blocks).
+            for block in (messages[-1]["content"][-1], *settled[-2:]):
+                block["cache_control"] = {"type": "ephemeral"}
         return messages
 
     def _user_content(self, turn: UserTurn | ToolResultsTurn) -> list[dict[str, Any]]:
@@ -329,24 +339,24 @@ class AnthropicAdapter:
             ],
             "tool_choice": {"type": "none" if inp.no_tools else "auto"},
             "thinking": {"type": "adaptive", "display": "summarized"},
-            "timeout": inp.timeout_s,
         }
         if self._effort:
             kwargs["output_config"] = {"effort": self._effort}
-        client = self._client
         if self._whole:
             # A second cache mark, for the part that is the same in the whole game.
             mark = {"cache_control": {"type": "ephemeral"}}
             kwargs["system"] = [{"type": "text", "text": inp.system, **mark}]
             if not inp.no_tools:
                 kwargs["tool_choice"]["disable_parallel_tool_use"] = True
-            client = client.with_options(max_retries=0)
-        t0 = time.monotonic()
         try:
-            resp = client.messages.create(**kwargs)
+            resp, retries, wall = call_in_time(
+                self,
+                lambda left: self._client.messages.create(**kwargs, timeout=left),
+                inp.timeout_s,
+                once=self._whole,
+            )
         except Exception as exc:  # the SDK raises many error types
             raise call_failed(exc, model=self.model, answered=self._answered) from exc
-        wall = time.monotonic() - t0
         self._answered = True
         stop = getattr(resp, "stop_reason", None)
         if stop == "refusal":
@@ -354,13 +364,15 @@ class AnthropicAdapter:
         if stop == "max_tokens":
             # A tool call cut off at the token limit holds a partial input.
             raise AdapterError("the model's answer hit max_tokens")
+        if stop == "model_context_window_exceeded":  # cut off as well
+            raise AdapterError(f"the model's answer was cut: {stop}")
 
         thoughts: list[str] = []
         texts: list[str] = []
         calls: list[ToolCall] = []
         raw: list[dict[str, Any]] = []
         for block in getattr(resp, "content", None) or []:
-            raw.append(_block_dict(block))
+            raw.append(whole_text(_block_dict(block)))
             if _is_thinking(raw[-1]):
                 self._made_after[_key(raw[-1])] = self._sent
             kind = getattr(block, "type", None)
@@ -377,6 +389,7 @@ class AnthropicAdapter:
             reasoning_kind=ReasoningKind.summary,
             usage=self._usage(resp, wall, count_images(inp.turns)),
             stop_reason=stop,
+            retries=retries or None,
         )
 
     def _usage(self, resp: Any, wall: float, images: int) -> Usage:

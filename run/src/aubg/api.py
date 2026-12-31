@@ -77,6 +77,7 @@ from aubg.network import (
 from aubg.progress import report
 from aubg.public_names import public_agent, public_usage
 from aubg.wire.models import (
+    TERMINAL_STATES,
     ActPending,
     ActReply,
     ActRequest,
@@ -139,6 +140,12 @@ FIRST_FRAME_WAIT_S = 25.0
 #: A connection that breaks this long after the request was cut while the server was
 #: silent; one that breaks sooner failed for another reason.
 SILENT_CUT_S = 10.0
+#: The least time :meth:`AubgClient.observe` takes over an empty answer, unless the
+#: caller asked for a shorter wait. The server holds an observation until there is
+#: something to say, so a wait loop asks again as soon as it answers; one that is
+#: answered at once with nothing would otherwise send request after request, up to
+#: the key's rate limit.
+EMPTY_OBSERVE_S = 2.0
 #: The answers a queued session waits out (with connection errors): the gateway or
 #: the server behind it is not answering. A running game waits out :data:`TOO_MANY` too.
 GATEWAY_STATUSES = frozenset({502, 503, 504})
@@ -228,11 +235,15 @@ class AubgError(Exception):
     #: True when a firewall answered the act before it went out without its reasoning, and
     #: this 409 is the server's answer to the second form: it may have played the first.
     maybe_played: bool = False
-    #: True when no try of the request got as far as the server, so nothing began there.
+    #: True when no try of the request got as far as the server, so nothing began there,
+    #: and for a start that ended at the ``GET /me`` before it.
     never_sent: bool = False
     #: True when the server refused a request of which an earlier try may have arrived: its
     #: answer was lost, so the refusal says nothing of that try.
     sent_before: bool = False
+    #: True when an earlier try of this start may have arrived and its answer was lost:
+    #: this refusal is of a later try, and a game may be open all the same.
+    start_lost: bool = False
     #: True when a proxy refused this computer's user and password.
     proxy_login: bool = False
     #: One sentence on what to do next, printed with the error.
@@ -438,7 +449,9 @@ def is_waking(err: AubgError) -> bool:
 def may_have_started(err: AubgError) -> bool:
     """A failed start whose answer may be what was lost, so a game may be open. A
     refusal that the server names, such as ``maintenance``, opened none, and so did a
-    start that never got there."""
+    start that never got there; an earlier try whose answer was lost may have."""
+    if err.start_lost:
+        return True
     if (
         err.never_sent
         or is_waking(err)
@@ -582,8 +595,7 @@ def _refuse_system_input(chunk: list[StepInput]) -> None:
     try:
         check_system_input(chunk)
     except ActValidationError as err:
-        detail = f"{err.detail} (this act was not sent)"
-        raise AubgError(422, err.code.value, detail) from None
+        raise AubgError(422, err.code.value, err.detail) from None
 
 
 def encode_act(req: ActRequest) -> bytes:
@@ -897,6 +909,7 @@ class AubgClient:
         failures = 0  # foreign answers in a row, but for a gateway's 429/502/503/504
         refusals = 0  # of the proxy's user and password, in a row
         never_sent = not sent_before
+        start_lost = False  # an earlier try of a start may have opened a game
         cut = ""  # set when the network cut the last try
         while True:
             tries += 1
@@ -967,8 +980,15 @@ class AubgClient:
                     else AubgError.from_response(resp)
                 )
                 if last_exc.code == MAINTENANCE:
+                    last_exc.start_lost = start_lost
                     raise last_exc  # no game until it ends: tries would only wait
             never_sent = never_sent and _never_sent(last_exc)
+            if starting and not start_lost:
+                start_lost = (
+                    may_have_started(last_exc)
+                    if isinstance(last_exc, AubgError)
+                    else not _never_sent(last_exc)
+                )
             refusals = refusals + 1 if login_refused(last_exc) else 0
             if refusals and not (waits or in_game):
                 if refusals >= (END_LOGIN_TRIES if ends else 1):
@@ -1307,7 +1327,12 @@ class AubgClient:
                 step_frames="all" if step_frames is None else step_frames
             ),
         )
-        if self._server_is_current():
+        try:
+            current = self._server_is_current()
+        except AubgError as err:
+            err.never_sent = True
+            raise
+        if current:
             req.client = ClientInfo(name="aubg", version=__version__)
             body = req.model_dump(mode="json", exclude_none=True)
             # Paused requests with no placement wish stay byte-identical to the
@@ -1412,7 +1437,12 @@ class AubgClient:
     def observe(
         self, session_id: str, wait_s: float = 60.0
     ) -> Observation | ObservationNone | ObservationEnded:
+        """The frame waiting for a decision, the end, or nothing yet. Call again after
+        nothing: that answer never comes sooner than ``wait_s`` or
+        :data:`EMPTY_OBSERVE_S`, whichever is shorter, so a loop needs no pause of
+        its own."""
         wait = max(0.0, float(wait_s))
+        asked = self._clock()
         resp = self._queued_get(
             session_id,
             f"sessions/{session_id}/observation",
@@ -1423,6 +1453,10 @@ class AubgClient:
         obs = _parse_response(self._json(resp), parse_observation, resp.status_code)
         # A frame means the game has started; the other answers say the state.
         self._note_state(session_id, getattr(obs, "state", None))
+        if isinstance(obs, ObservationNone) and obs.state not in TERMINAL_STATES:
+            short = min(wait, EMPTY_OBSERVE_S) - (self._clock() - asked)
+            if short > 0:
+                self._sleep(short)
         return obs
 
     def file(self, ref: str) -> bytes:

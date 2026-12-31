@@ -43,7 +43,7 @@ REASON_WORDS: dict[str, str] = {
     EndReason.wall_cap: "the wall-clock cap was reached",
     EndReason.participant_end: "you or your client stopped it",
     EndReason.operator_stop: "the operators stopped it",
-    EndReason.infra_failure: "an infrastructure failure (it may be rerun)",
+    EndReason.infra_failure: "given back, not scored",
 }
 
 
@@ -74,7 +74,10 @@ def progress(view: SessionView | None, error: str | None = None) -> dict[str, An
     elif state == SessionState.done:
         words = f"Ended: {reason_words(view.reason)}"
     else:
-        words = f"Failed: {reason_words(view.reason)}"
+        # Every game given back reads ``infra_failure``, also one whose client never
+        # connected: only the note says whose failure it was.
+        given_back = view.reason == EndReason.infra_failure
+        words = f"{'Ended' if given_back else 'Failed'}: {reason_words(view.reason)}"
     if state in TERMINAL_STATES and view.end_note:
         words = f"{words}. {view.end_note}"
     return {
